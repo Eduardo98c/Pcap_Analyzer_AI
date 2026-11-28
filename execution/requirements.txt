@@ -1,0 +1,19 @@
+# Pcap Analyzer AI - Python Dependencies
+# =======================================
+
+# Environment management
+python-dotenv>=1.0.0
+
+# Pcap analysis
+scapy>=2.5.0
+pyshark>=0.6
+
+# Data processing
+pandas>=2.0.0
+numpy>=1.24.0
+
+# API clients (uncomment as needed)
+# openai>=1.0.0
+# google-auth>=2.0.0
+# google-auth-oauthlib>=1.0.0
+# google-api-python-client>=2.0.0

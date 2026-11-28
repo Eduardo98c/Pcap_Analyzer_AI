@@ -1,0 +1,19 @@
+# Pcap Analyzer API - Backend Dependencies
+# =========================================
+
+# FastAPI framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+
+# File handling
+python-multipart>=0.0.6
+aiofiles>=23.2.1
+
+# HTTP client (per IA e enrichment)
+httpx>=0.26.0
+
+# Environment
+python-dotenv>=1.0.0
+
+# Pydantic (incluso con FastAPI, ma esplicito per chiarezza)
+pydantic>=2.5.0
