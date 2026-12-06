@@ -5,7 +5,9 @@ from functools import lru_cache
 
 COLUMNS = {"frame": "BIGINT", "ts": "DOUBLE", "length": "INTEGER", "src_ip": "VARCHAR",
            "dst_ip": "VARCHAR", "src_port": "INTEGER", "dst_port": "INTEGER",
-           "transport": "VARCHAR", "tcp_flags": "INTEGER", "file_offset": "BIGINT",
+           "transport": "VARCHAR", "tcp_flags": "INTEGER", "icmp_type": "INTEGER",
+           "icmp_code": "INTEGER", "arp_op": "INTEGER", "arp_sha": "VARCHAR",
+           "arp_spa": "VARCHAR", "arp_tpa": "VARCHAR", "file_offset": "BIGINT",
            "caplen": "INTEGER", "linktype": "INTEGER"}
 MAX_CAPLEN = 16 * 1024 * 1024
 PCAP_MAGIC = {b"\xd4\xc3\xb2\xa1": ("<", 1e-6), b"\xa1\xb2\xc3\xd4": (">", 1e-6),
@@ -22,8 +24,9 @@ def ip_text(raw: bytes) -> str:
 
 
 def decode(data: bytes, linktype: int):
-    """(src_ip, dst_ip, src_port, dst_port, transport, tcp_flags); None dove non c'è."""
-    empty = (None,) * 6
+    """(src_ip, dst_ip, src_port, dst_port, transport, tcp_flags, icmp_type, icmp_code,
+    arp_op, arp_sha, arp_spa, arp_tpa); None dove non c'è. Per ARP src/dst sono mittente e destinatario."""
+    empty = (None,) * 12
     try:
         if linktype == 1:                      # Ethernet
             etype, pos = data[12] << 8 | data[13], 14
@@ -52,18 +55,26 @@ def decode(data: bytes, linktype: int):
                 else:
                     size = (data[pos + 1] + 2) * 4 if proto == 51 else (data[pos + 1] + 1) * 8
                 proto, pos = data[pos], pos + size
+        elif etype == 0x0806:  # ARP su Ethernet/IPv4
+            if data[pos + 4] != 6 or data[pos + 5] != 4:
+                return empty
+            spa, tpa = ip_text(data[pos + 14:pos + 18]), ip_text(data[pos + 24:pos + 28])
+            return (spa, tpa, None, None, "arp", None, None, None, data[pos + 6] << 8 | data[pos + 7],
+                    data[pos + 8:pos + 14].hex(":"), spa, tpa)
         else:
             return empty
         if len(src) not in (4, 16) or len(dst) != len(src):
             return empty
         src, dst = ip_text(src), ip_text(dst)
-        name = {1: "icmp", 6: "tcp", 17: "udp", 58: "icmp"}.get(proto)
-        sport = dport = flags = None
+        name = {1: "icmp", 6: "tcp", 17: "udp", 58: "icmpv6"}.get(proto)
+        sport = dport = flags = itype = icode = None
+        if first_fragment and proto in (1, 58) and len(data) >= pos + 2:
+            itype, icode = data[pos], data[pos + 1]
         if first_fragment and proto in (6, 17) and len(data) >= pos + 4:
             sport, dport = data[pos] << 8 | data[pos + 1], data[pos + 2] << 8 | data[pos + 3]
             if proto == 6 and len(data) > pos + 13:
                 flags = data[pos + 13]
-        return src, dst, sport, dport, name, flags
+        return src, dst, sport, dport, name, flags, itype, icode, None, None, None, None
     except IndexError:  # pacchetto troncato
         return empty
 

@@ -53,7 +53,7 @@ async function poll(id) {
     chip("Pacchetti", job.index, job.index === "in corso" ? ` ${job.progress || 0}%` : secs(job.index_s)),
     ...(job.warnings || []).map(w => el("div", {className: "warn", textContent: w})));
   const ready = `${job.zeek}|${job.index}`;
-  if (ready !== state.seen) { state.seen = ready; draw(); }
+  if (ready !== state.seen) { state.seen = ready; state.findings = null; draw(); }
   if (job.status === "in corso") state.timer = setTimeout(() => poll(id).catch(showError), 1500);
   else refreshList();
 }
@@ -93,7 +93,11 @@ function problemCard(f) {
     el("p", {}, el("b", {textContent: "Cosa fare: "}), f.action),
     el("small", {textContent: `${f.id} · ${f.category} · dal ${when(f.first)} al ${when(f.last)} UTC`}),
     el("div", {className: "toolbar"},
-      btn("Vedi le evidenze", () => { state.log = freshLog(f.table, f.search); go("Log Zeek"); }),
+      ...(f.uids.length ? [btn("Analizza payload", () => showPayload(f.id), "primary")] : []),
+      btn("Vedi le evidenze", () => {
+        if (f.table === "packets") { state.pk = {page: 0, ...f.packet_filter}; go("Pacchetti"); }
+        else { state.log = freshLog(f.table, f.search); go("Log Zeek"); }
+      }),
       btn("Chiedi all'IA", () => { state.draft = `Approfondisci il problema ${f.id}: ${f.title} (${f.src || ""} ${f.dst || ""})`; go("Assistente IA"); })));
 }
 
@@ -126,7 +130,7 @@ async function problems() {
   const bar = el("div", {className: "toolbar"}, ...["", ...SEV].map(s => btn(s ? `${s} (${f.counts[s]})` : `tutti (${f.items.length})`,
     () => { state.filter = s; draw(); }, state.filter === s ? "primary" : "")));
   const list = f.items.filter(x => !state.filter || x.severity === state.filter);
-  return [el("p", {textContent: "La gravità è assegnata dalle regole dell'app sui log Zeek: ogni voce va confermata."}), bar,
+  return [el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata."}), bar,
     ...(list.length ? list.slice(0, 300).map(problemCard) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
     ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`}))];
 }
@@ -227,7 +231,7 @@ async function logs() {
 function openFlow(r) {
   // Per ICMP le "porte" di Zeek sono tipo e codice: si filtra solo per host.
   const proto = ["tcp", "udp"].includes(r.proto) ? r.proto : "";
-  const pk = {page: 0, ip: r["id.orig_h"], peer: r["id.resp_h"]};
+  const pk = {page: 0, ip: r["id.orig_h"], peer: r["id.resp_h"], uid: r.uid || ""};
   if (proto) Object.assign(pk, {proto, sport: r["id.orig_p"], port: r["id.resp_p"]});
   if (r.ts && r.duration != null) Object.assign(pk, {start: r.ts - 0.001, end: r.ts + r.duration + 1});
   else if (r.ts) Object.assign(pk, {start: r.ts - 60, end: r.ts + 60});
@@ -237,6 +241,10 @@ function openFlow(r) {
 }
 
 const FLAGS = ["FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"];
+const ICMP = {0: "echo reply", 3: "destinazione irraggiungibile", 5: "redirect", 8: "echo request", 11: "TTL scaduto"};
+const info = p => p.transport === "arp" ? ({1: "ARP richiesta", 2: "ARP risposta"}[p.arp_op] || "ARP")
+  : p.transport === "icmp" ? (ICMP[p.icmp_type] ?? `ICMP tipo ${p.icmp_type}`)
+  : p.tcp_flags == null ? "" : FLAGS.filter((_, i) => p.tcp_flags >> i & 1).join(" ");
 
 async function packets() {
   const s = state.pk;
@@ -248,11 +256,12 @@ async function packets() {
   const bar = el("div", {className: "toolbar"}, ip, port, el("button", {textContent: "Filtra", onclick: apply}),
     el("button", {textContent: "Azzera", onclick: () => { state.pk = {page: 0}; draw(); }}), ...pager(s, data));
   const note = s.peer ? el("p", {textContent: `Conversazione ${s.ip}${s.sport != null ? ":" + s.sport : ""} ↔ ${s.peer}${s.port != null ? ":" + s.port : ""}`}) : "";
+  if (s.uid) bar.append(btn("Analizza payload", () => showPayload(s.uid), "primary"));
   const body = data.rows.map(p => el("tr", {className: "click", onclick: () => showPacket(p.frame)},
     ...[p.frame, when(p.ts), p.src_ip, p.src_port, p.dst_ip, p.dst_port, p.transport,
-        p.tcp_flags == null ? "" : FLAGS.filter((_, i) => p.tcp_flags >> i & 1).join(" "), p.length]
+        info(p), p.length]
       .map(v => el("td", {textContent: v ?? ""}))));
-  const head = el("tr", {}, ...["#", "Orario (UTC)", "Sorgente", "Porta", "Destinazione", "Porta", "Proto", "Flag", "Byte"].map(t => el("th", {textContent: t})));
+  const head = el("tr", {}, ...["#", "Orario (UTC)", "Sorgente", "Porta", "Destinazione", "Porta", "Proto", "Info", "Byte"].map(t => el("th", {textContent: t})));
   return [bar, note, el("div", {className: "scroll"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...body)))];
 }
 
@@ -262,6 +271,32 @@ async function showPacket(frame) {
   $("#detail").showModal();
   try { pre.textContent = `Pacchetto ${frame}\n\n` + (await api(`/api/jobs/${state.job.id}/packets/${frame}`)).text; }
   catch (e) { pre.textContent = e.message; }
+}
+
+async function showPayload(ref) {
+  const id = state.job.id, box = $("#payload"), body = $("#payload div");
+  body.replaceChildren(el("p", {textContent: "Estraggo i payload…"}));
+  box.showModal();
+  try {
+    const sessions = await api(`/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
+    const answer = el("div", {className: "pre"});
+    const ask = btn("Spiega con l'IA", async () => {
+      ask.disabled = true;
+      answer.textContent = "L'IA sta leggendo…";
+      try { answer.textContent = (await post(`/api/jobs/${id}/payload/explain`, {ref})).answer; }
+      catch (e) { answer.textContent = e.message; }
+      ask.disabled = false;
+    }, "primary");
+    body.replaceChildren(ask, answer, ...sessions.flatMap(s => [
+      el("h2", {textContent: `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}`}),
+      ...s.streams.flatMap(st => [
+        el("h3", {textContent: `Dal ${st.direction} · ${num(st.bytes)} byte · frame ${st.frames.slice(0, 8).join(", ")}`}),
+        ...(st.indicators.length ? [el("p", {className: "warn", textContent: `Indicatori: ${st.indicators.join("; ")}`})] : []),
+        el("pre", {className: "pre", textContent: st.text + (st.truncated ? "\n[troncato]" : "")})]),
+      ...(s.industrial.length ? [el("h3", {textContent: "Messaggi industriali"}),
+        el("pre", {textContent: s.industrial.map(m => Object.entries(m).map(([k, v]) => `${k}=${v}`).join("  ")).join("\n")})] : []),
+      ...s.notes.map(n => el("small", {textContent: n}))]));
+  } catch (e) { body.replaceChildren(el("p", {className: "warn", textContent: e.message})); }
 }
 
 async function upload(file) {

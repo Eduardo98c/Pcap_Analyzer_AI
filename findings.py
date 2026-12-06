@@ -197,14 +197,146 @@ RULES = [("zeek_conn", port_scan), ("zeek_conn", host_scan), ("zeek_conn", telne
          ("zeek_notice", notices), ("zeek_weird", weird)]
 
 
+BROADCAST = r"(\.255$|^255\.255\.255\.255$)"
+PK = "pk.packets"
+
+
+def pfinding(severity, category, title, meaning, action, row, **flt):
+    f = finding(severity, category, title, meaning, action, row, "packets")
+    f["packet_filter"] = {k: v for k, v in flt.items() if v is not None}
+    return f
+
+
+def smurf(db):
+    """Molte risposte echo a un host che non ha mandato richieste proporzionate."""
+    rows = db.execute(f"""
+        WITH rep AS (SELECT dst_ip victim, count(*) replies, count(DISTINCT src_ip) hosts, min(ts) a, max(ts) b
+                     FROM {PK} WHERE transport = 'icmp' AND icmp_type = 0 GROUP BY dst_ip),
+             req AS (SELECT src_ip, count(*) sent FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 GROUP BY src_ip)
+        SELECT victim, hosts, replies, a, b FROM rep LEFT JOIN req ON req.src_ip = rep.victim
+        WHERE replies >= 50 AND hosts >= 10 AND replies > 5 * (coalesce(sent, 0) + 1)
+        ORDER BY replies DESC LIMIT 20""").fetchall()
+    for victim, hosts, replies, a, b in rows:
+        yield pfinding("alta", "Denial of service", f"Possibile attacco smurf: {hosts} host rispondono a {victim}",
+                       f"{replies} risposte echo ICMP da {hosts} host verso un'unica destinazione che non ha inviato "
+                       "richieste in proporzione: è lo schema di uno smurf (richieste a un broadcast con sorgente falsificata).",
+                       "Verifica sul router se i broadcast diretti sono abilitati e blocca le risposte non richieste.",
+                       (None, victim, replies, a, b, []), ip=victim, proto="icmp", start=a - 1, end=b + 1)
+
+
+def broadcast_echo(db):
+    for src, dst, n, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 "
+            f"AND regexp_matches(dst_ip, '{BROADCAST}') GROUP BY src_ip, dst_ip HAVING count(*) >= 5 "
+            "ORDER BY 3 DESC LIMIT 50").fetchall():
+        yield pfinding("alta", "Denial of service", f"Echo ICMP verso un indirizzo di broadcast: {n}",
+                       "Richieste di ping a un'intera rete. Se la sorgente è falsificata (l'IP della vittima) è la fase "
+                       "iniziale di uno smurf; altrimenti è ricognizione. L'euristica .255 può sbagliare su reti più ampie di /24.",
+                       "Controlla chi è la sorgente e se le risposte arrivano a un altro host.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="icmp")
+
+
+def fraggle(db):
+    for src, dst, n, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'udp' AND dst_port IN (7, 19) "
+            f"AND regexp_matches(dst_ip, '{BROADCAST}') GROUP BY src_ip, dst_ip HAVING count(*) >= 5 "
+            "ORDER BY 3 DESC LIMIT 50").fetchall():
+        yield pfinding("alta", "Denial of service", f"Possibile attacco fraggle: {n} datagrammi",
+                       "UDP verso le porte echo/chargen di un broadcast: variante UDP dello smurf.",
+                       "Disabilita echo e chargen e blocca i broadcast diretti.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="udp")
+
+
+def icmp_flood(db):
+    for src, dst, n, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 "
+            "AND NOT regexp_matches(dst_ip, '" + BROADCAST + "') GROUP BY src_ip, dst_ip "
+            "HAVING count(*) >= 1000 AND count(*) / greatest(max(ts) - min(ts), 1) >= 100 ORDER BY 3 DESC LIMIT 50").fetchall():
+        yield pfinding("media", "Denial of service", f"Possibile ICMP flood: {n} richieste echo",
+                       "Moltissime richieste ping in poco tempo verso lo stesso host.",
+                       "Verifica carico e disponibilità del bersaglio e limita ICMP sul perimetro.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="icmp")
+
+
+def icmp_large(db):
+    for src, dst, n, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' "
+            "AND icmp_type IN (0, 8) AND length > 800 GROUP BY src_ip, dst_ip HAVING count(*) >= 20 "
+            "ORDER BY 3 DESC LIMIT 50").fetchall():
+        yield pfinding("media", "Possibile C2", f"Echo ICMP con dati voluminosi: {n} pacchetti",
+                       "Un ping normale porta pochi byte: pacchetti grandi e ripetuti possono nascondere un tunnel ICMP.",
+                       "Esamina il contenuto dei pacchetti e confrontalo con il traffico atteso.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="icmp")
+
+
+def arp_spoof(db):
+    for ip, macs, n, a, b, names in db.execute(
+            f"SELECT arp_spa, count(DISTINCT arp_sha), count(*), min(ts), max(ts), list(DISTINCT arp_sha)[1:4] FROM {PK} "
+            "WHERE transport = 'arp' AND arp_op = 2 AND arp_spa <> '0.0.0.0' GROUP BY arp_spa "
+            "HAVING count(DISTINCT arp_sha) >= 2 ORDER BY 2 DESC LIMIT 50").fetchall():
+        yield pfinding("alta", "Livello 2", f"{ip} annunciato da {macs} MAC diversi (ARP spoofing?)",
+                       f"Risposte ARP con MAC differenti per lo stesso IP ({', '.join(names)}): attacco man-in-the-middle, "
+                       "oppure failover/VRRP o cambio di scheda.",
+                       "Confronta i MAC con l'inventario e controlla la tabella ARP del gateway.",
+                       (None, ip, n, a, b, []), ip=ip, proto="arp")
+
+
+def arp_scan(db):
+    for src, n, a, b in db.execute(
+            f"SELECT any_value(arp_spa), count(DISTINCT arp_tpa), min(ts), max(ts) FROM {PK} WHERE transport = 'arp' "
+            "AND arp_op = 1 GROUP BY arp_sha HAVING count(DISTINCT arp_tpa) >= 50 ORDER BY 2 DESC LIMIT 20").fetchall():
+        yield pfinding("media", "Ricognizione", f"Scansione ARP: {n} indirizzi interrogati",
+                       "Un host ha chiesto il MAC di moltissimi indirizzi: mappatura della rete locale.",
+                       "Verifica se è uno strumento di inventario autorizzato.",
+                       (src, None, n, a, b, []), ip=src, proto="arp")
+
+
+def syn_flood(db):
+    for dst, port, n, srcs, a, b in db.execute(
+            f"SELECT dst_ip, dst_port, count(*), count(DISTINCT src_ip), min(ts), max(ts) FROM {PK} "
+            "WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 GROUP BY dst_ip, dst_port "
+            "HAVING count(*) >= 1000 AND count(*) / greatest(max(ts) - min(ts), 1) >= 100 ORDER BY 3 DESC LIMIT 20").fetchall():
+        yield pfinding("alta", "Denial of service", f"Possibile SYN flood su {dst}:{port}: {n} SYN da {srcs} sorgenti",
+                       "Moltissime richieste di connessione in poco tempo verso lo stesso servizio.",
+                       "Controlla lo stato del servizio e attiva SYN cookies o limiti sul firewall.",
+                       (None, dst, n, a, b, []), ip=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
+
+
+def odd_flags(db):
+    for src, n, a, b in db.execute(
+            f"SELECT src_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'tcp' "
+            "AND (tcp_flags = 0 OR (tcp_flags & 41) = 41) GROUP BY src_ip HAVING count(*) >= 10 "
+            "ORDER BY 2 DESC LIMIT 50").fetchall():
+        yield pfinding("media", "Ricognizione", f"Pacchetti TCP con flag anomali (NULL/Xmas): {n}",
+                       "Combinazioni di flag che i programmi normali non usano: tipiche di scansioni evasive.",
+                       "Identifica la sorgente e verifica quali porte ha sondato.",
+                       (src, None, n, a, b, []), ip=src, proto="tcp")
+
+
+PACKET_RULES = [smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, odd_flags]
+
 # Zeek in JSON omette i campi vuoti: se la colonna manca, nessuna riga ha quel valore.
 OPTIONAL = ("exception", "username", "user", "auth_success", "orig_bytes", "mime_type",
             "rcode_name", "query", "reply_code", "fc_request", "func")
 
 
-def detect(db) -> dict:
+def detect(db, packets_path=None) -> dict:
+    """packets_path: packets.duckdb, se l'indice è pronto (abilita le regole sui pacchetti)."""
     tables = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
     items, skipped = [], []
+    if packets_path:
+        try:
+            db.execute(f"ATTACH '{str(packets_path).replace(chr(39), chr(39) * 2)}' AS pk (READ_ONLY)")
+            if "icmp_type" not in {r[0] for r in db.execute("DESCRIBE pk.packets").fetchall()}:
+                skipped.append("regole sui pacchetti: indice creato da una versione precedente, ricarica il PCAP")
+            else:
+                for rule in PACKET_RULES:
+                    try:
+                        items += list(rule(db))
+                    except Exception as exc:
+                        skipped.append(f"{rule.__name__}: {str(exc).splitlines()[0]}")
+        except Exception as exc:
+            skipped.append(f"regole sui pacchetti: {str(exc).splitlines()[0]}")
     for table, rule in RULES:
         if table in tables:
             try:

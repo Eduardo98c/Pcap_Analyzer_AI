@@ -2,7 +2,7 @@ import subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 import duckdb
-from scapy.all import (DNS, DNSQR, ICMP, IP, TCP, UDP, Dot1Q, Ether, IPv6,
+from scapy.all import (ARP, DNS, DNSQR, ICMP, IP, TCP, UDP, Dot1Q, Ether, IPv6,
                        IPv6ExtHdrHopByHop, wrpcap, wrpcapng)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -10,6 +10,7 @@ import ai
 import app
 import engine
 import findings
+import payloads
 import reader
 from fastapi.testclient import TestClient
 
@@ -111,13 +112,71 @@ class Tests(unittest.TestCase):
         try:
             analysis = ai.report(found["items"], lambda f: [])
             self.assertEqual(analysis["summary"], "Risposta <tag> & prova")
-            reply = ai.chat([{"role": "user", "content": "ciao"}], found["items"], ["zeek_conn"], lambda t, q: [])
+            reply = ai.chat([{"role": "user", "content": "ciao"}], found["items"], ["zeek_conn"], lambda t, q: [], lambda r: [])
             self.assertEqual(reply["queries"], ["zeek_conn: X"])
         finally:
             ai.call = real
         for extra in (None, analysis):
             pdf = report.build({"name": "<x>.pcap"}, found, {}, extra)
             self.assertTrue(pdf.startswith(b"%PDF"))
+
+    def test_payload(self):
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        up = e / IP(src="10.0.0.1", dst="10.0.0.2") / TCP(sport=4000, dport=80, flags="PA", seq=1)
+        down = e / IP(src="10.0.0.2", dst="10.0.0.1") / TCP(sport=80, dport=4000, flags="PA", seq=9)
+        request = (b"POST /login?u=a' or '1'='1 HTTP/1.1\r\nAuthorization: Basic c2VncmV0bw==\r\n"
+                   b"Cookie: sid=abc123\r\n\r\nuser=mario&password=segreto")
+        pkts = [up / request, up / request, down / b"HTTP/1.1 200 OK\r\n\r\nroot /bin/bash",
+                e / IP(src="10.0.0.1", dst="10.0.0.2") / TCP(sport=5000, dport=502, flags="PA") /
+                bytes.fromhex("000100000006010600100007")]
+        for i, p in enumerate(pkts):
+            p.time = 100 + i
+        pcap = self.dir / "p.pcap"
+        wrpcap(str(pcap), pkts)
+        engine.build_index(pcap, self.dir)
+        conn = {"uid": "A", "id.orig_h": "10.0.0.1", "id.orig_p": 4000, "id.resp_h": "10.0.0.2",
+                "id.resp_p": 80, "proto": "tcp", "ts": 100.0, "duration": 5.0}
+        with duckdb.connect(str(self.dir / "packets.duckdb"), read_only=True) as db:
+            got = payloads.extract(db, pcap, conn)
+            ot = payloads.extract(db, pcap, dict(conn, **{"id.orig_p": 5000, "id.resp_p": 502}))
+        client, server = got["streams"]
+        self.assertEqual(client["bytes"], len(request))  # ritrasmissione scartata
+        for secret in ("c2VncmV0bw", "abc123", "segreto"):
+            self.assertNotIn(secret, ai.compact([got]))
+        self.assertIn("possibile SQL injection", client["indicators"])
+        self.assertIn("comandi di shell", server["indicators"])
+        self.assertEqual(ot["industrial"][0]["modbus.func_code"], "6")
+        self.assertLessEqual(len(ai.compact([got, got, got], 2000)), 2000)
+
+    def test_packet_rules(self):
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        pkts = []
+        for i in range(40):  # smurf: 40 host rispondono a una vittima che non ha chiesto nulla
+            pkts += [e / IP(src=f"10.0.0.{10 + i}", dst="10.0.0.5") / ICMP(type=0)] * 5
+        pkts += [e / IP(src="10.0.0.5", dst="10.0.0.255") / ICMP(type=8)] * 6
+        for i in range(60):  # normale: un monitor fa ping a 60 host e riceve 60 risposte
+            pkts += [e / IP(src="10.0.1.1", dst=f"10.0.2.{i}") / ICMP(type=8),
+                     e / IP(src=f"10.0.2.{i}", dst="10.0.1.1") / ICMP(type=0)]
+        pkts += [Ether(src=m, dst="ff:ff:ff:ff:ff:ff") / ARP(op=2, psrc="10.0.0.1", hwsrc=m) for m in
+                 ("02:aa:00:00:00:01", "02:aa:00:00:00:02")]
+        pkts += [e / IP(src=f"172.16.{i // 250}.{i % 250 + 1}", dst="10.0.0.2") / TCP(sport=1000 + i, dport=80, flags="S")
+                 for i in range(1200)]
+        pkts += [e / IP(src="10.0.0.66", dst="10.0.0.2") / TCP(sport=3000 + i, dport=80, flags=0) for i in range(12)]
+        for i, p in enumerate(pkts):
+            p.time = 1000 + i * 0.001
+        pcap = self.dir / "r.pcap"
+        wrpcap(str(pcap), pkts)
+        engine.build_index(pcap, self.dir)
+        with duckdb.connect() as db:
+            found = findings.detect(db, self.dir / "packets.duckdb")
+        self.assertEqual(found["skipped"], [])
+        titles = [f["title"] for f in found["items"]]
+        for expected in ("Possibile attacco smurf: 40 host rispondono a 10.0.0.5", "Echo ICMP verso un indirizzo di broadcast: 6",
+                         "10.0.0.1 annunciato da 2 MAC diversi", "Possibile SYN flood su 10.0.0.2:80", "flag anomali"):
+            self.assertTrue(any(expected in t for t in titles), (expected, titles))
+        self.assertEqual(sum("smurf" in t for t in titles), 1)  # il monitor legittimo non è segnalato
+        self.assertEqual(found["items"][0]["table"], "packets")
+        self.assertEqual([f["packet_filter"]["ip"] for f in found["items"] if "smurf" in f["title"]], ["10.0.0.5"])
 
     def test_api_flow(self):
         def fake_zeek(pcap, log_dir):  # qui Docker non c'è
@@ -148,6 +207,7 @@ class Tests(unittest.TestCase):
             self.assertIn("Dst Port: 443", client.get(url + "/packets/4").json()["text"])
             self.assertEqual(client.get(url + "/packets?ip=boh").status_code, 400)
             self.assertEqual(client.get(url + "/findings").json()["skipped"], [])
+            self.assertEqual(client.get(url + "/payload?ref=A").json()[0]["uid"], "A")
             self.assertEqual(client.get(url + "/overview").json()["timeline"]["values"][0], 1)
             self.assertTrue(client.get(url + "/report").content.startswith(b"%PDF"))
             self.assertEqual(client.get(url + "/report?with_ai=true").status_code, 409)

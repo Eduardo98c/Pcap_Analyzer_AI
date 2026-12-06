@@ -20,6 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import ai
 import engine
 import findings
+import payloads
 import reader
 import report
 
@@ -125,6 +126,7 @@ def delete_job(job_id: str, request: Request):
         raise HTTPException(409, "Analisi ancora in corso")
     shutil.rmtree(folder)
     del jobs[job_id]
+    cache.pop(job_id, None)
     return {"ok": True}
 
 
@@ -206,7 +208,7 @@ def packets(job_id: str, ip: str = "", port: int | None = None, peer: str = "",
     with database(job_id, "packets") as db:
         total = db.execute(f"SELECT count(*) FROM packets {where}", params).fetchone()[0]
         data = rows(db.execute(
-            "SELECT frame, ts, length, src_ip, src_port, dst_ip, dst_port, transport, tcp_flags "
+            "SELECT frame, ts, length, src_ip, src_port, dst_ip, dst_port, transport, tcp_flags, icmp_type, arp_op "
             f"FROM packets {where} ORDER BY frame LIMIT {PAGE} OFFSET ?", params + [max(page, 0) * PAGE]))
     return {"rows": data, "total": total, "page_size": PAGE, "limit": FLOW_LIMIT}
 
@@ -237,14 +239,63 @@ ai_state: dict[str, dict] = {}
 
 
 def get_findings(job_id: str) -> dict:
-    if job_id not in cache:
+    ready = jobs[job_id].get("index") == "pronto"
+    if job_id not in cache or cache[job_id][0] != ready:  # le regole sui pacchetti servono l'indice
+        path = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16] / "packets.duckdb" if ready else None
         with database(job_id, "zeek") as db:
-            cache[job_id] = findings.detect(db)
-    return cache[job_id]
+            cache[job_id] = (ready, findings.detect(db, path))
+    return cache[job_id][1]
 
 
 def search_rows(job_id: str, table: str, text: str, limit: int = 15) -> list[dict]:
+    if table == "packets":  # problemi trovati sui pacchetti: il testo è l'IP
+        try:
+            return packets(job_id, ip=(text.split() or [""])[0])["rows"][:limit]
+        except HTTPException:
+            return []
     return logs(job_id, table, q=text)["rows"][:limit]
+
+
+def session_payload(job_id: str, uid: str) -> dict:
+    with database(job_id, "zeek") as db:
+        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    if not found:
+        raise HTTPException(404, "Sessione non presente in conn.log")
+    with database(job_id, "packets") as db:
+        try:
+            return payloads.extract(db, job_dir(job_id) / "capture.pcap", found[0])
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(500, str(exc))
+
+
+def read_payload(job_id: str, reference: str) -> list[dict]:
+    """reference = ID di un problema (P3) oppure uid Zeek."""
+    reference = reference.strip()
+    match = next((f for f in get_findings(job_id)["items"] if f["id"] == reference.upper()), None)
+    uids = match["uids"] if match else [reference]
+    out = []
+    for uid in uids[:3]:
+        try:
+            out.append(session_payload(job_id, uid))
+        except HTTPException as exc:
+            out.append({"uid": uid, "notes": [str(exc.detail)], "streams": [], "industrial": []})
+    if not out:
+        out.append({"uid": "-", "notes": ["Questo problema non ha sessioni collegate."], "streams": [], "industrial": []})
+    return out
+
+
+@app.get("/api/jobs/{job_id}/payload")
+def payload_api(job_id: str, ref: str):
+    return read_payload(job_id, ref)
+
+
+@app.post("/api/jobs/{job_id}/payload/explain")
+def explain_api(job_id: str, body: dict, request: Request):
+    require_header(request)
+    try:
+        return {"answer": ai.explain_payload(read_payload(job_id, str(body.get("ref", ""))))}
+    except ai.AIError as exc:
+        raise HTTPException(503, str(exc))
 
 
 def ai_file(job_id: str) -> Path:
@@ -280,7 +331,13 @@ def run_ai(job_id: str, items: list[dict]) -> None:
     try:
         def evidence(f):
             text = f["uids"][0] if f["uids"] else f["search"]
-            return search_rows(job_id, f["table"], text, 6)
+            found = search_rows(job_id, f["table"], text, 6)
+            if f["severity"] in ("critica", "alta") and f["uids"]:
+                try:
+                    found.insert(0, {"payload": ai.compact(read_payload(job_id, f["id"]), 2200)})
+                except Exception as exc:  # senza payload l'analisi prosegue sui log
+                    found.insert(0, {"payload": f"non disponibile: {exc}"})
+            return found
 
         result = ai.report(items, evidence, lambda done, total: ai_state[job_id].update(done=done, total=total))
         result["status"] = "pronto"
@@ -318,7 +375,8 @@ def chat_api(job_id: str, body: dict, request: Request):
     items = get_findings(job_id)["items"]
     try:
         return ai.chat(history, items, list(jobs[job_id].get("zeek_tables", {})),
-                       lambda table, text: search_rows(job_id, table, text))
+                       lambda table, text: search_rows(job_id, table, text),
+                       lambda reference: read_payload(job_id, reference))
     except ai.AIError as exc:
         raise HTTPException(503, str(exc))
 
