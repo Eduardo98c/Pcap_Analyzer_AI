@@ -1,0 +1,174 @@
+"""Lettore pcap/pcapng: legge solo le intestazioni e ricorda dove sta ogni pacchetto."""
+import ipaddress
+import struct
+from functools import lru_cache
+
+COLUMNS = {"frame": "BIGINT", "ts": "DOUBLE", "length": "INTEGER", "src_ip": "VARCHAR",
+           "dst_ip": "VARCHAR", "src_port": "INTEGER", "dst_port": "INTEGER",
+           "transport": "VARCHAR", "tcp_flags": "INTEGER", "file_offset": "BIGINT",
+           "caplen": "INTEGER", "linktype": "INTEGER"}
+MAX_CAPLEN = 16 * 1024 * 1024
+PCAP_MAGIC = {b"\xd4\xc3\xb2\xa1": ("<", 1e-6), b"\xa1\xb2\xc3\xd4": (">", 1e-6),
+              b"\x4d\x3c\xb2\xa1": ("<", 1e-9), b"\xa1\xb2\x3c\x4d": (">", 1e-9)}
+
+
+class CaptureError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=65536)
+def ip_text(raw: bytes) -> str:
+    return str(ipaddress.ip_address(raw))
+
+
+def decode(data: bytes, linktype: int):
+    """(src_ip, dst_ip, src_port, dst_port, transport, tcp_flags); None dove non c'è."""
+    empty = (None,) * 6
+    try:
+        if linktype == 1:                      # Ethernet
+            etype, pos = data[12] << 8 | data[13], 14
+        elif linktype == 113:                  # Linux cooked
+            etype, pos = data[14] << 8 | data[15], 16
+        elif linktype in (12, 101, 228, 229):  # IP senza livello 2
+            etype, pos = (0x86DD if data[0] >> 4 == 6 else 0x0800), 0
+        else:
+            return empty
+        while etype in (0x8100, 0x88A8, 0x9100):  # VLAN
+            etype, pos = data[pos + 2] << 8 | data[pos + 3], pos + 4
+        first_fragment = True
+        if etype == 0x0800:
+            proto = data[pos + 9]
+            src, dst = data[pos + 12:pos + 16], data[pos + 16:pos + 20]
+            first_fragment = not ((data[pos + 6] & 0x1F) << 8 | data[pos + 7])
+            pos += (data[pos] & 0x0F) * 4
+        elif etype == 0x86DD:
+            proto = data[pos + 6]
+            src, dst = data[pos + 8:pos + 24], data[pos + 24:pos + 40]
+            pos += 40
+            while proto in (0, 43, 44, 51, 60):  # header di estensione
+                if proto == 44:
+                    first_fragment = not ((data[pos + 2] << 8 | data[pos + 3]) >> 3)
+                    size = 8
+                else:
+                    size = (data[pos + 1] + 2) * 4 if proto == 51 else (data[pos + 1] + 1) * 8
+                proto, pos = data[pos], pos + size
+        else:
+            return empty
+        if len(src) not in (4, 16) or len(dst) != len(src):
+            return empty
+        src, dst = ip_text(src), ip_text(dst)
+        name = {1: "icmp", 6: "tcp", 17: "udp", 58: "icmp"}.get(proto)
+        sport = dport = flags = None
+        if first_fragment and proto in (6, 17) and len(data) >= pos + 4:
+            sport, dport = data[pos] << 8 | data[pos + 1], data[pos + 2] << 8 | data[pos + 3]
+            if proto == 6 and len(data) > pos + 13:
+                flags = data[pos + 13]
+        return src, dst, sport, dport, name, flags
+    except IndexError:  # pacchetto troncato
+        return empty
+
+
+def _records_pcap(f, magic):
+    endian, unit = PCAP_MAGIC[magic]
+    header = f.read(20)
+    if len(header) < 20:
+        raise CaptureError("intestazione pcap incompleta")
+    linktype = struct.unpack(endian + "I", header[16:])[0] & 0xFFFF
+    record = struct.Struct(endian + "IIII")
+    offset = 24
+    while True:
+        head = f.read(16)
+        if not head:
+            return
+        if len(head) < 16:
+            raise CaptureError("file troncato")
+        sec, frac, caplen, length = record.unpack(head)
+        if caplen > MAX_CAPLEN:
+            raise CaptureError("record non valido")
+        data = f.read(caplen)
+        if len(data) < caplen:
+            raise CaptureError("file troncato")
+        yield sec + frac * unit, length, offset + 16, linktype, data
+        offset += 16 + caplen
+
+
+def _records_pcapng(f):
+    f.seek(0)
+    offset, endian, interfaces = 0, "<", []
+    while True:
+        head = f.read(8)
+        if not head:
+            return
+        if len(head) < 8:
+            raise CaptureError("file troncato")
+        extra = b""
+        if head[:4] == b"\n\r\r\n":  # nuova sezione: cambia l'ordine dei byte
+            extra = f.read(4)
+            endian = "<" if extra == b"\x4d\x3c\x2b\x1a" else ">"
+            interfaces = []
+        kind, size = struct.unpack(endian + "II", head)
+        if size < 12 or size > MAX_CAPLEN + 65536 or size % 4:
+            raise CaptureError("blocco pcapng non valido")
+        body = extra + f.read(size - 8 - len(extra))
+        if len(body) < size - 8:
+            raise CaptureError("file troncato")
+        if kind == 1:  # descrizione interfaccia
+            linktype, unit, pos = struct.unpack_from(endian + "H", body)[0], 1e-6, 8
+            while pos + 4 <= len(body) - 4:
+                code, olen = struct.unpack_from(endian + "HH", body, pos)
+                if code == 0:
+                    break
+                if code == 9 and olen:
+                    v = body[pos + 4]
+                    unit = 2.0 ** -(v & 127) if v & 128 else 10.0 ** -v
+                pos += 4 + (olen + 3) // 4 * 4
+            interfaces.append((linktype, unit))
+        elif kind == 6:  # pacchetto
+            iface, high, low, caplen, length = struct.unpack_from(endian + "IIIII", body)
+            if iface >= len(interfaces) or caplen > len(body) - 24:
+                raise CaptureError("pacchetto pcapng non valido")
+            linktype, unit = interfaces[iface]
+            yield ((high << 32) | low) * unit, length, offset + 28, linktype, body[20:20 + caplen]
+        elif kind in (2, 3):
+            raise CaptureError("blocco pcapng obsoleto o senza orario: converti il file con editcap")
+        offset += size
+
+
+def records(f):
+    magic = f.read(4)
+    if magic in PCAP_MAGIC:
+        return _records_pcap(f, magic)
+    if magic == b"\n\r\r\n":
+        return _records_pcapng(f)
+    raise CaptureError("il file non è un pcap o pcapng")
+
+
+def write_index(pcap, tsv, progress=lambda fraction: None):
+    """Scrive l'indice in TSV. Ritorna (pacchetti, avviso)."""
+    size, count, warning = max(pcap.stat().st_size, 1), 0, ""
+    with pcap.open("rb", buffering=1 << 20) as f, tsv.open("w", newline="\n") as out:
+        try:
+            for ts, length, offset, linktype, data in records(f):
+                count += 1
+                fields = decode(data, linktype)
+                out.write("\t".join("" if v is None else str(v) for v in (
+                    count, f"{ts:.9f}", length, *fields, offset, len(data), linktype)) + "\n")
+                if count % 100_000 == 0:
+                    progress(offset / size)
+        except (CaptureError, struct.error) as exc:
+            if not count:
+                raise CaptureError(str(exc)) from exc
+            warning = f"lettura interrotta dopo {count} pacchetti: {exc}"
+    return count, warning
+
+
+def write_subset(pcap, rows, dest):
+    """Mini pcap dai pacchetti indicati: rows = [(ts, length, offset, caplen, linktype)]."""
+    if len({r[4] for r in rows}) > 1:
+        raise CaptureError("pacchetti di interfacce con tipi diversi")
+    with pcap.open("rb") as src, dest.open("wb") as out:
+        out.write(struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, MAX_CAPLEN, rows[0][4]))
+        for ts, length, offset, caplen, _ in rows:
+            sec, nano = divmod(round(ts * 1e9), 1_000_000_000)
+            src.seek(offset)
+            out.write(struct.pack("<IIII", sec, nano, caplen, length) + src.read(caplen))

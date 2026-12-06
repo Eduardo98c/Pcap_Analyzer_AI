@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.build_venv/
+build/
+dist/
+*.spec
+# dati dell'utente: la mappatura contiene i valori ORIGINALI, non va mai pubblicata
+analisi/
+
+# ambienti virtuali
+venv/
+.venv/
+env/
+.DS_Store

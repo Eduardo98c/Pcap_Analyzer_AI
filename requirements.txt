@@ -1,0 +1,4 @@
+duckdb>=1.1
+fastapi>=0.110
+uvicorn>=0.29
+reportlab>=4.0

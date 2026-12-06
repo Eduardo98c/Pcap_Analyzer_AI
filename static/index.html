@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pcap_Analyzer_AI</title><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside>
+  <div class="brand">Pcap_Analyzer_AI</div>
+  <label id="drop" class="btn primary">+ Nuova analisi<small>trascina qui un PCAP</small>
+    <input id="file" type="file" accept=".pcap,.pcapng,.cap" hidden></label>
+  <p id="upload" role="status"></p>
+  <nav id="menu"></nav>
+  <h4>Analisi salvate</h4>
+  <ul id="jobs"></ul>
+</aside>
+<main>
+  <header><div><h1 id="title">Benvenuto</h1><p id="sub">Carica un PCAP: parsing, problemi e traffico in un click.</p></div><div id="status"></div></header>
+  <section id="view"></section>
+</main>
+<dialog id="detail"><form method="dialog"><button class="btn">Chiudi</button></form><pre></pre></dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>
