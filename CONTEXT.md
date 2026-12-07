@@ -15,7 +15,7 @@ italiano. L'interfaccia, i messaggi e i report sono **in italiano**. Caso di tes
 (2.274.747 pacchetti, ~943.000 connessioni Zeek, traffico industriale con Modbus e DNP3).
 
 ## 2. Stack e dipendenze
-- Python 3.10+ (non usare API 3.11+: es. `hashlib.file_digest` ha già causato un errore all'utente).
+- Python **3.11+** (l'utente ha la 3.13.8). Provato su 3.11, 3.13, 3.14 e 3.15 beta. Dalla 3.10 alla 3.11 l'indice dei pacchetti è circa il 30% più veloce. Usa pure API 3.11+ (`hashlib.file_digest`, `datetime.UTC`).
 - FastAPI + uvicorn (backend), DuckDB (dati), ReportLab (PDF). `requirements.txt`: duckdb, fastapi, uvicorn, reportlab.
 - Strumenti esterni: **Zeek** via Docker (`zeek/zeek:latest`), **tshark** (solo per dettaglio pacchetto e payload).
 - IA locale opzionale: LM Studio, API compatibile OpenAI su `http://127.0.0.1:1234`.
@@ -26,7 +26,7 @@ italiano. L'interfaccia, i messaggi e i report sono **in italiano**. Caso di tes
 ## 3. Struttura dei file
 ```
 Pcap_Analyzer_AI/
-├── app.py            Web app FastAPI: job, API REST, cache, thread di background (407 righe)
+├── app.py            Web app FastAPI: job, API REST, cache, thread di background
 ├── engine.py         Orchestrazione: Zeek (Docker) + indice pacchetti -> DuckDB; CLI
 ├── reader.py         Lettore pcap/pcapng in Python puro: legge solo le intestazioni, ricorda l'offset
 ├── findings.py       Regole di rilevamento -> problemi con gravità (Zeek + pacchetti)
@@ -37,7 +37,7 @@ Pcap_Analyzer_AI/
 │   ├── index.html    Pagina unica (sidebar + main + due dialog)
 │   ├── app.js        Interfaccia (vanilla JS, solo textContent, mai innerHTML)
 │   └── style.css     Tema chiaro, sidebar scura
-├── tests/test_engine.py   8 test (unittest)
+├── tests/test_engine.py   19 test (unittest)
 ├── requirements.txt, README.md, CONTEXT.md
 └── analisi/          (creata a runtime) dati delle analisi
 ```
@@ -68,7 +68,7 @@ index_s, zeek_s, zeek_tables {tabella: righe}, warnings[], total_s`. Al riavvio 
 `packets.duckdb` / tabella `packets` (colonne in `reader.COLUMNS`, l'ordine deve combaciare con `write_index`):
 `frame, ts, length, src_ip, dst_ip, src_port, dst_port, transport (tcp|udp|icmp|icmpv6|arp|NULL), tcp_flags (bitmask
 FIN=1 SYN=2 RST=4 PSH=8 ACK=16 URG=32 ECE=64 CWR=128), icmp_type, icmp_code, arp_op, arp_sha, arp_spa, arp_tpa,
-file_offset, caplen, linktype`. Per ARP `src_ip`/`dst_ip` sono IP mittente/destinatario. Le porte mancano per i frammenti IP
+eth_src, eth_dst (MAC, solo link-type Ethernet), file_offset, caplen, linktype`. Per ARP `src_ip`/`dst_ip` sono IP mittente/destinatario. Le porte mancano per i frammenti IP
 successivi al primo. Supporto link-type: Ethernet (+VLAN), Linux cooked, raw IP; IPv4/IPv6 con header di estensione.
 `zeek.duckdb`: una tabella per log, es. `zeek_conn, zeek_dns, zeek_http, zeek_ssl, zeek_ssh, zeek_ftp, zeek_files,
 zeek_modbus, zeek_dnp3, zeek_notice, zeek_weird`. Colonne con punto, es. `"id.orig_h"`: vanno **quotate**. Zeek JSON
@@ -80,9 +80,13 @@ Tutte sotto `/api`. Gli endpoint che modificano stato richiedono l'header `x-pca
 |---|---|
 | POST `/jobs?name=` | crea analisi (corpo = file) |
 | GET `/jobs`, GET/DELETE `/jobs/{id}` | elenco, stato, eliminazione (non se in corso) |
-| GET `/jobs/{id}/overview` | top sorgenti/destinazioni/porte/servizi/stati, timeline (60 intervalli), tabelle |
+| GET `/jobs/{id}/overview` | top sorgenti/destinazioni/porte/servizi/stati, timeline (60 intervalli, con byte se Zeek li ha), tabelle |
+| GET `/jobs/{id}/charts` | host per byte (inviati/ricevuti), servizi, protocolli, istogrammi di durata e byte per connessione (in cache) |
+| GET `/jobs/{id}/network?limit&host&problems` | mappa host: nodi e archi principali per byte (limit 10-400), gravità per nodo; `host` = solo vicini |
+| GET `/jobs/{id}/matrix` | matrice tra sottoreti /24 (prime 12 + "altre"), in cache |
+| GET `/jobs/{id}/l2?limit` | mappa dei MAC, associazioni MAC-IP, IP privati con più MAC (richiede l'indice con `eth_src`, altrimenti 409) |
 | GET `/jobs/{id}/logs/{table}?q&page&sort&desc` | log Zeek paginati (100/pagina), ricerca per parole in AND |
-| GET `/jobs/{id}/packets?ip&peer&port&sport&proto&start&end&page` | pacchetti; con `ip`+`peer` filtra la conversazione nei due sensi |
+| GET `/jobs/{id}/packets?ip&peer&port&sport&proto&start&end&mac&page` | pacchetti; con `ip`+`peer` filtra la conversazione nei due sensi |
 | GET `/jobs/{id}/packets/{frame}` | dettaglio con `tshark -V -x` su un mini pcap |
 | GET `/jobs/{id}/findings` | `{items, counts, skipped}` |
 | GET `/jobs/{id}/payload?ref=` | payload di un problema (`P3`) o di una sessione (uid Zeek) |
@@ -139,7 +143,13 @@ dettaglio fino a 200 problemi, top sorgenti/porte/servizi, limiti. Tutto il test
 caratteri di controllo (i contenuti arrivano dal traffico o dal modello). Due versioni: **tecnico** (senza IA) e **con IA**.
 
 ## 11. Interfaccia (static/app.js)
-Menu: Riepilogo, Problemi, Flussi, Log Zeek, Pacchetti, Assistente IA, Report. Stato globale in `state`.
+Menu: Riepilogo, Problemi, Rete, Livello 2, Flussi, Log Zeek, Pacchetti, Assistente IA, Report. Stato globale in `state`.
+Grafici **senza librerie** (offline): barre e istogrammi in DOM/CSS, ciambelle con `conic-gradient`, mappe in SVG con una disposizione
+a molle scritta in JS (`layout`, Fruchterman-Reingold, 250 iterazioni, ripetibile) e zoom/spostamento con rotella e trascinamento
+(`graphView`). Riepilogo: timeline con interruttore connessioni/byte e striscia dei periodi con problemi, host per byte,
+servizi, protocolli, istogrammi, stati. Rete: mappa host (filtri: numero di collegamenti, solo host con problemi, vicini di un
+IP) + matrice /24. Livello 2: mappa dei MAC (arancione = probabile router con >=10 IP), tabelle dispositivi e IP con più MAC.
+Tutti i dati dei grafici si calcolano **on demand** con una query ciascuno: nulla in più al caricamento.
 `draw()` mostra la sezione solo quando i dati necessari sono pronti. Dal problema: "Vedi le evidenze" (log o pacchetti
 filtrati), "Analizza payload", "Chiedi all'IA". Dai Flussi: clic su una riga -> pacchetti della conversazione ->
 "Analizza payload" / dettaglio pacchetto. **Regola ferrea: i dati del PCAP si scrivono solo con `textContent`**
@@ -150,33 +160,108 @@ nel vecchio progetto).
 `python -m unittest discover tests` (richiede scapy, httpx, tshark). Test: `test_reader_matches_tshark` (il lettore dà gli
 stessi IP/porte/lunghezze/orari di tshark su pcap e pcapng), `test_truncated_and_invalid`, `test_zeek_json_loader`,
 `test_findings`, `test_report_and_ai` (LM Studio simulato), `test_payload` (oscuramento, ritrasmissioni, Modbus),
-`test_packet_rules` (smurf, ARP, SYN flood, caso legittimo non segnalato), `test_api_flow` (API completa con Zeek simulato).
+`test_packet_rules` (smurf, ARP, SYN flood, caso legittimo non segnalato), `test_charts_with_bytes` (grafici con byte e durate), `test_api_flow` (API completa con Zeek simulato, comprese rete, matrice e MAC).
 **Zeek reale non è testato in sandbox** (niente Docker): l'utente l'ha provato sul suo PC.
 
 ## 13. Stato verificato
 - Provato dall'utente su Windows: Zeek completo sul pcap da 2,2 M pacchetti (log di 18 tipi, 942.954 connessioni; 103 s),
   flussi e pacchetti "funzionano bene"; la prima versione dell'indice con tshark richiedeva 208 s.
-- Misurato in sandbox (pcap sintetico 2,27 M pacchetti): indice con `reader.py` ~7-11 s; regole sui pacchetti <1 s;
-  regole Zeek su 943.000 connessioni sintetiche 0,3 s.
+- Misurato in sandbox (dati sintetici): indice di 2,27 M pacchetti con `reader.py` ~11-13 s (con MAC); regole sui pacchetti <1 s;
+  regole Zeek su 943.000 connessioni 0,3 s; overview/charts 0,13 s, matrice 0,2 s, mappa host con 300 archi 0,5 s.
 - Provato solo con dati e modello IA **simulati**: interfaccia completa, chat, report PDF, payload, regole.
 - **Non ancora verificato su dati reali:** qualità delle regole (falsi positivi/negativi), risposte del modello locale,
   tempi di estrazione payload sul file vero, rilevamento sul PCAP smurf dell'utente.
 
 ## 14. Limiti noti
 pcapng con blocchi obsoleti/senza orario non supportati; nessun riassemblaggio TCP completo; TLS/SSH illeggibili;
-IPv6 e ICMPv6 solo parzialmente sfruttati nelle regole; nessuna autenticazione (app solo locale); Zeek single-thread
+IPv6 e ICMPv6 solo parzialmente sfruttati nelle regole; i MAC esistono solo per cattura Ethernet (non Linux cooked/raw IP) e non c'è il nome del produttore (OUI); nessuna autenticazione (app solo locale); Zeek single-thread
 (103 s sul file di prova da 2,2 milioni di pacchetti, sul PC dell'utente); la copia del PCAP resta in `analisi/` finché non si elimina l'analisi; regole
 euristiche senza firme di malware (Suricata eventualmente come passaggio opzionale futuro).
 
 ## 15. Idee in coda
 Suricata opzionale in background; scarico del pcap di una sessione; regole su TLS (certificati scaduti, SNI), DNS
-tunneling più fine, movimenti laterali; grafici di rete; pulizia automatica dei dati vecchi; applicare il brand
-Consulthink; split del pcap per flusso per parallelizzare Zeek su file multi-GB.
+tunneling più fine, movimenti laterali; statistiche DNS/HTTP/TLS (domini, user agent, SNI); produttore dei MAC (OUI);
+trascinamento dei nodi nelle mappe; pulizia automatica dei dati vecchi; applicare il brand Consulthink; split del pcap
+per flusso per parallelizzare Zeek su file multi-GB.
 
 ## 16. Convenzioni per chi modifica il codice
 - Testi per l'utente in italiano; commenti brevi. Niente dipendenze nuove senza motivo.
 - Non scrivere dati del PCAP in `innerHTML`; non passare input utente a shell o a SQL concatenato (usare parametri;
   i nomi di tabella/colonna vengono verificati contro l'elenco reale).
+- Nuovi grafici: una query per grafico in un endpoint dedicato, con limiti sul numero di righe; niente librerie esterne.
 - Nuove colonne dell'indice: aggiornare insieme `reader.COLUMNS`, l'ordine in `write_index`/`decode`, e avvisare che i
   vecchi indici vanno rigenerati.
 - Ogni modifica: eseguire i test e aggiornare questo file e il README.
+
+## 17. Zeek parallelo (engine.py)
+- `choose_parts(pcap, requested, marker)`: `ZEEK_PARTS` (predefinito 1 = esatto; auto/2/4/8 = parallelo) -> potenza di 2 (max 4, meta' dei core); 1 se pcap < 50 MB o marker `analisi/.zeek_parallel_off` presente.
+- `bpf_filter(k, n)`: parte k = `((ip[14]+ip[15]+ip[18]+ip[19]) & n-1) = k` (idem IPv6); il traffico non-IP va alla parte 0. Simmetrico: le due direzioni restano insieme.
+- `run_zeek_parts`: un solo container, n `zeek -C -r input.pcap -f <bpf>` in background, log in `zeek/p<k>/`.
+- `load_zeek_logs(db, dirs, check_overlap)`: unisce i `*.log` omonimi (`union_by_name`); con overlap controlla che nessuna coppia di IP di conn stia in piu' parti.
+- `build_zeek(pcap, work, parts, info)`: su errore/overlap ripiega su `run_zeek` singolo e scrive il marker. `info` -> `zeek_info` (parts, run_s, fallback) nel job; `index_info` (read_s, load_s).
+- CLI: `--zeek-parts`, `--verify` (confronto conteggi con Zeek singolo, exit 3 se diversi).
+- Rollback: `ZEEK_PARTS=1` o zip `Pcap_Analyzer_AI_prima_del_parallelo.zip`.
+- Stato: logica e script shell testati con Zeek finto; NON verificato con Zeek reale (da fare con `--verify` sul 4SICS; tempi attesi Zeek ~30-35 s, totale ~40 s, poi il collo di bottiglia e' l'indice).
+
+
+## 18. Correzioni dopo il test sul 4SICS
+- Byte: `app.byte_cols(cols)` preferisce `orig_ip_bytes/resp_ip_bytes`; orig_bytes (seq TCP) gonfiava a 145 GB. `findings.large_upload` usa la stessa colonna.
+- `histogram()` aggiunge "senza durata" per le conn con duration NULL (S0/REJ).
+- Parallelo: DHCP (porte 67/68/546/547) tutto nella parte 0; x509 deduplicato per fingerprint tra le parti; `--verify` stampa i flussi conn con conteggio diverso.
+- Misure utente (4SICS, parallelo 4): Zeek 52,3 s (run 40,6), indice 41,5 s (lettura 38,3), totale 53,2 s. Differenze osservate prima dei fix: conn +1, weird +1 (causa ignota), dhcp 10 vs 7, x509 15 vs 5.
+
+## 19. Seconda tornata (verify sul 4SICS + cambio modello)
+- Il verify dell'utente mostrava ancora dhcp 10 / x509 15: stava usando la versione senza i fix (nessuna riga "conn diversa" stampata). Va rilanciato con il nuovo zip.
+- Causa probabile conn+1/weird+1: in BPF `ip` non matcha i pacchetti con tag VLAN, che finivano tutti nella parte 0, mentre gli stessi flussi senza tag andavano per hash. Ora `bpf_filter` ha un solo `vlan` (ultimo) con lo stesso hash; verificato con tcpdump (somme uguali, flusso con/senza tag nella stessa parte). Ipotesi, da confermare col verify.
+- Marker `.zeek_parallel_off` solo per overlap di coppie IP; altri errori = fallback solo per quel run.
+- IA: `ai.models()` (usa /api/v0/models con stato loaded, fallback /v1/models); `ai.model(preferred)` riletto a ogni chiamata; menu modello in UI (localStorage "model"), passato come `model` a /api/ai?model=, POST ai, chat, payload/explain. Tool `cerca_problemi`; `search_rows` normalizza il nome tabella, errore con elenco tabelle, fallback parola per parola; risultati vuoti restituiscono un suggerimento al modello.
+
+## 20. Parallelo: esito e decisione
+- Verify utente dopo i fix VLAN/DHCP/x509: x509 ok (5); restano conn +1 (flusso 192.168.2.22:32823 -> 192.168.88.115:443 tcp: 1 singolo, 2 parallelo), weird +1, dhcp 10 vs 7. Causa non identificata (ipotesi: tunnel/DHCP con tag VLAN, timer di Zeek legati al tempo di rete del processo).
+- Tempi parallelo molto variabili: Zeek 52 s -> 61 s -> 70 s (singolo 84-100 s). Decisione: predefinito ora = Zeek singolo esatto (`ZEEK_PARTS=1`); parallelo opt-in.
+- `--verify` ora esegue `_diagnose`: tshark sui flussi diversi e sul DHCP (campi: vlan.id, ip.id, frammenti, flag TCP, seq...). Per indagare ancora: `--zeek-parts 4 --verify` e leggere queste righe.
+
+## 21. Land/SYN, varietà, approfondimento pacchetti
+- findings.py: regole pacchetti `land_attack` (src=dst e porte uguali, loopback escluso; seconda query: src=dst senza porte uguali, media) e `syn_only` (>=50 SYN verso dst:porta con SYN >= 90% dei pacchetti TCP verso quella destinazione; salta quelli già coperti da syn_flood). Helper `kind(f)`, `kinds(items)` (riepilogo per tipo), `pick(items, n)` (round-robin per tipo).
+- ai.py: `report()` usa `rules.pick(findings, MAX_FINDINGS)` (env AI_MAX_FINDINGS, def. 12); sintesi e contesto chat includono `kinds()`; nuovo tool chat `cerca_pacchetti` (callback `packets`, solo se fornito); `chat(..., preferred, packets)`.
+- app.py: `packet_sample(job_id, flt, limit)`; `run_ai(..., deep)`: se deep aggiunge `pacchetti_di_esempio` per problema (packet_filter, oppure src/dst) e payload anche per gravità bassa; POST /api/jobs/{id}/ai accetta `{model, deep}`.
+- report.py: tabella "Tipi di problema"; elenco dettaglio variato oltre 200.
+- UI: casella "Approfondisci anche con i pacchetti" (state.deep).
+
+## 22. Domande rapide (quick.py)
+- `quick.QUESTIONS` (18): chiave, etichetta, tabella, colonne richieste, builder SQL(c), needs_bytes. `available(db)`, `run(db, key)`, `schema(db)`; `byte_cols` vive qui (app.byte_cols e' un alias). Mai colonne password.
+- API: GET /api/jobs/{id}/quick (elenco con available) e /quick/{key} ({title, columns, rows, note}).
+- Chat: nuovo tool `statistiche(nome)`, contesto con tabelle e colonne reali (`columns_of`), istruzione di non promettere SQL/finestre; `ai.chat(..., preferred, packets, quick, columns)`.
+- UI: card "Domande rapide" nella sezione Assistente IA, tabella risultato e pulsante "Fai commentare all'IA" (riempie la bozza della chat).
+- Causa del problema: l'IA elencava capacita' inesistenti (zeek_email, window(1h), src_ip/dest_ip, state) perche' non conosceva le colonne e i tool.
+
+## 23. Domande rapide estese e "Chiedi all'IA" con prove
+- quick.py: `PACKET_QUESTIONS` (14, su pk.packets), `GROUPS`/`group_of`, `has_packets(db)`; totale 32 domande. `quick.run` gestisce entrambe; `statistiche` (tool chat) include anche le pk_*.
+- app.py: `quick_db(job_id)` (Zeek se c'e' + indice collegato come `pk`); `suggestions(job_id)` -> GET /api/jobs/{id}/suggestions ({text, focus?}); `packet_summary`, `evidence_for(job_id, f, deep)` (usata da run_ai e dalla chat); chat accetta `focus` (ID problema): allega problema+prove (deep sempre acceso) via `ai.chat(..., attach=)`.
+- ai.py: contesto con colonne reali anche di pk.packets; `attach` aggiunto all'ultimo messaggio utente.
+- UI: `sendChat(text, focus)` top-level (usata da Problemi, suggerimenti, risultati rapidi, casella); `state.busy`; pulsanti raggruppati; scroll all'ultima risposta. Provato con Playwright e IA finta: nessun errore JS, il prompt contiene riepilogo e campione pacchetti.
+
+## 24. Bug fix: errore 500 al primo uso della chat
+- Causa: `ATTACH ... AS pk` vale per l'intera istanza DuckDB (condivisa tra le connessioni allo stesso file): richieste concorrenti (quick, suggestions, findings, chat) fallivano con "database with name pk already exists". Riprodotto: 54 richieste su 80 in errore.
+- Fix: `db_lock` (RLock) in `quick_db` e `get_findings`, `DETACH DATABASE IF EXISTS pk` prima e dopo l'uso. Test `test_concurrent_quick_requests`.
+- Gestore globale delle eccezioni (JSON con tipo e messaggio, traccia nel terminale); `ai.call` cattura anche `http.client.HTTPException`.
+
+## 25. Velocita' di Zeek: stato e `--bench`
+- Misure utente (4SICS, 200 MB): singolo ~100 s (Zeek ~85-90 s + copia/caricamento ~10 s), indice ~40 s in parallelo ad esso. Il collo di bottiglia esatto e' Zeek single-thread.
+- I semafori/lock non servono: le differenze del parallelo vengono dallo stato interno di Zeek (DHCP xid, cache x509, weird sampling, flussi tunnelizzati/VLAN) e dalla partizione del pcap, non da race.
+- Nuovo: `docker_cmd()` con `ZEEK_TMPFS=1` (tmpfs /tmp, `ZEEK_TMPFS_SIZE`), DHCP con tag VLAN nella parte 0 (bpf_filter), `engine.bench()` / `--bench` (singolo, singolo+tmpfs, parallelo 2 e 4: tempi, IDENTICO/DIVERSO, flussi conn diversi). Predefinito invariato: Zeek singolo esatto.
+- Da fare dopo i numeri dell'utente: adottare la variante piu' veloce identica; se il parallelo resta diverso, analizzare il flusso 192.168.2.22:32823 -> 192.168.88.115:443 con la diagnostica tshark.
+
+## 26. Esito bench e nuovo filtro BPF
+- Bench utente (209 MB): singolo 108 s; singolo+tmpfs 101 s identico; parallelo 2 = 60 s e parallelo 4 = 47 s ma con conn +1 (flusso 192.168.2.22:32823 -> 192.168.88.115:443 tcp visto 2 volte), weird +1, dhcp 8 (2 parti) / 10 (4 parti) invece di 7. x509 ora identico (dedup per fingerprint).
+- Diagnosi: il difetto compare gia' con 2 parti e il dhcp dipende da n => pacchetti instradati male da `ip`/`vlan`, non una gara. Ipotesi: incapsulamenti non riconosciuti (QinQ, MPLS, PPPoE, tunnel).
+- `bpf_filter` riscritto: offset assoluti `ether[...]` per 5 incapsulamenti (`ENCAPS`: senza tag, VLAN, QinQ, PPPoE, MPLS 1 etichetta) x IPv4/IPv6; DHCP e tunnel (`SPECIAL_UDP`, proto 47/4/41) nella parte 0 insieme al resto non riconosciuto (`not (...)`). Solo Ethernet: con altri linktype il filtro non compila e `build_zeek` ripiega su Zeek singolo.
+- `bench` stampa `_diagnose` (tshark con `frame.protocols`) al primo confronto differente.
+- Test `test_bpf_partition_is_exact_across_encapsulations` (tcpdump): ogni pacchetto in una sola parte, stesso flusso con/senza incapsulamento nella stessa parte, DHCP e GRE nella parte 0. Distribuzione su many.pcap invariata (4SICS-like: 486796/648303/489070/650578).
+- Prossimo passo: l'utente rilancia `--bench`; se il parallelo risulta IDENTICO si puo' renderlo predefinito (anche con tmpfs).
+
+## 27. Terzo bench: timer di Zeek
+- Bench 3 (209 MB): singolo 103,6 s; singolo+tmpfs 98,8 s identico; parallelo 2 = 63 s (conn +1 stesso flusso, dhcp 8, weird 1.684); parallelo 4 = 47 s (conn +1, dhcp 10, weird 1.686). Il nuovo filtro con porte UDP di tunnel aveva peggiorato i weird (+2/+4 vs +1): porte rimosse da `SPECIAL_UDP`. La diagnosi tshark e' uscita vuota (stderr non mostrato): ora stampa codice e stderr.
+- Ipotesi: `max_timer_expires` (predefinito 300 timer/pacchetto) crea arretrato di timer con molte conn: il risultato dipende dal carico del processo, quindi lo Zeek singolo non e' un riferimento canonico (la porta riusata 32823 viene fusa in una sola conn). Fix da provare: `ZEEK_TIMERS=1` -> `zeek ... max_timer_expires=1000000` (`zeek_args()`, sostituzione di `@ARGS@` negli script).
+- `bench`: 4 varianti con riferimento per ciascuna ([0] standard; [1] singolo timer completi vs [0]; [2],[3] parallelo vs [1]). Se Zeek rifiuta l'assegnazione la variante e' FALLITA con stderr.
+- Se [2]/[3] IDENTICI a [1]: rendere predefiniti ZEEK_TIMERS=1, ZEEK_TMPFS=1 e parti=auto (e aggiornare il marker/fallback); altrimenti guardare la diagnosi.

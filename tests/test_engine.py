@@ -2,7 +2,7 @@ import subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 import duckdb
-from scapy.all import (ARP, DNS, DNSQR, ICMP, IP, TCP, UDP, Dot1Q, Ether, IPv6,
+from scapy.all import (ARP, DNS, DNSQR, ICMP, IP, TCP, UDP, Dot1Q, Ether, IPv6, Raw,
                        IPv6ExtHdrHopByHop, wrpcap, wrpcapng)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,6 +53,7 @@ class Tests(unittest.TestCase):
                 for ts, length, offset, link, data in reader.records(f):
                     d = reader.decode(data, link)
                     got.append((d[0], d[2], length, round(ts, 4)))
+                    self.assertEqual(d[12:], ("02:00:00:00:00:01", "02:00:00:00:00:02"))
                     self.assertEqual(path.read_bytes()[offset:offset + len(data)], data)
             self.assertEqual(got, self.tshark(path), name)
 
@@ -71,6 +72,208 @@ class Tests(unittest.TestCase):
         (self.dir / "conn.log").write_text('{"ts":1.0,"uid":"A","id.orig_h":"10.0.0.1"}\n')
         with duckdb.connect() as db:
             self.assertEqual(engine.load_zeek_logs(db, self.dir), {"zeek_conn": 1})
+
+    def test_parallel_zeek_merge_and_fallback(self):
+        import json
+        mk = lambda uid, a, b: json.dumps({"ts": 1.0, "uid": uid, "id.orig_h": a, "id.resp_h": b}) + "\n"
+        parts = []
+        for k, rows in enumerate(([("A", "10.0.0.1", "10.0.0.2")], [("B", "10.0.0.3", "10.0.0.4")])):
+            d = self.dir / f"p{k}"
+            d.mkdir()
+            (d / "conn.log").write_text("".join(mk(*r) for r in rows))
+            parts.append(d)
+        with duckdb.connect() as db:
+            self.assertEqual(engine.load_zeek_logs(db, parts, check_overlap=True), {"zeek_conn": 2})
+        (parts[1] / "conn.log").write_text(mk("C", "10.0.0.2", "10.0.0.1"))  # stessa coppia in due parti
+        with duckdb.connect() as db, self.assertRaises(RuntimeError):
+            engine.load_zeek_logs(db, parts, check_overlap=True)
+
+        # build_zeek: il parallelo sbaglia -> ripiega su Zeek singolo e disattiva il parallelo
+        big = self.dir / "x.pcap"
+        big.write_bytes(b"0")
+        work = self.dir / "w"
+        work.mkdir()
+        def fake_parts(pcap, log_dir, n):
+            raise RuntimeError("boom")
+        def fake_single(pcap, log_dir):
+            (log_dir / "conn.log").write_text(mk("S", "10.0.0.1", "10.0.0.2"))
+            return 0.0
+        old = engine.run_zeek_parts, engine.run_zeek
+        engine.run_zeek_parts, engine.run_zeek = fake_parts, fake_single
+        try:
+            info = {}
+            self.assertEqual(engine.build_zeek(big, work, parts=4, info=info), {"zeek_conn": 1})
+            self.assertEqual(info["parts"], 1)
+            self.assertIn("boom", info["fallback"])
+            marker = work.parent / ".zeek_parallel_off"
+            self.assertFalse(marker.exists())  # un errore qualsiasi non disattiva il parallelo
+            def overlap(pcap, log_dir, n):
+                raise RuntimeError("2 coppie di IP presenti in più parti")
+            engine.run_zeek_parts = overlap
+            engine.build_zeek(big, work, parts=4, info={})
+            self.assertTrue(marker.exists())  # un'incoerenza sì
+            self.assertEqual(engine.choose_parts(big, "auto", marker), 1)
+        finally:
+            engine.run_zeek_parts, engine.run_zeek = old
+
+    def test_choose_parts_and_bpf(self):
+        f = self.dir / "a.pcap"
+        f.write_bytes(b"0")
+        self.assertEqual(engine.choose_parts(f, "1"), 1)
+        self.assertEqual(engine.choose_parts(f, "6"), 4)   # potenza di 2
+        self.assertEqual(engine.choose_parts(f, "auto"), 1)  # file piccolo
+        self.assertEqual(engine.choose_parts(f), 1)  # predefinito: Zeek singolo, esatto
+        self.assertIn(" or not ((ether[12:2]", engine.bpf_filter(0, 4))  # il resto non riconosciuto va alla parte 0
+        self.assertNotIn(" or not ((ether[12:2]", engine.bpf_filter(1, 4))
+
+    def test_bytes_use_ip_bytes_and_dhcp_in_part0(self):
+        self.assertEqual(app.byte_cols({"orig_bytes", "resp_bytes", "orig_ip_bytes", "resp_ip_bytes"}),
+                         ("orig_ip_bytes", "resp_ip_bytes"))
+        self.assertEqual(app.byte_cols({"orig_bytes", "resp_bytes"}), ("orig_bytes", "resp_bytes"))
+        self.assertIsNone(app.byte_cols({"ts"}))
+        self.assertIn("ether[12:2] = 0x0800", engine.bpf_filter(0, 4))
+        self.assertIn("and not (", engine.bpf_filter(2, 4))
+
+    def test_find_problems_and_vlan_filter(self):
+        items = [{"id": "P1", "title": "ICMP smurf verso 10.0.0.2", "category": "ICMP", "meaning": "x", "src": None, "dst": "10.0.0.2"},
+                 {"id": "P2", "title": "Scansione porte", "category": "Scansione", "meaning": "y", "src": "1.1.1.1", "dst": None}]
+        for i in items:
+            i.update(severity="alta", count=1)
+        self.assertEqual([f["id"] for f in ai.find_problems(items, "Smurf attack")], ["P1"])
+        self.assertEqual(ai.find_problems(items, "zzz"), [])
+        self.assertNotIn("vlan", engine.bpf_filter(2, 4))  # offset assoluti: nessuno stato nascosto di libpcap
+
+    def test_quick_questions(self):
+        import json, quick
+        rows = [{"ts": 1.0 + i, "uid": f"C{i}", "id.orig_h": "10.0.0.1", "id.orig_p": 4000 + i, "id.resp_h": "8.8.8.8",
+                 "id.resp_p": 53, "proto": "udp", "service": "dns", "duration": 0.5, "orig_ip_bytes": 100, "resp_ip_bytes": 300,
+                 "orig_bytes": 10 ** 12, "conn_state": "SF"} for i in range(3)]
+        (self.dir / "conn.log").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (self.dir / "dns.log").write_text(json.dumps({"ts": 1.0, "uid": "D", "id.orig_h": "10.0.0.1", "query": "a.test",
+                                                      "rcode_name": "NXDOMAIN"}) + "\n")
+        with duckdb.connect() as db:
+            engine.load_zeek_logs(db, self.dir)
+            keys = {q["key"]: q["available"] for q in quick.available(db)}
+            self.assertTrue(keys["host_traffic"] and keys["dns_nx"] and not keys["modbus_funcs"])
+            top = quick.run(db, "host_traffic")
+            self.assertEqual(top["rows"][0][3], 1200)  # byte IP reali, non i 10^12 di orig_bytes
+            self.assertEqual(quick.run(db, "dns_nx")["rows"][0][1], 1)
+            self.assertIn("non disponibili", quick.run(db, "modbus_funcs")["note"])
+            for key in quick.INDEX:  # nessuna query deve rompersi, anche con colonne mancanti
+                quick.run(db, key)
+
+    def test_quick_packet_questions(self):
+        import quick
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        pkts = [e / IP(src=f"10.0.0.{i % 5 + 1}", dst="10.0.0.9") / TCP(sport=2000 + i, dport=80, flags="S") for i in range(60)]
+        wrpcap(str(self.dir / "q.pcap"), pkts)
+        engine.build_index(self.dir / "q.pcap", self.dir)
+        with duckdb.connect() as db:  # nessun log Zeek: le domande sui pacchetti funzionano comunque
+            db.execute(f"ATTACH '{self.dir / 'packets.duckdb'}' AS pk (READ_ONLY)")
+            avail = {q["key"]: q["available"] for q in quick.available(db)}
+            self.assertTrue(avail["pk_syn"] and avail["pk_flags"] and not avail["host_traffic"])
+            self.assertEqual(quick.run(db, "pk_flags")["rows"], [["SYN", 60]])
+            self.assertEqual(quick.run(db, "pk_syn")["rows"][0][1], 12)
+            for key in quick.PK_INDEX:
+                quick.run(db, key)
+        self.assertGreaterEqual(len(quick.QUESTIONS) + len(quick.PACKET_QUESTIONS), 30)
+
+    def test_concurrent_quick_requests(self):
+        """Regressione: richieste in parallelo collegavano 'pk' due volte ("database already exists")."""
+        from concurrent.futures import ThreadPoolExecutor
+        def fake_zeek(pcap, log_dir):
+            (log_dir / "conn.log").write_text('{"ts":1.0,"uid":"A","id.orig_h":"10.0.0.1","id.resp_h":"10.0.0.2"}\n')
+            return 0.0
+        path = self.dir / "c.pcap"
+        wrpcap(str(path), sample())
+        real_zeek, real_data = engine.run_zeek, app.DATA
+        engine.run_zeek, app.DATA = fake_zeek, self.dir / "data"
+        try:
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            job = client.post("/api/jobs?name=c.pcap", content=path.read_bytes(), headers={"x-pcap-analyzer": "1"}).json()
+            for _ in range(100):
+                if client.get(f"/api/jobs/{job['id']}").json()["status"] != "in corso":
+                    break
+                time.sleep(0.1)
+            urls = ["/quick", "/suggestions", "/quick/pk_flags", "/findings"] * 8
+            with ThreadPoolExecutor(8) as pool:
+                codes = list(pool.map(lambda u: client.get(f"/api/jobs/{job['id']}{u}").status_code, urls))
+            self.assertEqual(set(codes), {200}, codes)
+        finally:
+            engine.run_zeek, app.DATA = real_zeek, real_data
+
+    def test_bench_reports_differences(self):
+        import contextlib, io, json
+        row = lambda uid, a, b: json.dumps({"ts": 1.0, "uid": uid, "id.orig_h": a, "id.orig_p": 1, "id.resp_h": b,
+                                            "id.resp_p": 2, "proto": "tcp"}) + "\n"
+        def single(pcap, log_dir):
+            (log_dir / "conn.log").write_text(row("A", "10.0.0.1", "10.0.0.2"))
+            return 0.1
+        def parts(pcap, log_dir, n):
+            for k in range(n):
+                (log_dir / f"p{k}").mkdir()
+            (log_dir / "p0" / "conn.log").write_text(row("A", "10.0.0.1", "10.0.0.2"))
+            (log_dir / "p1" / "conn.log").write_text(row("B", "10.0.0.1", "10.0.0.2"))  # stesso flusso, due volte
+            return 0.1
+        pcap = self.dir / "b.pcap"
+        pcap.write_bytes(b"0")
+        old = engine.run_zeek, engine.run_zeek_parts
+        engine.run_zeek, engine.run_zeek_parts = single, parts
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                engine.bench(pcap, self.dir / "o")
+        finally:
+            engine.run_zeek, engine.run_zeek_parts = old
+        text = out.getvalue()
+        self.assertIn("riferimento", text)
+        self.assertIn("IDENTICO", text)  # singolo con RAM
+        self.assertIn("DIVERSO", text)   # parallelo
+        self.assertIn("conn diversa", text)
+        self.assertFalse((self.dir / "o" / "_bench").exists())
+
+    @unittest.skipUnless(__import__("shutil").which("tcpdump"), "serve tcpdump")
+    def test_bpf_partition_is_exact_across_encapsulations(self):
+        """Ogni pacchetto in una sola parte; lo stesso flusso con/senza VLAN, QinQ, MPLS, PPPoE nella stessa parte."""
+        import collections
+        from scapy.contrib.mpls import MPLS
+        from scapy.layers.l2 import Dot1AD
+        from scapy.layers.ppp import PPP, PPPoE
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        wrap = {"plain": lambda ip: e / ip, "vlan": lambda ip: e / Dot1Q(vlan=5) / ip,
+                "qinq": lambda ip: Ether(src=e.src, dst=e.dst, type=0x88a8) / Dot1AD(vlan=9) / Dot1Q(vlan=5) / ip,
+                "mpls": lambda ip: Ether(src=e.src, dst=e.dst, type=0x8847) / MPLS(label=100, s=1) / ip,
+                "pppoe": lambda ip: Ether(src=e.src, dst=e.dst, type=0x8864) / PPPoE(sessionid=1) / PPP() / ip}
+        pkts, truth = [], []
+        for kind, fn in wrap.items():
+            for i in range(1, 20):
+                a, b = f"10.0.{i}.{i * 7 % 250 + 1}", f"192.168.{i}.{i * 13 % 250 + 1}"
+                pkts.append(fn(IP(src=a, dst=b) / TCP(sport=1, dport=2))); truth.append(a + b)
+                pkts.append(fn(IPv6(src=f"fd00::{i}:{i * 7}", dst=f"fd00::{i}:{i * 13}") / UDP(sport=1, dport=2)))
+                truth.append(f"v6{i}")
+            pkts.append(fn(IP(src="0.0.0.0", dst="255.255.255.255") / UDP(sport=68, dport=67))); truth.append("dhcp")
+            pkts.append(fn(IP(src="10.9.9.9", dst="10.9.9.8") / UDP(sport=67, dport=68))); truth.append("dhcp")
+        pkts.append(e / IP(src="10.5.5.5", dst="10.5.5.6", proto=47) / Raw(b"x" * 20)); truth.append("gre")
+        pkts.append(Ether(type=0x0806) / ARP()); truth.append("arp")
+        for i, p in enumerate(pkts):
+            p.time = 1000 + i * 0.001
+        pcap = self.dir / "enc.pcap"
+        wrpcap(str(pcap), pkts)
+        placed = [None] * len(pkts)
+        for k in range(4):
+            r = subprocess.run(["tcpdump", "-nr", str(pcap), "-tt", "-q", engine.bpf_filter(k, 4)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for line in r.stdout.splitlines():
+                idx = round((float(line.split()[0]) - 1000) / 0.001)
+                self.assertIsNone(placed[idx], f"pacchetto {idx} in due parti")
+                placed[idx] = k
+        self.assertNotIn(None, placed)
+        parts = collections.defaultdict(set)
+        for name, part in zip(truth, placed):
+            parts[name].add(part)
+        self.assertEqual([n for n, p in parts.items() if len(p) > 1], [])
+        self.assertEqual(parts["dhcp"], {0})
+        self.assertEqual(parts["gre"], {0})  # tunnel: tutto nella parte 0
 
     def test_findings(self):
         self.check_findings()
@@ -101,6 +304,8 @@ class Tests(unittest.TestCase):
         import report
         found = self.check_findings()
         def fake(path, payload=None, timeout=0):
+            if path == "/api/v0/models":
+                raise ai.AIError("404")
             if path == "/v1/models":
                 return {"data": [{"id": "finto"}]}
             last = payload["messages"][-1]
@@ -119,6 +324,34 @@ class Tests(unittest.TestCase):
         for extra in (None, analysis):
             pdf = report.build({"name": "<x>.pcap"}, found, {}, extra)
             self.assertTrue(pdf.startswith(b"%PDF"))
+
+    def test_charts_with_bytes(self):
+        import json
+        conn = [{"ts": 1.0 + i, "uid": f"U{i}", "id.orig_h": "10.0.0.1", "id.resp_h": f"1.1.1.{i % 3}", "id.resp_p": 443,
+                 "proto": "tcp", "service": "ssl", "duration": 0.5 * (i + 1), "orig_bytes": 100 * i, "resp_bytes": 1000}
+                for i in range(30)]
+        (self.dir / "conn.log").write_text("".join(json.dumps(c) + "\n" for c in conn))
+        real_data, app.DATA = app.DATA, self.dir / "data"
+        try:
+            folder = app.DATA / "j1"
+            (folder / "abc").mkdir(parents=True)
+            with duckdb.connect(str(folder / "abc" / "zeek.duckdb")) as db:
+                engine.load_zeek_logs(db, self.dir)
+            app.jobs["j1"] = {"id": "j1", "sha256": "abc", "zeek": "pronto", "index": "in corso"}
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            charts = client.get("/api/jobs/j1/charts").json()
+            self.assertTrue(charts["bytes"])
+            self.assertEqual(charts["hosts"][0]["host"], "10.0.0.1")
+            self.assertEqual(sum(h["n"] for h in charts["sizes"]), 30)
+            self.assertEqual(sum(h["n"] for h in charts["durations"]), 30)
+            net = client.get("/api/jobs/j1/network?limit=10").json()
+            self.assertTrue(net["bytes"])
+            self.assertEqual(len(net["edges"]), 3)
+            self.assertIn("bytes", client.get("/api/jobs/j1/overview").json()["timeline"])
+        finally:
+            app.jobs.pop("j1", None)
+            app.memo.clear()
+            app.DATA = real_data
 
     def test_payload(self):
         e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
@@ -178,6 +411,32 @@ class Tests(unittest.TestCase):
         self.assertEqual(found["items"][0]["table"], "packets")
         self.assertEqual([f["packet_filter"]["ip"] for f in found["items"] if "smurf" in f["title"]], ["10.0.0.5"])
 
+    def test_land_syn_only_and_variety(self):
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        pkts = [e / IP(src="10.0.0.9", dst="10.0.0.9") / TCP(sport=139, dport=139, flags="S")] * 30  # Land
+        pkts += [e / IP(src=f"192.0.2.{i % 200 + 1}", dst="10.0.0.2") / TCP(sport=2000 + i, dport=22, flags="S")
+                 for i in range(120)]  # solo SYN, poche centinaia: non è un "flood" da 1000
+        pkts += [e / IP(src="127.0.0.1", dst="127.0.0.1") / TCP(sport=5, dport=5, flags="S")] * 10  # loopback: lecito
+        for i, p in enumerate(pkts):
+            p.time = 1000 + i * 0.01
+        pcap = self.dir / "land.pcap"
+        wrpcap(str(pcap), pkts)
+        engine.build_index(pcap, self.dir)
+        with duckdb.connect() as db:
+            found = findings.detect(db, self.dir / "packets.duckdb")
+        titles = [f["title"] for f in found["items"]]
+        self.assertTrue(any("attacco Land su 10.0.0.9:139" in t for t in titles), titles)
+        self.assertTrue(any("Raffica di SYN senza handshake su 10.0.0.2:22" in t for t in titles), titles)
+        self.assertFalse(any("127.0.0.1" in t for t in titles), titles)
+        # molte scansioni uguali non devono nascondere gli altri tipi
+        many = [{"id": f"P{i}", "title": f"Scansione di porte: {20 + i} porte provate", "category": "Ricognizione",
+                 "severity": "alta", "count": 100 - i} for i in range(30)]
+        many.append({"id": "P99", "title": "Credenziali FTP in chiaro: 3", "category": "Accessi", "severity": "media", "count": 3})
+        picked = findings.pick(many, 8)
+        self.assertIn("P99", [f["id"] for f in picked])
+        self.assertEqual(len(picked), 8)
+        self.assertEqual({k["kind"]: k["n"] for k in findings.kinds(many)}["Scansione di porte"], 30)
+
     def test_api_flow(self):
         def fake_zeek(pcap, log_dir):  # qui Docker non c'è
             (log_dir / "conn.log").write_text(
@@ -204,11 +463,28 @@ class Tests(unittest.TestCase):
             self.assertEqual(client.get(url + "/logs/zeek_conn?q=s0").json()["total"], 1)
             flow = client.get(url + "/packets?ip=10.0.0.1&peer=10.0.0.2&proto=tcp&sport=4000&port=80").json()
             self.assertEqual([r["frame"] for r in flow["rows"]], [1])
+            got = app.packet_sample(job["id"], {"ip": "10.0.0.1", "peer": "10.0.0.2"})  # approfondimento IA
+            self.assertTrue(got and "src_ip" in got[0])
+            self.assertEqual(app.search_rows(job["id"], "conn", "s0")[0]["uid"], "A")  # "conn" = zeek_conn
             self.assertIn("Dst Port: 443", client.get(url + "/packets/4").json()["text"])
             self.assertEqual(client.get(url + "/packets?ip=boh").status_code, 400)
             self.assertEqual(client.get(url + "/findings").json()["skipped"], [])
             self.assertEqual(client.get(url + "/payload?ref=A").json()[0]["uid"], "A")
             self.assertEqual(client.get(url + "/overview").json()["timeline"]["values"][0], 1)
+            charts = client.get(url + "/charts").json()  # il Zeek finto non ha byte né durate
+            self.assertEqual((charts["bytes"], charts["services"][0]["label"], charts["durations"]), (False, "tcp", []))
+            net = client.get(url + "/network").json()
+            self.assertEqual((len(net["nodes"]), len(net["edges"]), net["total"]), (2, 1, 1))
+            self.assertEqual(len(client.get(url + "/network?host=10.0.0.1").json()["nodes"]), 2)
+            self.assertEqual(client.get(url + "/network?problems=true").json()["nodes"], [])
+            self.assertEqual(client.get(url + "/network?host=boh").status_code, 400)
+            self.assertIn("10.0.0.0/24", client.get(url + "/matrix").json()["labels"])
+            l2 = client.get(url + "/l2").json()
+            self.assertEqual((len(l2["nodes"]), len(l2["edges"])), (2, 1))
+            first = next(m for m in l2["macs"] if m["mac"] == "02:00:00:00:00:01")
+            self.assertEqual(first["ip_count"], 2)
+            self.assertEqual(client.get(url + "/packets?mac=02:00:00:00:00:01").json()["total"], 5)
+            self.assertEqual(client.get(url + "/packets?mac=zz").status_code, 400)
             self.assertTrue(client.get(url + "/report").content.startswith(b"%PDF"))
             self.assertEqual(client.get(url + "/report?with_ai=true").status_code, 409)
             self.assertEqual(client.post(url + "/chat", json={"messages": []}).status_code, 403)

@@ -1,8 +1,9 @@
 """Report PDF: tecnico (solo regole) oppure con l'analisi IA."""
 import io
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from xml.sax.saxutils import escape
 
+import findings as rules
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
@@ -12,7 +13,7 @@ COLORS = {"critica": "#b3002d", "alta": "#d9480f", "media": "#b08800", "bassa": 
 
 
 def when(ts):
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
 
 
 def build(job, findings, overview, ai=None) -> bytes:
@@ -35,16 +36,24 @@ def build(job, findings, overview, ai=None) -> bytes:
              table([["File", job["name"]], ["SHA-256", job.get("sha256", "-")],
                     ["Pacchetti", job.get("packets", "-")],
                     ["Connessioni", job.get("zeek_tables", {}).get("zeek_conn", 0)],
-                    ["Generato (UTC)", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")]], [110, 400]),
+                    ["Generato (UTC)", datetime.now(UTC).strftime("%Y-%m-%d %H:%M")]], [110, 400]),
              Spacer(1, 12), p("Problemi per gravità", "Heading2"),
              table([["Critica", "Alta", "Media", "Bassa"], [findings["counts"][s] for s in COLORS]], [127] * 4)]
+    story += [p("Tipi di problema", "Heading2"),
+              table([["Tipo", "Gravità massima", "Quanti"]] +
+                    [[k["kind"], k["severity"], k["n"]] for k in rules.kinds(findings["items"])[:40]], [300, 110, 100])]
     if ai:
         story += [p("Sintesi dell'IA", "Heading2"),
                   p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze. "
-                    f"Approfonditi {ai['analyzed']} problemi su {ai['total']}.", "Italic"), p(ai["summary"])]
+                    f"Approfonditi {ai['analyzed']} problemi su {ai['total']} (tipi diversi, non i primi della lista).",
+                    "Italic"), p(ai["summary"])]
     story.append(p("Dettaglio problemi", "Heading2"))
     notes = {d["id"]: d["text"] for d in ai["details"]} if ai else {}
-    for f in findings["items"][:200]:
+    shown = findings["items"]
+    if len(shown) > 200:  # elenco variato: ogni tipo di problema ha il suo posto
+        keep = {f["id"] for f in rules.pick(shown, 200)}
+        shown = [f for f in shown if f["id"] in keep]
+    for f in shown:
         head = Paragraph(f'<font color="{COLORS[f["severity"]]}">{f["severity"].upper()}</font> '
                          f'{escape(f["id"])} - {escape(f["title"])}', styles["Heading3"])
         story += [head, p(f"{f['category']} | {f['src'] or '-'} -> {f['dst'] or '-'} | "
@@ -57,7 +66,7 @@ def build(job, findings, overview, ai=None) -> bytes:
     if not findings["items"]:
         story.append(p("Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."))
     if len(findings["items"]) > 200:
-        story.append(p(f"Mostrati 200 problemi su {len(findings['items'])}."))
+        story.append(p(f"Mostrati 200 problemi su {len(findings['items'])}, scelti per coprire tutti i tipi."))
     for key, label in (("sources", "Sorgenti più attive"), ("ports", "Porte di destinazione"), ("services", "Servizi")):
         if overview.get(key):
             story += [p(label, "Heading2"), table([["Valore", "Connessioni"]] + [[r["value"], r["n"]] for r in overview[key]], [300, 100])]

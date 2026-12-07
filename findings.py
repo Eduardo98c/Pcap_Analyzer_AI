@@ -1,4 +1,7 @@
 """Problemi rilevati dai log Zeek. Zeek non assegna una gravità: la stabiliscono queste regole."""
+import re
+
+
 SEVERITIES = ["critica", "alta", "media", "bassa"]
 LOCAL = (r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|255\.|0\.|fe80|f[cd]|ff|::)")
 SRC, DST, PORT = '"id.orig_h"', '"id.resp_h"', '"id.resp_p"'
@@ -130,8 +133,12 @@ def executables(db):
 
 
 def large_upload(db):
+    # orig_bytes di Zeek si basa sui numeri di sequenza TCP: con buchi o numeri anomali
+    # può gonfiarsi di GB. Meglio i byte IP realmente visti (orig_ip_bytes).
+    cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+    col = "orig_ip_bytes" if "orig_ip_bytes" in cols else "orig_bytes"
     for r in grouped(db, "zeek_conn", f"{internal(SRC)} AND {external(DST)}",
-                     count="round(sum(orig_bytes) / 1e6, 1)", having="sum(orig_bytes) > 50e6"):
+                     count=f"round(sum({col}) / 1e6, 1)", having=f"sum({col}) > 50e6"):
         yield finding("media", "Esfiltrazione", f"Invio voluminoso verso l'esterno: {r[2]} MB",
                       "Molti dati inviati da un host interno a un indirizzo pubblico.",
                       "Verifica che la destinazione e il trasferimento siano attesi.", r, "zeek_conn")
@@ -313,10 +320,80 @@ def odd_flags(db):
                        (src, None, n, a, b, []), ip=src, proto="tcp")
 
 
-PACKET_RULES = [smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, odd_flags]
+def land_attack(db):
+    """Pacchetti con sorgente = destinazione (e porte uguali): attacco Land, o sorgente falsificata."""
+    loop = "NOT regexp_matches(src_ip, '^(127\\.|::1$)')"
+    for ip, port, proto, n, a, b in db.execute(
+            f"SELECT src_ip, src_port, transport, count(*), min(ts), max(ts) FROM {PK} WHERE transport IN ('tcp', 'udp') "
+            f"AND src_ip = dst_ip AND src_port = dst_port AND {loop} GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 20").fetchall():
+        yield pfinding("alta", "Denial of service", f"Possibile attacco Land su {ip}:{port}: {n} pacchetti {proto}",
+                       "Pacchetti con indirizzo e porta di origine identici a quelli di destinazione: il bersaglio "
+                       "risponde a sé stesso e vecchi stack di rete si bloccano. Quasi sempre è traffico costruito ad arte.",
+                       "Blocca sul firewall i pacchetti con sorgente uguale alla destinazione e aggiorna il sistema bersaglio.",
+                       (ip, ip, n, a, b, []), ip=ip, port=port, proto=proto, start=a - 1, end=b + 1)
+    for ip, proto, n, a, b in db.execute(
+            f"SELECT src_ip, transport, count(*), min(ts), max(ts) FROM {PK} WHERE src_ip = dst_ip AND {loop} "
+            "AND NOT (transport IN ('tcp', 'udp') AND src_port = dst_port) AND transport IN ('tcp', 'udp', 'icmp') "
+            "GROUP BY 1, 2 HAVING count(*) >= 5 ORDER BY 3 DESC LIMIT 20").fetchall():
+        yield pfinding("media", "Anomalie", f"Pacchetti con sorgente uguale alla destinazione ({ip}): {n} {proto}",
+                       "Un host non dovrebbe mandare pacchetti a sé stesso sulla rete: indica sorgenti falsificate o errori.",
+                       "Verifica se il traffico è costruito ad arte e filtra gli indirizzi non validi.",
+                       (ip, ip, n, a, b, []), ip=ip, proto=proto)
+
+
+def syn_only(db):
+    """Molti SYN verso un servizio e quasi nient'altro: l'handshake non si completa mai."""
+    for dst, port, n, srcs, total, a, b in db.execute(
+            f"""WITH s AS (SELECT dst_ip, dst_port, count(*) n, count(DISTINCT src_ip) srcs, min(ts) a, max(ts) b
+                          FROM {PK} WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 GROUP BY 1, 2 HAVING count(*) >= 50),
+                     t AS (SELECT dst_ip, dst_port, count(*) total FROM {PK} WHERE transport = 'tcp' GROUP BY 1, 2)
+                SELECT s.dst_ip, s.dst_port, n, srcs, total, a, b FROM s JOIN t USING (dst_ip, dst_port)
+                WHERE n >= 0.9 * total ORDER BY n DESC LIMIT 20""").fetchall():
+        if n >= 1000 and n / max(b - a, 1) >= 100:
+            continue  # già coperto da syn_flood
+        sev = "alta" if srcs >= 10 else "media"
+        yield pfinding(sev, "Denial of service", f"Raffica di SYN senza handshake su {dst}:{port}: {n} SYN da {srcs} sorgenti",
+                       f"{n} richieste di connessione su {total} pacchetti TCP verso lo stesso servizio, quasi nessuna risposta o "
+                       "completamento: è lo schema di un SYN flood o di una scansione ripetuta.",
+                       "Controlla il servizio e le sorgenti; valuta SYN cookies o limiti di frequenza sul firewall.",
+                       (None, dst, n, a, b, []), ip=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
+
+
+PACKET_RULES = [smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,
+                land_attack, odd_flags]
+
+
+def kind(f) -> str:
+    """Tipo di problema: il titolo senza i numeri (tutte le scansioni di porte sono un tipo solo)."""
+    return re.sub(r"[\d.]+|\b[0-9a-f:]{3,}\b", "#", f["title"].split(":")[0]).strip()
+
+
+def kinds(items) -> list[dict]:
+    """Un riepilogo per tipo, dal più grave: così nessun tipo si perde dietro tanti problemi uguali."""
+    out: dict[str, dict] = {}
+    for f in items:
+        k = out.setdefault(kind(f), {"kind": kind(f), "severity": f["severity"], "category": f["category"], "n": 0,
+                                     "example": f["id"] if "id" in f else ""})
+        k["n"] += 1
+        if SEVERITIES.index(f["severity"]) < SEVERITIES.index(k["severity"]):
+            k["severity"] = f["severity"]
+    return sorted(out.values(), key=lambda k: (SEVERITIES.index(k["severity"]), -k["n"]))
+
+
+def pick(items, n: int) -> list[dict]:
+    """n problemi variati: prima il migliore di ogni tipo, poi il secondo di ognuno, e così via."""
+    groups: dict[str, list] = {}
+    for f in items:  # items è già ordinato per gravità
+        groups.setdefault(kind(f), []).append(f)
+    order = sorted(groups.values(), key=lambda g: (SEVERITIES.index(g[0]["severity"]), -g[0]["count"]))
+    out, level = [], 0
+    while len(out) < n and any(len(g) > level for g in order):
+        out += [g[level] for g in order if len(g) > level][: n - len(out)]
+        level += 1
+    return out
 
 # Zeek in JSON omette i campi vuoti: se la colonna manca, nessuna riga ha quel valore.
-OPTIONAL = ("exception", "username", "user", "auth_success", "orig_bytes", "mime_type",
+OPTIONAL = ("exception", "username", "user", "auth_success", "orig_bytes", "orig_ip_bytes", "mime_type",
             "rcode_name", "query", "reply_code", "fc_request", "func")
 
 

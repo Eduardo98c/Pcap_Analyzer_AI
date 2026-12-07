@@ -22,9 +22,121 @@ ZEEK_IMAGE = os.getenv("ZEEK_IMAGE", "zeek/zeek:latest")
 # condiviso Windows/Docker è lento. Script fisso, nessun nome utente dentro.
 ZEEK_SCRIPT = (
     "set -e; mkdir /tmp/z; cp /data/input.pcap /tmp/input.pcap; cd /tmp/z; "
-    "zeek -C -r /tmp/input.pcap LogAscii::use_json=T; "
+    "zeek -C -r /tmp/input.pcap @ARGS@; "
     "find . -name '*.log' -exec cp {} /out/ \\;"
 )
+
+
+# --- Zeek in parallelo -------------------------------------------------------
+# N processi Zeek nello stesso container: ognuno legge tutto il pcap ma tiene solo
+# le coppie di IP la cui somma (simmetrica) degli ultimi due byte dà resto k.
+# Le due direzioni di un flusso finiscono sempre nella stessa parte.
+# ZEEK_PARTS=1 -> comportamento identico alla versione precedente.
+PARALLEL_MIN_BYTES = 50_000_000
+PARTS_SCRIPT = (
+    "set -e; mkdir /tmp/z; cp /data/input.pcap /tmp/input.pcap; cd /tmp/z; pids=''; "
+    "for k in {ids}; do mkdir p$k; "
+    "(cd p$k && zeek -C -r /tmp/input.pcap -f \"$(cat /tmp/f$k)\" @ARGS@) & "
+    "pids=\"$pids $!\"; done; rc=0; for p in $pids; do wait $p || rc=1; done; "
+    "[ $rc = 0 ] || exit 1; "
+    "for k in {ids}; do mkdir -p /out/p$k; cp p$k/*.log /out/p$k/ 2>/dev/null || true; done"
+)
+
+
+# Il hash si legge dai byte dell'IP con offset ASSOLUTI da inizio frame (ether[...]), una variante per ogni
+# incapsulamento Ethernet che Zeek sa leggere: senza tag, VLAN, doppia VLAN (QinQ), PPPoE, un'etichetta MPLS.
+# Così lo stesso flusso, visto con o senza incapsulamento, finisce nella stessa parte. Tutto ciò che non
+# riconosciamo (tunnel GRE/IP-in-IP...) va intero nella parte 0.
+def _tag(p: int) -> str:
+    return f"(ether[{p}:2] = 0x8100 or ether[{p}:2] = 0x88a8 or ether[{p}:2] = 0x9100)"
+
+
+# (spostamento rispetto al frame senza tag, condizione IPv4, condizione IPv6)
+ENCAPS = [
+    (0, "ether[12:2] = 0x0800", "ether[12:2] = 0x86dd"),
+    (4, f"{_tag(12)} and ether[16:2] = 0x0800", f"{_tag(12)} and ether[16:2] = 0x86dd"),
+    (8, f"{_tag(12)} and {_tag(16)} and ether[20:2] = 0x0800", f"{_tag(12)} and {_tag(16)} and ether[20:2] = 0x86dd"),
+    (8, "ether[12:2] = 0x8864 and ether[20:2] = 0x0021", "ether[12:2] = 0x8864 and ether[20:2] = 0x0057"),
+    (4, "ether[12:2] = 0x8847 and (ether[16] & 1) = 1 and (ether[18] & 0xf0) = 0x40",
+     "ether[12:2] = 0x8847 and (ether[16] & 1) = 1 and (ether[18] & 0xf0) = 0x60"),
+]
+
+
+# Porte UDP di DHCP (67/68, 546/547). Le porte dei tunnel UDP (VXLAN, Teredo, GTP...) NON sono incluse: sono porte
+# effimere possibili e, provandole, i weird aumentavano; restano i tunnel IP (proto 47, 4, 41).
+SPECIAL_UDP = (67, 68, 546, 547)
+
+
+def bpf_filter(k: int, n: int) -> str:
+    """Filtro BPF della parte k di n (n potenza di 2, solo Ethernet). Ogni pacchetto va in una sola parte.
+
+    DHCP/DHCPv6 e i tunnel IP (GRE, IP-in-IP, 6in4) vanno tutti nella parte 0: client e
+    server DHCP hanno IP diversi, e i flussi dentro un tunnel hanno IP esterni diversi da quelli interni:
+    in parti diverse verrebbero spezzati.
+    """
+    m, terms, known = n - 1, [], []
+    for o, c4, c6 in ENCAPS:
+        h4 = f"((ether[{28 + o}] + ether[{29 + o}] + ether[{32 + o}] + ether[{33 + o}]) & {m}) = {k}"
+        h6 = f"((ether[{36 + o}] + ether[{37 + o}] + ether[{52 + o}] + ether[{53 + o}]) & {m}) = {k}"
+        udp4 = " or ".join(f"ether[{p + o}:2] = {x}" for p in (34, 36) for x in SPECIAL_UDP)
+        udp6 = " or ".join(f"ether[{p + o}:2] = {x}" for p in (54, 56) for x in SPECIAL_UDP)
+        d4 = (f"ether[{23 + o}] = 47 or ether[{23 + o}] = 4 or ether[{23 + o}] = 41 or "
+              f"((ether[{14 + o}] & 0x0f) = 5 and ether[{23 + o}] = 17 and ({udp4}))")
+        d6 = (f"ether[{20 + o}] = 47 or ether[{20 + o}] = 4 or ether[{20 + o}] = 41 or "
+              f"(ether[{20 + o}] = 17 and ({udp6}))")
+        known += [f"({c4})", f"({c6})"]
+        if k == 0:
+            terms += [f"(({c4}) and (({h4}) or ({d4})))", f"(({c6}) and (({h6}) or ({d6})))"]
+        else:
+            terms += [f"(({c4}) and ({h4}) and not ({d4}))", f"(({c6}) and ({h6}) and not ({d6}))"]
+    if k == 0:
+        terms.append(f"not ({' or '.join(known)})")
+    return " or ".join(terms)
+
+
+def choose_parts(pcap: Path, requested: str | int | None = None, marker: Path | None = None) -> int:
+    """Numero di parti (potenza di 2). 1 = Zeek singolo, esatto (predefinito). auto/2/4/8 = parallelo, più veloce ma approssimato."""
+    value = str(requested if requested is not None else os.getenv("ZEEK_PARTS", "1")).strip().lower()
+    if value == "auto":
+        if (marker and marker.exists()) or pcap.stat().st_size < PARALLEL_MIN_BYTES:
+            return 1
+        n = min(4, max(1, (os.cpu_count() or 2) // 2))
+    else:
+        n = max(1, int(value))
+    return 1 << (n.bit_length() - 1)
+
+
+def zeek_args() -> str:
+    """Opzioni di Zeek. ZEEK_TIMERS=1: i timer scaduti si eseguono tutti subito (vedi sotto)."""
+    args = "LogAscii::use_json=T"
+    if os.getenv("ZEEK_TIMERS", "0") == "1":
+        # Predefinito Zeek: al massimo 300 timer scaduti per pacchetto. Con centinaia di migliaia di connessioni
+        # si accumula un arretrato e le connessioni vecchie restano "vive" più del dovuto: una nuova SYN con la
+        # stessa quaterna viene fusa con la vecchia connessione. Il risultato allora dipende dal carico del
+        # processo (un solo Zeek, o una parte del pcap, danno conteggi diversi). Senza limite è deterministico.
+        args += " max_timer_expires=1000000"
+    return args
+
+
+def docker_cmd(pcap: Path, log_dir: Path, script: str) -> list[str]:
+    """ZEEK_TMPFS=1: il lavoro temporaneo (copia del pcap e log) sta in RAM invece che sul disco virtuale di Docker."""
+    cmd = ["docker", "run", "--rm", "--network", "none"]
+    if os.getenv("ZEEK_TMPFS", "0") == "1":
+        cmd += ["--tmpfs", f"/tmp:rw,exec,size={os.getenv('ZEEK_TMPFS_SIZE', '4g')}"]
+    return cmd + ["--mount", f"type=bind,source={pcap},target=/data/input.pcap,readonly",
+                  "--mount", f"type=bind,source={log_dir},target=/out", ZEEK_IMAGE, "sh", "-c", script.replace("@ARGS@", zeek_args())]
+
+
+def run_zeek_parts(pcap: Path, log_dir: Path, n: int) -> float:
+    start = time.perf_counter()
+    ids = " ".join(str(k) for k in range(n))
+    # i filtri passano da file: nessun problema di virgolette dentro sh
+    writes = "; ".join(f"printf %s '{bpf_filter(k, n)}' > /tmp/f{k}" for k in range(n))
+    script = writes + "; " + PARTS_SCRIPT.format(ids=ids)
+    res = subprocess.run(docker_cmd(pcap, log_dir, script), capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError(f"Zeek parallelo fallito: {res.stderr.strip()[-1500:]}")
+    return time.perf_counter() - start
 
 
 def find_tshark() -> str:
@@ -37,69 +149,122 @@ def find_tshark() -> str:
 
 def run_zeek(pcap: Path, log_dir: Path) -> float:
     start = time.perf_counter()
-    cmd = ["docker", "run", "--rm", "--network", "none",
-           "--mount", f"type=bind,source={pcap},target=/data/input.pcap,readonly",
-           "--mount", f"type=bind,source={log_dir},target=/out",
-           ZEEK_IMAGE, "sh", "-c", ZEEK_SCRIPT]
+    cmd = docker_cmd(pcap, log_dir, ZEEK_SCRIPT)
     res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if res.returncode != 0:
         raise RuntimeError(f"Zeek fallito: {res.stderr.strip()[-1500:]}")
     return time.perf_counter() - start
 
 
-def build_index(pcap: Path, work: Path, progress=lambda f: None) -> tuple[int, str]:
+def build_index(pcap: Path, work: Path, progress=lambda f: None, info: dict | None = None) -> tuple[int, str]:
     """Indice pacchetti in packets.duckdb. Compare solo quando è completo."""
     tsv, tmp, final = work / "packets.tsv", work / "packets.tmp", work / "packets.duckdb"
     tmp.unlink(missing_ok=True)
     final.unlink(missing_ok=True)
+    t0 = time.perf_counter()
     count, warning = reader.write_index(pcap, tsv, progress)
+    t1 = time.perf_counter()
     columns = ", ".join(f"'{n}': '{t}'" for n, t in reader.COLUMNS.items())
     with duckdb.connect(str(tmp)) as db:
         db.execute(f"CREATE TABLE packets AS SELECT * FROM read_csv(?, delim='\\t', header=false, "
                    f"quote='', escape='', auto_detect=false, columns={{{columns}}})", [str(tsv)])
     tmp.replace(final)
     tsv.unlink()
+    if info is not None:
+        info.update(read_s=round(t1 - t0, 1), load_s=round(time.perf_counter() - t1, 1))
     return count, warning
 
 
-def build_zeek(pcap: Path, work: Path) -> dict[str, int]:
-    """Esegue Zeek e carica i log in zeek.duckdb."""
+def build_zeek(pcap: Path, work: Path, parts=None, info: dict | None = None) -> dict[str, int]:
+    """Esegue Zeek (in parallelo se conviene) e carica i log in zeek.duckdb.
+
+    Se la versione parallela fallisce o i risultati non sono coerenti, ripiega
+    da sola su Zeek singolo e disattiva il parallelo (file .zeek_parallel_off).
+    """
+    info = info if info is not None else {}
     log_dir = work / "zeek"
     tmp, final = work / "zeek.tmp", work / "zeek.duckdb"
-    shutil.rmtree(log_dir, ignore_errors=True)
-    log_dir.mkdir(parents=True)
-    tmp.unlink(missing_ok=True)
-    final.unlink(missing_ok=True)
-    run_zeek(pcap, log_dir)
-    with duckdb.connect(str(tmp)) as db:
-        counts = load_zeek_logs(db, log_dir)
+    marker = work.parent / ".zeek_parallel_off"
+    n = choose_parts(pcap, parts, marker)
+
+    def reset():
+        shutil.rmtree(log_dir, ignore_errors=True)
+        log_dir.mkdir(parents=True)
+        tmp.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+
+    counts = None
+    if n > 1:
+        try:
+            reset()
+            info["parts"] = n
+            info["run_s"] = round(run_zeek_parts(pcap, log_dir, n), 1)
+            dirs = sorted(d for d in log_dir.glob("p*") if d.is_dir())
+            if len(dirs) != n:
+                raise RuntimeError("log mancanti")
+            with duckdb.connect(str(tmp)) as db:
+                counts = load_zeek_logs(db, dirs, check_overlap=True)
+        except Exception as exc:
+            info["fallback"] = str(exc)[:300]
+            info["parts"] = 1
+            if "più parti" in str(exc):  # incoerenza dei dati: non riprovare più in automatico
+                marker.write_text(str(exc)[:500])
+            tmp.unlink(missing_ok=True)
+            counts = None
+    if counts is None:
+        reset()
+        info.setdefault("parts", 1)
+        info["run_s"] = round(run_zeek(pcap, log_dir), 1)
+        with duckdb.connect(str(tmp)) as db:
+            counts = load_zeek_logs(db, [log_dir])
     tmp.replace(final)
     return counts
 
 
-def load_zeek_logs(db: duckdb.DuckDBPyConnection, log_dir: Path) -> dict[str, int]:
-    """Ogni <nome>.log JSON diventa la tabella zeek_<nome>."""
+def load_zeek_logs(db: duckdb.DuckDBPyConnection, log_dir, check_overlap: bool = False) -> dict[str, int]:
+    """Ogni <nome>.log JSON diventa la tabella zeek_<nome>.
+
+    log_dir può essere una cartella o una lista di cartelle (parti parallele):
+    i file con lo stesso nome vengono uniti.
+    """
+    dirs = [Path(d) for d in ([log_dir] if isinstance(log_dir, (str, Path)) else log_dir)]
+    files: dict[str, list[str]] = {}
+    for d in dirs:
+        for log in sorted(d.glob("*.log")):
+            if log.stat().st_size:
+                files.setdefault(log.stem, []).append(str(log))
+    if check_overlap and "conn" in files:
+        dup = db.execute(
+            "SELECT count(*) FROM (SELECT least(\"id.orig_h\", \"id.resp_h\") a, "
+            "greatest(\"id.orig_h\", \"id.resp_h\") b FROM read_json(?, filename=true, "
+            "format='newline_delimited', sample_size=-1) GROUP BY a, b "
+            "HAVING count(DISTINCT filename) > 1)", [files["conn"]]).fetchone()[0]
+        if dup:
+            raise RuntimeError(f"{dup} coppie di IP presenti in più parti")
     counts = {}
-    for log in sorted(log_dir.glob("*.log")):
-        if log.stat().st_size == 0:
-            continue
-        table = "zeek_" + "".join(c if c.isalnum() else "_" for c in log.stem)
-        db.execute(f'CREATE TABLE "{table}" AS SELECT * FROM read_json(?, '
-                   "format='newline_delimited', sample_size=-1)", [str(log)])
+    for stem, paths in sorted(files.items()):
+        table = "zeek_" + "".join(c if c.isalnum() else "_" for c in stem)
+        source = ("read_json(?, format='newline_delimited', sample_size=-1, union_by_name=true)")
+        db.execute(f'CREATE TABLE "{table}" AS SELECT * FROM {source}', [paths])
+        if len(paths) > 1 and stem == "x509":
+            # Zeek logga ogni certificato una volta per processo: con più parti compare più volte
+            cols = {r[0] for r in db.execute(f'DESCRIBE "{table}"').fetchall()}
+            if "fingerprint" in cols:
+                db.execute(f'CREATE TABLE "{table}_u" AS SELECT * FROM "{table}" QUALIFY '
+                           f'row_number() OVER (PARTITION BY fingerprint ORDER BY ts) = 1')
+                db.execute(f'DROP TABLE "{table}"')
+                db.execute(f'ALTER TABLE "{table}_u" RENAME TO "{table}"')
         counts[table] = db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
     return counts
 
 
 def sha256(path: Path) -> str:
     with path.open("rb") as f:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **kw: None,
-            digest: str = "") -> dict:
+            digest: str = "", zeek_parts=None) -> dict:
     """notify(...) riceve gli aggiornamenti: Zeek è consultabile appena finisce."""
     pcap = pcap.resolve()
     if not pcap.is_file():
@@ -111,15 +276,20 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
     report = {"sha256": digest, "folder": str(work), "warnings": [], "zeek_tables": {}}
     notify(sha256=digest, index="in corso", zeek="in corso" if use_zeek else "saltato")
 
+    idx_info: dict = {}
+    zeek_info: dict = {}
+
     def index_stage():
         start = time.perf_counter()
         try:
             report["packets"], warning = build_index(
-                pcap, work, lambda f: notify(progress=round(f * 100)))
+                pcap, work, lambda f: notify(progress=round(f * 100)), idx_info)
             if warning:
                 report["warnings"].append(warning)
             report["index_s"] = time.perf_counter() - start
-            notify(index="pronto", packets=report["packets"], index_s=report["index_s"])
+            report["index_info"] = idx_info
+            notify(index="pronto", packets=report["packets"], index_s=report["index_s"],
+                   index_info=idx_info)
         except Exception as exc:  # il job deve sempre chiudersi con uno stato
             report["warnings"].append(f"Indice fallito: {exc}")
             notify(index="errore")
@@ -127,9 +297,11 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
     def zeek_stage():
         start = time.perf_counter()
         try:
-            report["zeek_tables"] = build_zeek(pcap, work)
+            report["zeek_tables"] = build_zeek(pcap, work, zeek_parts, zeek_info)
+            report["zeek_info"] = zeek_info
             report["zeek_s"] = time.perf_counter() - start
-            notify(zeek="pronto", zeek_tables=report["zeek_tables"], zeek_s=report["zeek_s"])
+            notify(zeek="pronto", zeek_tables=report["zeek_tables"], zeek_s=report["zeek_s"],
+                   zeek_info=zeek_info)
         except Exception as exc:
             report["warnings"].append(str(exc))
             notify(zeek="errore")
@@ -144,14 +316,145 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
     return report
 
 
+def _diff_conn(ref_db, parallel_path: Path) -> list:
+    """Flussi (coppia IP/porte/proto) con conteggio diverso tra Zeek singolo e parallelo."""
+    try:
+        ref_db.execute(f"ATTACH '{parallel_path}' AS par (READ_ONLY)")
+        key = '"id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", proto'
+        return ref_db.execute(
+            f"SELECT coalesce(a.k, b.k), coalesce(a.n, 0), coalesce(b.n, 0) FROM "
+            f"(SELECT ({key})::VARCHAR k, count(*) n FROM zeek_conn GROUP BY 1) a "
+            f"FULL JOIN (SELECT ({key})::VARCHAR k, count(*) n FROM par.zeek_conn GROUP BY 1) b ON a.k = b.k "
+            f"WHERE coalesce(a.n, 0) <> coalesce(b.n, 0) LIMIT 20").fetchall()
+    except Exception as exc:
+        return [f"confronto conn non riuscito: {exc}"]
+
+
+def _diagnose(pcap: Path, diff_rows: list) -> None:
+    """Per i flussi che differiscono mostra i pacchetti con tshark (VLAN, frammenti, tunnel...)."""
+    import re
+    try:
+        tshark = find_tshark()
+    except RuntimeError:
+        return
+    fields = ["frame.number", "frame.time_epoch", "vlan.id", "eth.src", "ip.src", "ip.dst", "frame.protocols", "ip.proto", "ip.id",
+              "ip.flags.mf", "ip.frag_offset", "tcp.flags", "tcp.seq", "udp.srcport", "udp.dstport"]
+    probes = []
+    for row in diff_rows[:3]:
+        m = re.match(r"\(([^,]+), (\d+), ([^,]+), (\d+), (\w+)\)", str(row[0]))
+        if m:
+            a, pa, b, pb, proto = m.groups()
+            probes.append((f"flusso {a}:{pa} <-> {b}:{pb}",
+                           f"ip.addr == {a} && ip.addr == {b} && {proto}.port == {pa} && {proto}.port == {pb}"))
+    probes.append(("DHCP", "bootp"))
+    for label, display in probes:
+        print(f"  --- pacchetti: {label} (tshark, può richiedere un minuto)")
+        cmd = [tshark, "-r", str(pcap), "-Y", display, "-T", "fields", "-E", "separator=|", "-c", "40"]
+        for f in fields:
+            cmd += ["-e", f]
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        print("  " + "|".join(fields))
+        lines = res.stdout.splitlines()[:40]
+        for line in lines:
+            print("  " + line)
+        if not lines:
+            print(f"  (nessun pacchetto; tshark codice {res.returncode}: {res.stderr.strip()[-300:] or 'nessun errore'})")
+
+
+def verify(pcap: Path, r: dict) -> int:
+    """Confronta i conteggi del run corrente con un Zeek singolo."""
+    import tempfile
+    print("Verifica: Zeek singolo in corso...")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_dir = Path(tmp)
+        t = run_zeek(pcap, log_dir)
+        with duckdb.connect() as db:
+            ref = load_zeek_logs(db, [log_dir])
+            diff_rows = _diff_conn(db, Path(r["folder"]) / "zeek.duckdb")
+    ignore = {"zeek_packet_filter", "zeek_loaded_scripts", "zeek_stats", "zeek_reporter"}
+    bad = [(k, ref.get(k, 0), r["zeek_tables"].get(k, 0))
+           for k in sorted(set(ref) | set(r["zeek_tables"]))
+           if k not in ignore and ref.get(k, 0) != r["zeek_tables"].get(k, 0)]
+    print(f"Zeek singolo: {t:.1f} s (parallelo: {r.get('zeek_s', 0):.1f} s)")
+    for k, a, b in bad:
+        print(f"  DIVERSO {k}: singolo {a:,} parallelo {b:,}")
+    for row in diff_rows:
+        print("  conn diversa (singolo, parallelo):", row)
+    _diagnose(pcap, diff_rows)
+    print("VERIFICA OK: conteggi identici" if not bad else "VERIFICA FALLITA: usa ZEEK_PARTS=1")
+    return 0 if not bad else 3
+
+
+def bench(pcap: Path, out_root: Path) -> int:
+    """Confronta, sul TUO pcap, i modi di eseguire Zeek: tempi e differenze rispetto a Zeek singolo.
+
+    Il primo (singolo, disco normale) è il riferimento esatto. Serve a decidere con numeri se
+    conviene la RAM (ZEEK_TMPFS=1) o il parallelo, e a mostrare i flussi che differiscono.
+    """
+    pcap = pcap.resolve()
+    work = out_root.resolve() / "_bench"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    # (nome, tmpfs, parti, timer completi, indice del riferimento con cui confrontare)
+    variants = [("singolo (riferimento)", "0", 1, "0", None), ("singolo, timer completi", "1", 1, "1", 0),
+                ("parallelo 2, timer completi", "1", 2, "1", 1), ("parallelo 4, timer completi", "1", 4, "1", 1)]
+    refs: dict[int, tuple[Path, dict]] = {}
+    diagnosed = False
+    ignore = {"zeek_packet_filter", "zeek_loaded_scripts", "zeek_stats", "zeek_reporter"}
+    print(f"File: {pcap.name} ({pcap.stat().st_size / 1e6:.0f} MB). Ogni prova dura quanto Zeek: servono alcuni minuti.")
+    for i, (name, tmpfs, n, timers, ref_i) in enumerate(variants):
+        folder = work / f"v{i}"
+        folder.mkdir()
+        os.environ["ZEEK_TMPFS"], os.environ["ZEEK_TIMERS"] = tmpfs, timers
+        t0 = time.perf_counter()
+        try:
+            run_s = run_zeek(pcap, folder) if n == 1 else run_zeek_parts(pcap, folder, n)
+            t1 = time.perf_counter()
+            dirs = [folder] if n == 1 else sorted(d for d in folder.glob("p*") if d.is_dir())
+            db_path = work / f"v{i}.duckdb"
+            with duckdb.connect(str(db_path)) as db:
+                counts = load_zeek_logs(db, dirs)
+            load_s = time.perf_counter() - t1
+        except Exception as exc:  # una variante che fallisce (es. poca RAM per tmpfs) non ferma le altre
+            print(f"  [{i}] {name:<28} FALLITA: {str(exc)[:200]}")
+            continue
+        refs[i] = (db_path, counts)
+        verdict = ""
+        if ref_i is None or ref_i not in refs:
+            verdict = "riferimento"
+        else:
+            ref_db, ref_counts = refs[ref_i]
+            bad = [f"{k}: {ref_counts.get(k, 0):,} -> {counts.get(k, 0):,}" for k in sorted(set(ref_counts) | set(counts))
+                   if k not in ignore and ref_counts.get(k, 0) != counts.get(k, 0)]
+            verdict = f"IDENTICO a [{ref_i}]" if not bad else f"DIVERSO da [{ref_i}] (" + "; ".join(bad) + ")"
+            if bad:
+                with duckdb.connect(str(ref_db), read_only=True) as r:
+                    diff = _diff_conn(r, db_path)
+                for row in diff:
+                    verdict += f"\n      conn diversa (riferimento, questa): {row}"
+                if not diagnosed:
+                    diagnosed = True
+                    print(f"  [{i}] {name:<28} DIVERSO: guardo i pacchetti dei flussi diversi (tshark)...")
+                    _diagnose(pcap, diff)
+        print(f"  [{i}] {name:<28} Zeek {run_s:6.1f} s + caricamento {load_s:5.1f} s = {time.perf_counter() - t0:6.1f} s  {verdict}")
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Analizza un PCAP")
     ap.add_argument("pcap", type=Path)
     ap.add_argument("-o", "--out", type=Path, default=Path("analisi"))
     ap.add_argument("--no-zeek", action="store_true", help="solo indice pacchetti")
+    ap.add_argument("--zeek-parts", default=None, help="1 (esatto, predefinito) | auto | 2 | 4 | 8 (parallelo, approssimato); anche ZEEK_PARTS")
+    ap.add_argument("--verify", action="store_true",
+                    help="dopo l'analisi rilancia Zeek singolo e confronta i conteggi")
+    ap.add_argument("--bench", action="store_true", help="misura i modi di eseguire Zeek sul tuo pcap (alcuni minuti)")
     args = ap.parse_args()
+    if args.bench:
+        return bench(args.pcap, args.out)
     try:
-        r = analyze(args.pcap, args.out, not args.no_zeek)
+        r = analyze(args.pcap, args.out, not args.no_zeek, zeek_parts=args.zeek_parts)
     except (RuntimeError, OSError) as exc:
         print(f"ERRORE: {exc}", file=sys.stderr)
         return 1
@@ -161,7 +464,13 @@ def main() -> int:
     for key, label in (("index_s", "Indice"), ("zeek_s", "Zeek"), ("total_s", "Totale")):
         if key in r:
             print(f"{label:<8}{r[key]:8.1f} s")
+    if r.get("zeek_info"):
+        print(f"Zeek: {r['zeek_info']}")
+    if r.get("index_info"):
+        print(f"Indice: {r['index_info']}")
     print(f"Cartella  {r['folder']}")
+    if args.verify and not args.no_zeek:
+        return verify(args.pcap.resolve(), r)
     for w in r["warnings"]:
         print(f"ATTENZIONE: {w}", file=sys.stderr)
     return 2 if r["warnings"] else 0
