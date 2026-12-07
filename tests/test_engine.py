@@ -4,6 +4,7 @@ from pathlib import Path
 import duckdb
 from scapy.all import (ARP, DNS, DNSQR, ICMP, IP, TCP, UDP, Dot1Q, Ether, IPv6, Raw,
                        IPv6ExtHdrHopByHop, wrpcap, wrpcapng)
+from scapy.layers.inet6 import ICMPv6DestUnreach
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import ai
@@ -205,7 +206,8 @@ class Tests(unittest.TestCase):
     def test_bench_reports_differences(self):
         import contextlib, io, json
         row = lambda uid, a, b: json.dumps({"ts": 1.0, "uid": uid, "id.orig_h": a, "id.orig_p": 1, "id.resp_h": b,
-                                            "id.resp_p": 2, "proto": "tcp"}) + "\n"
+                                            "id.resp_p": 2, "proto": "tcp", "duration": 1.5, "conn_state": "SF",
+                                            "history": "ShADadFf", "orig_pkts": 5, "resp_pkts": 4}) + "\n"
         def single(pcap, log_dir):
             (log_dir / "conn.log").write_text(row("A", "10.0.0.1", "10.0.0.2"))
             return 0.1
@@ -230,6 +232,8 @@ class Tests(unittest.TestCase):
         self.assertIn("IDENTICO", text)  # singolo con RAM
         self.assertIn("DIVERSO", text)   # parallelo
         self.assertIn("conn diversa", text)
+        self.assertIn("riferimento: (", text)  # la spiegazione dai log mostra il flusso nel riferimento...
+        self.assertIn("parallelo: ('", text)   # ...e in quali file delle parti compare
         self.assertFalse((self.dir / "o" / "_bench").exists())
 
     @unittest.skipUnless(__import__("shutil").which("tcpdump"), "serve tcpdump")
@@ -251,6 +255,15 @@ class Tests(unittest.TestCase):
                 pkts.append(fn(IP(src=a, dst=b) / TCP(sport=1, dport=2))); truth.append(a + b)
                 pkts.append(fn(IPv6(src=f"fd00::{i}:{i * 7}", dst=f"fd00::{i}:{i * 13}") / UDP(sport=1, dport=2)))
                 truth.append(f"v6{i}")
+            for i in range(1, 6):  # errori ICMP: tutti nella parte 0 (toccano due flussi, la coppia esterna e quella interna)
+                a, b = f"10.0.{i}.{i * 7 % 250 + 1}", f"192.168.{i}.{i * 13 % 250 + 1}"
+                pkts.append(fn(IP(src="21.2.2.2", dst=a) / ICMP(type=3, code=1) / IP(src=a, dst=b) / TCP(sport=1, dport=2)))
+                truth.append("icmp-err")
+                pkts.append(fn(IPv6(src="fd00::feed", dst=f"fd00::{i}:{i * 7}") / ICMPv6DestUnreach() /
+                               IPv6(src=f"fd00::{i}:{i * 7}", dst=f"fd00::{i}:{i * 13}") / UDP(sport=1, dport=2)))
+                truth.append("icmp-err")
+            pkts.append(fn(IP(src="21.2.2.2", dst="192.168.88.55") / ICMP(type=3, code=1) /
+                           IP(src="192.168.88.55", dst="192.168.143.254") / UDP(sport=68, dport=67))); truth.append("dhcp")
             pkts.append(fn(IP(src="0.0.0.0", dst="255.255.255.255") / UDP(sport=68, dport=67))); truth.append("dhcp")
             pkts.append(fn(IP(src="10.9.9.9", dst="10.9.9.8") / UDP(sport=67, dport=68))); truth.append("dhcp")
         pkts.append(e / IP(src="10.5.5.5", dst="10.5.5.6", proto=47) / Raw(b"x" * 20)); truth.append("gre")
@@ -273,6 +286,7 @@ class Tests(unittest.TestCase):
             parts[name].add(part)
         self.assertEqual([n for n, p in parts.items() if len(p) > 1], [])
         self.assertEqual(parts["dhcp"], {0})
+        self.assertEqual(parts["icmp-err"], {0})
         self.assertEqual(parts["gre"], {0})  # tunnel: tutto nella parte 0
 
     def test_findings(self):

@@ -70,25 +70,29 @@ SPECIAL_UDP = (67, 68, 546, 547)
 def bpf_filter(k: int, n: int) -> str:
     """Filtro BPF della parte k di n (n potenza di 2, solo Ethernet). Ogni pacchetto va in una sola parte.
 
-    DHCP/DHCPv6 e i tunnel IP (GRE, IP-in-IP, 6in4) vanno tutti nella parte 0: client e
-    server DHCP hanno IP diversi, e i flussi dentro un tunnel hanno IP esterni diversi da quelli interni:
-    in parti diverse verrebbero spezzati.
+    Vanno tutti nella parte 0: DHCP/DHCPv6 (client e server hanno IP diversi), i tunnel IP (GRE, IP-in-IP,
+    6in4: IP esterni diversi da quelli interni) e gli errori ICMP/ICMPv6. Questi ultimi toccano DUE flussi:
+    la connessione ICMP (coppia di IP esterna) e il flusso originale che contengono (coppia interna). Non c'è
+    un hash che li tenga insieme entrambi; si è visto che instradarli con la coppia interna spezzava le
+    connessioni ICMP (+9 conn), quindi si tengono insieme tra loro nella parte 0.
     """
+    # ATTENZIONE: in libpcap `and` e `or` hanno la STESSA precedenza (sinistra→destra): parentesi sempre esplicite.
     m, terms, known = n - 1, [], []
     for o, c4, c6 in ENCAPS:
         h4 = f"((ether[{28 + o}] + ether[{29 + o}] + ether[{32 + o}] + ether[{33 + o}]) & {m}) = {k}"
         h6 = f"((ether[{36 + o}] + ether[{37 + o}] + ether[{52 + o}] + ether[{53 + o}]) & {m}) = {k}"
         udp4 = " or ".join(f"ether[{p + o}:2] = {x}" for p in (34, 36) for x in SPECIAL_UDP)
         udp6 = " or ".join(f"ether[{p + o}:2] = {x}" for p in (54, 56) for x in SPECIAL_UDP)
-        d4 = (f"ether[{23 + o}] = 47 or ether[{23 + o}] = 4 or ether[{23 + o}] = 41 or "
-              f"((ether[{14 + o}] & 0x0f) = 5 and ether[{23 + o}] = 17 and ({udp4}))")
-        d6 = (f"ether[{20 + o}] = 47 or ether[{20 + o}] = 4 or ether[{20 + o}] = 41 or "
-              f"(ether[{20 + o}] = 17 and ({udp6}))")
+        s4 = (f"ether[{23 + o}] = 47 or ether[{23 + o}] = 4 or ether[{23 + o}] = 41 or (ether[{23 + o}] = 1 and "
+              f"(ether[{34 + o}] = 3 or ether[{34 + o}] = 4 or ether[{34 + o}] = 5 or ether[{34 + o}] = 11 or "
+              f"ether[{34 + o}] = 12)) or ((ether[{14 + o}] & 0x0f) = 5 and ether[{23 + o}] = 17 and ({udp4}))")
+        s6 = (f"ether[{20 + o}] = 47 or ether[{20 + o}] = 4 or ether[{20 + o}] = 41 or (ether[{20 + o}] = 58 and "
+              f"ether[{54 + o}] >= 1 and ether[{54 + o}] <= 4) or (ether[{20 + o}] = 17 and ({udp6}))")
         known += [f"({c4})", f"({c6})"]
         if k == 0:
-            terms += [f"(({c4}) and (({h4}) or ({d4})))", f"(({c6}) and (({h6}) or ({d6})))"]
+            terms += [f"(({c4}) and (({h4}) or ({s4})))", f"(({c6}) and (({h6}) or ({s6})))"]
         else:
-            terms += [f"(({c4}) and ({h4}) and not ({d4}))", f"(({c6}) and ({h6}) and not ({d6}))"]
+            terms += [f"(({c4}) and ({h4}) and not ({s4}))", f"(({c6}) and ({h6}) and not ({s6}))"]
     if k == 0:
         terms.append(f"not ({' or '.join(known)})")
     return " or ".join(terms)
@@ -349,16 +353,61 @@ def _diagnose(pcap: Path, diff_rows: list) -> None:
     probes.append(("DHCP", "bootp"))
     for label, display in probes:
         print(f"  --- pacchetti: {label} (tshark, può richiedere un minuto)")
-        cmd = [tshark, "-r", str(pcap), "-Y", display, "-T", "fields", "-E", "separator=|", "-c", "40"]
+        cmd = [tshark, "-r", str(pcap), "-Y", display, "-T", "fields", "-E", "separator=|"]
         for f in fields:
             cmd += ["-e", f]
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        # niente "-c": conta i pacchetti letti (non quelli trovati) e fermava la ricerca ai primi 40 del file
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        lines = []
+        for line in proc.stdout:
+            lines.append(line.rstrip())
+            if len(lines) >= 40:
+                proc.kill()
+                break
+        err = proc.stderr.read()[-300:] if proc.poll() is not None else ""
+        proc.wait()
         print("  " + "|".join(fields))
-        lines = res.stdout.splitlines()[:40]
         for line in lines:
             print("  " + line)
         if not lines:
-            print(f"  (nessun pacchetto; tshark codice {res.returncode}: {res.stderr.strip()[-300:] or 'nessun errore'})")
+            print(f"  (nessun pacchetto trovato; {err.strip() or 'nessun errore'})")
+
+
+def _explain(ref_db: Path, par_dirs: list[Path], par_db: Path, diff_rows: list) -> None:
+    """Spiega le differenze con i soli log Zeek: quali parti hanno visto il flusso, con che storia, e i weird/dhcp diversi."""
+    import re
+    try:
+        with duckdb.connect() as db:
+            db.execute(f"ATTACH '{ref_db}' AS a (READ_ONLY)")
+            db.execute(f"ATTACH '{par_db}' AS b (READ_ONLY)")
+            cols = "uid, round(ts, 3) AS ts, round(duration, 3) AS dur, conn_state, history, orig_pkts, resp_pkts"
+            files = [str(d / "conn.log") for d in par_dirs if (d / "conn.log").exists()]
+            for row in diff_rows[:3]:
+                m = re.match(r"\(([^,]+), (\d+), ([^,]+), (\d+), (\w+)\)", str(row[0]))
+                if not m:
+                    continue
+                ip1, p1, ip2, p2, proto = m.groups()
+                where = f'"id.orig_h" = ? AND "id.orig_p" = ? AND "id.resp_h" = ? AND "id.resp_p" = ? AND proto = ?'
+                args = [ip1, int(p1), ip2, int(p2), proto]
+                print(f"      --- flusso {ip1}:{p1} -> {ip2}:{p2} {proto}")
+                for label, sql, extra in (("riferimento", f"SELECT {cols} FROM a.zeek_conn WHERE {where}", []),
+                                          ("parallelo", f"SELECT filename, {cols} FROM read_json(?, filename=true, "
+                                           f"format='newline_delimited', sample_size=-1, union_by_name=true) WHERE {where}", [files])):
+                    for r in db.execute(sql, extra + args).fetchall():
+                        print(f"        {label}: {r}")
+            for table, col in (("zeek_weird", "name"), ("zeek_dhcp", "msg_types")):
+                try:
+                    diff = db.execute(
+                        f"SELECT coalesce(x.k, y.k) AS k, coalesce(x.n, 0), coalesce(y.n, 0) FROM "
+                        f"(SELECT CAST({col} AS VARCHAR) k, count(*) n FROM a.{table} GROUP BY 1) x FULL JOIN "
+                        f"(SELECT CAST({col} AS VARCHAR) k, count(*) n FROM b.{table} GROUP BY 1) y ON x.k = y.k "
+                        "WHERE coalesce(x.n, 0) <> coalesce(y.n, 0) ORDER BY 1 LIMIT 12").fetchall()
+                except duckdb.Error:
+                    continue
+                for k, n1, n2 in diff:
+                    print(f"      {table} diverso: {k}: riferimento {n1}, parallelo {n2}")
+    except Exception as exc:
+        print(f"      (spiegazione non riuscita: {exc})")
 
 
 def verify(pcap: Path, r: dict) -> int:
@@ -385,7 +434,7 @@ def verify(pcap: Path, r: dict) -> int:
     return 0 if not bad else 3
 
 
-def bench(pcap: Path, out_root: Path) -> int:
+def bench(pcap: Path, out_root: Path, fast: bool = False, tshark: bool = False) -> int:
     """Confronta, sul TUO pcap, i modi di eseguire Zeek: tempi e differenze rispetto a Zeek singolo.
 
     Il primo (singolo, disco normale) è il riferimento esatto. Serve a decidere con numeri se
@@ -398,6 +447,8 @@ def bench(pcap: Path, out_root: Path) -> int:
     # (nome, tmpfs, parti, timer completi, indice del riferimento con cui confrontare)
     variants = [("singolo (riferimento)", "0", 1, "0", None), ("singolo, timer completi", "1", 1, "1", 0),
                 ("parallelo 2, timer completi", "1", 2, "1", 1), ("parallelo 4, timer completi", "1", 4, "1", 1)]
+    if fast:  # solo riferimento e parallelo 2: circa 3 minuti, basta per capire la differenza
+        variants = [variants[0], ("parallelo 2", "1", 2, "0", 0)]
     refs: dict[int, tuple[Path, dict]] = {}
     diagnosed = False
     ignore = {"zeek_packet_filter", "zeek_loaded_scripts", "zeek_stats", "zeek_reporter"}
@@ -432,7 +483,8 @@ def bench(pcap: Path, out_root: Path) -> int:
                     diff = _diff_conn(r, db_path)
                 for row in diff:
                     verdict += f"\n      conn diversa (riferimento, questa): {row}"
-                if not diagnosed:
+                _explain(ref_db, dirs, db_path, diff)
+                if tshark and not diagnosed:
                     diagnosed = True
                     print(f"  [{i}] {name:<28} DIVERSO: guardo i pacchetti dei flussi diversi (tshark)...")
                     _diagnose(pcap, diff)
@@ -450,9 +502,11 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true",
                     help="dopo l'analisi rilancia Zeek singolo e confronta i conteggi")
     ap.add_argument("--bench", action="store_true", help="misura i modi di eseguire Zeek sul tuo pcap (alcuni minuti)")
+    ap.add_argument("--tshark", action="store_true", help="con --bench: mostra anche i pacchetti con tshark (lento)")
+    ap.add_argument("--fast", action="store_true", help="con --bench: solo singolo e parallelo 2 (circa 3 minuti)")
     args = ap.parse_args()
     if args.bench:
-        return bench(args.pcap, args.out)
+        return bench(args.pcap, args.out, args.fast, args.tshark)
     try:
         r = analyze(args.pcap, args.out, not args.no_zeek, zeek_parts=args.zeek_parts)
     except (RuntimeError, OSError) as exc:

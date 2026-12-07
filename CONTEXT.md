@@ -265,3 +265,25 @@ per flusso per parallelizzare Zeek su file multi-GB.
 - Ipotesi: `max_timer_expires` (predefinito 300 timer/pacchetto) crea arretrato di timer con molte conn: il risultato dipende dal carico del processo, quindi lo Zeek singolo non e' un riferimento canonico (la porta riusata 32823 viene fusa in una sola conn). Fix da provare: `ZEEK_TIMERS=1` -> `zeek ... max_timer_expires=1000000` (`zeek_args()`, sostituzione di `@ARGS@` negli script).
 - `bench`: 4 varianti con riferimento per ciascuna ([0] standard; [1] singolo timer completi vs [0]; [2],[3] parallelo vs [1]). Se Zeek rifiuta l'assegnazione la variante e' FALLITA con stderr.
 - Se [2]/[3] IDENTICI a [1]: rendere predefiniti ZEEK_TIMERS=1, ZEEK_TMPFS=1 e parti=auto (e aggiornare il marker/fallback); altrimenti guardare la diagnosi.
+
+## 28. Quarto bench: timer scartati
+- Bench 4: [0] singolo 109,4 s; [1] singolo con timer completi 97,0 s IDENTICO a [0] (ipotesi `max_timer_expires` scartata); [2] parallelo 2 = 61,6 s e [3] parallelo 4 = 47,5 s, entrambi DIVERSI da [1]: conn +1 (192.168.2.22:32823 -> 192.168.88.115:443 tcp), dhcp 8/10, weird 1.684/1.686.
+- Bug nella diagnosi: tshark `-c 40` limitava i pacchetti LETTI; ora lettura in streaming con stop a 40 righe trovate. Nuova `_explain`: righe conn del flusso nel riferimento e nei file delle parti (con nome file), weird per nome e dhcp per msg_types diversi, tutto dai log (niente tshark).
+- `--bench --fast`: solo singolo e parallelo 2.
+- Prossimo passo: dall'output di `_explain` capire se le due conn stanno in parti diverse (instradamento) o nella stessa (flusso spezzato da Zeek), e quali weird/dhcp cambiano.
+
+## 29. Cause trovate (bench --fast con _explain)
+- dhcp/weird: ogni DHCP 192.168.88.55:68 -> 192.168.143.254:67 riceve un ICMP unreachable da 21.2.2.2 con dentro il pacchetto originale (`eth:ip:icmp:ip:udp:dhcp`); Zeek lo associa al flusso interno, il filtro lo instradava con gli IP esterni. Fix: `bpf_filter` instrada gli errori ICMP (v4 tipi 3,4,5,11,12; v6 tipi 1-4) con gli IP interni (offset 42+o / 62+o) ed esclude gli errori dal termine "esterno"; se l'interno e' DHCP/tunnel -> parte 0. Verificato con tcpdump nel test di partizione (v4 e v6, con VLAN/QinQ/MPLS/PPPoE) e somme invariate su many.pcap.
+- conn +1: flusso 192.168.2.22:32823 -> 192.168.88.115:443; tutti i pacchetti in una sola parte. RST-ACK del server a +5,2 s dall'RST dell'originatore: singolo = stessa conn (history ShADaFRr, RSTR, 72,3 s); parallelo = conn separata `^r` RSTRH. Differenza di scadenza del timer di chiusura (tcp_reset_delay 5 s) tra processo molto carico e processo leggero; ZEEK_TIMERS=1 non incide. Non e' un errore di instradamento.
+- Bench: tshark ora opzionale (`--tshark`); la diagnosi tshark completa durava ~4 minuti.
+- Prossimo passo: bench --fast: atteso conn +1 e weird +1 (stesso flusso), dhcp identico. Poi decidere se accettare questa tolleranza documentata per rendere predefinito il parallelo.
+
+## 30. Zeek parallelo: instradamento ICMP (tentativo fallito) e stato attuale
+- Tentativo: instradare gli errori ICMP/ICMPv6 con la coppia IP *interna* (quella del pacchetto citato). Risultato bench: conn 942.954 → 942.963 (+9: le connessioni ICMP sulla coppia esterna si spezzavano tra parti), weird e dhcp non migliorati. **Annullato.**
+- Ora: errori ICMP (v4 tipi 3,4,5,11,12; v6 tipi 1–4), DHCP/DHCPv6 (porte 67/68/546/547) e tunnel IP (proto 47/4/41) vanno **tutti nella parte 0**; il resto per hash simmetrico della coppia IP.
+- Bug trovato: in libpcap `and` e `or` hanno la **stessa precedenza** (sinistra→destra). Servono sempre parentesi esplicite in `bpf_filter` (test `test_bpf_partition_is_exact_across_encapsulations` verifica ogni pacchetto in una sola parte con tcpdump).
+- Residuo noto del parallelo: conn +1 (timer reset a 5,2 s: in singolo l'RST-ACK si attacca alla vecchia conn, in parallelo crea una conn RSTRH), weird +≥1, dhcp 7 vs 8/10. Il default resta **Zeek singolo esatto** (~95–100 s; ~90 s con `ZEEK_TMPFS=1`). Parallelo (`ZEEK_PARTS=auto|2|4|8`) è opt-in (~47–60 s) con tolleranza documentata.
+- Verifica: `python engine.py file.pcap --bench --fast`.
+
+## 31. Documentazione
+- `README.md` riscritto (indice, installazione passo passo, screenshot, configurazione, licenza Apache 2.0 con link al LICENSE su GitHub). Screenshot in `docs/img/` generati da una cattura sintetica con Zeek simulato (script non incluso nel progetto). Aggiunto `.gitignore` (analisi/, pcap, venv). Il file `LICENSE` non è nello zip: sta nel repository GitHub.
