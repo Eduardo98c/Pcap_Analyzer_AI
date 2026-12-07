@@ -245,3 +245,7 @@ payloads.py   payload di sessione    ai.py        LM Studio, chat
 report.py     PDF                    static/      interfaccia
 tests/        test automatici        CONTEXT.md   contesto tecnico completo
 ```
+## Licenza
+
+Questo progetto è distribuito sotto la licenza Apache License 2.0. Consulta il file [LICENSE] per i dettagli completi.
+
