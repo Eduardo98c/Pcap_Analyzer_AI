@@ -247,6 +247,5 @@ tests/        test automatici        CONTEXT.md   contesto tecnico completo
 ```
 ## Licenza
 
-Questo progetto è distribuito sotto la licenza Apache License 2.0. Consulta il file [LICENSE](https://github.com/Eduardo98c/
-Pcap_Analyzer_AI/blob/main/LICENSE) per i dettagli completi.
+Questo progetto è distribuito sotto la licenza Apache License 2.0.  Consulta il file [LICENSE](https://github.com/Eduardo98c/Pcap_Analyzer_AI/blob/main/LICENSE) per i dettagli completi.
 
