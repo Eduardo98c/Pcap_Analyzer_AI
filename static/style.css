@@ -76,3 +76,7 @@ tr.problem-row.critica td{background:#fee2e2}
 
 .similar{display:inline-flex;gap:6px;align-items:center}
 textarea{width:100%;font:13px ui-monospace,Consolas,monospace;padding:8px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box}
+
+.chip{display:inline-block;color:#fff;font-size:11px;font-weight:700;padding:1px 8px;border-radius:10px;margin:0 4px 2px 0}
+.step{display:block;margin:4px 0}
+tr.muted{opacity:.55}

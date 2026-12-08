@@ -1,0 +1,248 @@
+"""Fascicolo dell'indagine: attori, ruoli, fasi, prove salvate e memoria per la chat.
+
+Tutto è calcolato dai problemi attivi (senza IA). Si salva in caso.json accanto all'analisi solo ciò che decide
+l'analista: ruoli corretti a mano, prove/note, passi completati e le ultime domande fatte alla chat.
+"""
+import ipaddress
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import findings as rules
+
+PHASES = ["Ricognizione", "Accesso", "Controllo e dati", "Impatto", "Altro"]
+CATEGORY_PHASE = {
+    "Ricognizione": "Ricognizione", "Livello 2": "Ricognizione",
+    "Accessi": "Accesso", "Credenziali": "Accesso", "Protocolli insicuri": "Accesso",
+    "Possibile C2": "Controllo e dati", "Esfiltrazione": "Controllo e dati", "DNS": "Controllo e dati", "File": "Controllo e dati",
+    "Denial of service": "Impatto", "Industriale (OT)": "Impatto",
+}
+# Categorie in cui la sorgente "agisce" contro qualcuno, e quelle in cui è più probabile un host compromesso.
+ATTACK = {"Ricognizione", "Denial of service", "Accessi", "Livello 2"}
+SUSPECT = {"Possibile C2", "Esfiltrazione", "DNS", "File", "Industriale (OT)", "Anomalie"}
+WEIGHT = {"critica": 8, "alta": 4, "media": 2, "bassa": 1}
+ROLES = {"attaccante": "Attaccante probabile", "sospetto": "Sospetto", "bersaglio": "Bersaglio",
+         "coinvolto": "Coinvolto", "normale": "Normale (scartato dall'analista)"}
+MANUAL_ROLES = ("attaccante", "sospetto", "bersaglio", "normale")
+MAX_EVIDENCE, MAX_QA, MAX_TEXT = 200, 30, 3000
+
+NEXT_STEPS = {
+    "Ricognizione": [("verifica-scanner", "Controlla se è uno scanner autorizzato (inventario, ticket, finestra di test)"),
+                     ("esito-scan", "Guarda quali porte hanno risposto: una scansione riuscita è più grave di una respinta")],
+    "Accessi": [("accessi-ok", "Cerca un accesso riuscito dopo i tentativi falliti (stessa coppia di host)")],
+    "Credenziali": [("cred-reset", "Se le credenziali sono reali, cambiale e verifica dove sono riusate")],
+    "Protocolli insicuri": [("proto-cifrati", "Valuta il passaggio a un'alternativa cifrata (SSH, HTTPS, FTPS)")],
+    "Possibile C2": [("c2-dns", "Controlla periodicità e destinazione: è un servizio noto o un dominio sconosciuto?")],
+    "Esfiltrazione": [("esf-volume", "Confronta il volume inviato con il normale uso dell'host")],
+    "DNS": [("dns-domini", "Guarda i domini interrogati e le risposte (NXDOMAIN, nomi casuali)")],
+    "File": [("file-hash", "Estrai il file e controllane l'hash prima di eseguirlo")],
+    "Denial of service": [("dos-sorgente", "Verifica se la sorgente è reale o falsificata e se il servizio ha avuto disservizi")],
+    "Industriale (OT)": [("ot-autorizzato", "Conferma con chi gestisce l'impianto se i comandi di scrittura sono autorizzati")],
+    "Livello 2": [("l2-mac", "Confronta i MAC con l'inventario degli apparati")],
+    "Anomalie": [("anom-ctx", "Valuta se l'anomalia si ripete o è un caso isolato")],
+}
+GENERIC_STEPS = [("cronologia", "Apri la cronologia dell'host e controlla cosa è successo prima e dopo il primo problema")]
+
+
+def phase_of(f: dict) -> str:
+    return CATEGORY_PHASE.get(f.get("category"), "Altro")
+
+
+def valid_ip(text) -> str:
+    try:
+        return str(ipaddress.ip_address(str(text).strip()))
+    except ValueError:
+        return ""
+
+
+def load(folder: Path) -> dict:
+    try:
+        data = json.loads((folder / "caso.json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("roles", {})
+    data.setdefault("evidence", [])
+    data.setdefault("done", [])
+    data.setdefault("qa", [])
+    return data
+
+
+def save(folder: Path, data: dict) -> None:
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, folder / "caso.json")
+
+
+def clean_text(text, limit=MAX_TEXT) -> str:
+    return "".join(c for c in str(text or "") if c in "\n\t" or ord(c) >= 32).strip()[:limit]
+
+
+def ips_in(*texts) -> list[str]:
+    found = []
+    for text in texts:
+        for cand in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-fA-F:]{6,}\b", str(text or "")):
+            ip = valid_ip(cand)
+            if ip and ip not in found:
+                found.append(ip)
+    return found[:12]
+
+
+def add_evidence(folder: Path, kind: str, title: str, text: str, ref: str = "", ips=None, items=None) -> dict:
+    kind = kind if kind in ("ia", "payload", "nota", "valutazione", "dossier") else "nota"
+    title, text = clean_text(title, 200), clean_text(text)
+    if not (title or text):
+        raise ValueError("Prova vuota")
+    linked = [valid_ip(i) for i in (ips or [])]
+    linked = [i for i in linked if i]
+    ref = clean_text(ref, 20).upper()
+    match = next((f for f in (items or []) if f["id"] == ref), None) if ref else None
+    if match:
+        linked += [i for i in (match.get("src"), match.get("dst")) if i]
+    linked += ips_in(title, text)
+    entry = {"id": uuid.uuid4().hex[:10], "ts": round(time.time()), "kind": kind, "title": title, "text": text,
+             "ref": ref, "ips": list(dict.fromkeys(linked))[:12]}
+    data = load(folder)
+    data["evidence"] = ([entry] + data["evidence"])[:MAX_EVIDENCE]
+    save(folder, data)
+    return entry
+
+
+def delete_evidence(folder: Path, eid: str) -> bool:
+    data = load(folder)
+    before = len(data["evidence"])
+    data["evidence"] = [e for e in data["evidence"] if e.get("id") != eid]
+    save(folder, data)
+    return len(data["evidence"]) < before
+
+
+def set_role(folder: Path, ip: str, role: str, note: str = "") -> None:
+    ip = valid_ip(ip)
+    if not ip:
+        raise ValueError("Indirizzo IP non valido")
+    if role and role not in MANUAL_ROLES:
+        raise ValueError("Ruolo non valido")
+    data = load(folder)
+    if role or note:
+        data["roles"][ip] = {"role": role, "note": clean_text(note, 500)}
+    else:
+        data["roles"].pop(ip, None)
+    save(folder, data)
+
+
+def set_done(folder: Path, ip: str, step: str, done: bool) -> None:
+    key = f"{valid_ip(ip)}|{clean_text(step, 40)}"
+    if key.startswith("|"):
+        raise ValueError("Indirizzo IP non valido")
+    data = load(folder)
+    data["done"] = [k for k in data["done"] if k != key] + ([key] if done else [])
+    save(folder, data)
+
+
+def remember_qa(folder: Path, question: str, answer: str) -> None:
+    data = load(folder)
+    data["qa"] = (data["qa"] + [{"ts": round(time.time()), "q": clean_text(question, 200), "a": clean_text(answer, 400)}])[-MAX_QA:]
+    save(folder, data)
+
+
+def auto_role(att: float, sus: float, tgt: float) -> str:
+    if att >= 4:
+        return "attaccante"
+    if att > 0 or sus >= 4:
+        return "sospetto"
+    if tgt > 0:
+        return "bersaglio"
+    return "coinvolto"
+
+
+def build(items: list[dict], stored: dict) -> dict:
+    """Attori, cluster e roadmap a partire dai problemi attivi (già senza falsi positivi e host fidati)."""
+    actors: dict[str, dict] = {}
+
+    def actor(ip):
+        return actors.setdefault(ip, {"ip": ip, "att": 0.0, "sus": 0.0, "tgt": 0.0, "findings": [], "targets": set(),
+                                      "sources": set(), "first": None, "last": None})
+
+    for f in items:
+        w, cat = WEIGHT.get(f["severity"], 1), f.get("category")
+        row = {"id": f["id"], "severity": f["severity"], "title": f["title"], "phase": phase_of(f), "kind": rules.kind(f),
+               "category": cat, "first": f.get("first"), "last": f.get("last"), "src": f.get("src"), "dst": f.get("dst")}
+        for ip, side in ((f.get("src"), "src"), (f.get("dst"), "dst")):
+            if not ip or not valid_ip(ip):
+                continue
+            a = actor(ip)
+            a["findings"].append({**row, "side": side})
+            if side == "src":
+                a["att" if cat in ATTACK else "sus"] += w if cat in ATTACK or cat in SUSPECT else w / 2
+                if f.get("dst"):
+                    a["targets"].add(f["dst"])
+            else:
+                a["tgt"] += w
+                if f.get("src"):
+                    a["sources"].add(f["src"])
+            for key, val in (("first", f.get("first")), ("last", f.get("last"))):
+                if val is not None:
+                    a[key] = val if a[key] is None else (min(a[key], val) if key == "first" else max(a[key], val))
+    done = set(stored.get("done", []))
+    out = []
+    for ip, a in actors.items():
+        auto = auto_role(a["att"], a["sus"], a["tgt"])
+        manual = (stored["roles"].get(ip) or {})
+        role = manual.get("role") or auto
+        phases = {p: [] for p in PHASES}
+        for r in sorted(a["findings"], key=lambda r: (r["first"] is None, r["first"] or 0)):
+            phases[r["phase"]].append(r["id"])
+        cats = {r["category"] for r in a["findings"] if r["side"] == "src"} or {r["category"] for r in a["findings"]}
+        steps = [(k, t) for c in sorted(cats) for k, t in NEXT_STEPS.get(c, [])] + GENERIC_STEPS
+        kinds = {}
+        for r in a["findings"]:
+            kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+        out.append({"ip": ip, "role": role, "auto_role": auto, "manual": bool(manual.get("role")), "note": manual.get("note", ""),
+                    "score": round(a["att"] + a["sus"] + a["tgt"] * 0.5, 1), "kinds": kinds,
+                    "phases": {p: ids for p, ids in phases.items() if ids}, "targets": sorted(a["targets"])[:12],
+                    "sources": sorted(a["sources"])[:12], "first": a["first"], "last": a["last"],
+                    "problems": sorted({r["id"] for r in a["findings"]}, key=lambda x: int(re.sub(r"\D", "", x) or 0)),
+                    "steps": [{"key": k, "text": t, "done": f"{ip}|{k}" in done} for k, t in steps],
+                    "evidence": sum(ip in e.get("ips", []) for e in stored.get("evidence", []))})
+    out.sort(key=lambda a: (-a["score"], a["ip"]))
+    return {"actors": out, "clusters": clusters(out), "phases": PHASES, "roles": ROLES,
+            "evidence": stored.get("evidence", []), "qa": stored.get("qa", [])[-10:]}
+
+
+def clusters(actors: list[dict]) -> list[dict]:
+    """Attori con lo stesso comportamento: stesso ruolo e stessi tipi di problema (es. tutti gli scanner)."""
+    groups: dict[tuple, list] = {}
+    for a in actors:
+        if a["role"] in ("attaccante", "sospetto") and a["kinds"]:
+            groups.setdefault((a["role"], tuple(sorted(a["kinds"]))), []).append(a)
+    out = [{"role": role, "kinds": list(kinds), "ips": [a["ip"] for a in members], "score": round(sum(a["score"] for a in members), 1)}
+           for (role, kinds), members in groups.items() if len(members) > 1]
+    return sorted(out, key=lambda c: -c["score"])[:12]
+
+
+def memory_text(case: dict, limit: int = 1800) -> str:
+    """Riassunto compatto del fascicolo da inserire nel prompt della chat."""
+    lines = []
+    for a in case["actors"][:8]:
+        if a["role"] == "normale":
+            continue
+        kinds = ", ".join(f"{k} x{n}" for k, n in list(a["kinds"].items())[:3])
+        tgt = f" verso {', '.join(a['targets'][:3])}" if a["targets"] else ""
+        lines.append(f"- {a['ip']}: {ROLES.get(a['role'], a['role'])}{' (deciso dall analista)' if a['manual'] else ''}; {kinds}{tgt}"
+                     + (f"; nota: {a['note']}" if a["note"] else ""))
+    for c in case["clusters"][:3]:
+        lines.append(f"- Gruppo di {len(c['ips'])} host simili ({', '.join(c['kinds'][:2])}): {', '.join(c['ips'][:6])}")
+    for e in case["evidence"][:6]:
+        lines.append(f"- Prova salvata ({e['kind']}): {e['title']}: {e['text'][:200]}".replace("\n", " "))
+    for q in case["qa"][-3:]:
+        lines.append(f"- Domanda precedente: {q['q'][:100]} -> {q['a'][:160]}".replace("\n", " "))
+    if not lines:
+        return ""
+    return ("Fascicolo dell'indagine (deduzioni e note già raccolte; usalo come memoria, i dati restano da verificare):\n"
+            + "\n".join(lines))[:limit]

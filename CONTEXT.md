@@ -32,12 +32,15 @@ Pcap_Analyzer_AI/
 ├── findings.py       Regole di rilevamento -> problemi con gravità (Zeek + pacchetti)
 ├── payloads.py       Estrazione mirata dei payload di una sessione, indicatori, oscuramento
 ├── ai.py             Client LM Studio: analisi, spiegazione payload, chat con tool calling
-├── report.py         Generazione PDF (tecnico e con IA)
+├── report.py         Generazione PDF (tecnico e con IA, con sezione Fascicolo)
+├── fascicolo.py      Fascicolo dell'indagine: attori, ruoli, fasi, prove, passi, memoria per la chat
+├── dossier.py        Dossier di un host (domande in fila, senza IA) e testo compatto per l'IA
+├── groups.py         Regole di valutazione di gruppo (globali, valutazioni.json)
 ├── static/
 │   ├── index.html    Pagina unica (sidebar + main + due dialog)
 │   ├── app.js        Interfaccia (vanilla JS, solo textContent, mai innerHTML)
 │   └── style.css     Tema chiaro, sidebar scura
-├── tests/test_engine.py   19 test (unittest)
+├── tests/test_engine.py   26 test (unittest)
 ├── requirements.txt, README.md, CONTEXT.md
 └── analisi/          (creata a runtime) dati delle analisi
 ```
@@ -328,3 +331,19 @@ Risultato: 54 ok, 2 avvisi, 1 errore (ancora il contesto da 8192 token, già cor
 - `cerca_problemi` ora cerca anche per **gravità** («critica», «alta»…): prima rispondeva «nessun problema critico» perché il testo gravità non era cercabile.
 - Regola «forza bruta FTP» non scattata con 12 PASS rifiutati (530) in un pcap sintetico con Zeek reale: causa ancora ignota. `selftest.py` ora scrive nel report una diagnostica (prime 15 righe di `zeek_ftp`: comando, reply_code, utente) quando la regola manca: serve il nuovo `report.md` per capire se Zeek registra una riga per sessione o un reply_code diverso.
 - granite stampava `<tool_call>` come risposta: già gestito da `text_tool_calls` (35).
+
+### 35c. Risposta vuota dopo le ricerche
+Caso reale: «Ricostruisci in ordine cronologico cosa è successo» → il modello (4B) faceva solo chiamate a strumenti e non scriveva testo, quindi la risposta risultava vuota («Il modello non ha prodotto una risposta utile»). Ora `_chat` in `ai.py`, se dopo i giri di ricerca la risposta visibile è vuota, fa un'ultima chiamata senza strumenti («Rispondi ora usando solo i dati raccolti, se non bastano dì cosa manca»). Test: `test_chat_empty_answer_after_tools_gets_final_call` (24 test totali).
+
+
+## 36. Fascicolo, dossier, regole di gruppo, memoria della chat
+Richiesta: valutazione unica per problemi uguali, meno scollegamento tra payload/IA/chat, una «mappa di investigazione» leggera.
+Scelta: logica deterministica (niente IA per i fatti: i modelli da 4B ragionano male su molti dati); l'IA racconta.
+- `fascicolo.py`: `build(items, stored)` calcola dai problemi **attivi** gli attori. Per ogni IP: punteggio per gravità (critica 8, alta 4, media 2, bassa 1) come sorgente di categorie di attacco (`ATTACK`: Ricognizione, Denial of service, Accessi, Livello 2) o sospette (`SUSPECT`), come bersaglio (peso 0,5 nel totale). Ruolo automatico: attaccante se att ≥ 4; sospetto se att > 0 o sus ≥ 4; bersaglio se solo destinazione; altrimenti coinvolto. Ruolo manuale (attaccante/sospetto/bersaglio/normale) prevale. Fasi da `CATEGORY_PHASE` (Ricognizione, Accesso, Controllo e dati, Impatto, Altro). `clusters` = attori con lo stesso ruolo e gli stessi tipi di problema. Passi da verificare per categoria (`NEXT_STEPS`) + «cronologia», spuntabili. `memory_text()` = riassunto (≤1800 caratteri) per il prompt della chat. Archivio: `analisi/<id>/caso.json` (`roles`, `evidence` max 200, `done`, `qa` ultime 30 domande della chat).
+- `dossier.py`: `build(db, ip, ...)` → ruolo, connessioni (`timeline.connection_summary`), pacchetti, conteggi per log, cronologia dei problemi, `contacted`/`contacted_by` (top 8 con riuscite/fallite da `conn_state`: riuscite SF,S1,S2,S3,RSTO,RSTR; fallite S0,REJ,RSTOS0,SH,SHR,RSTRH), `outcome`, payload opzionale (3 problemi più gravi con UID), prove, passi. `as_text()` = testo compatto.
+- `groups.py` + `triage.apply(..., rule_for)`: regola = tipo (`findings.kind`) + sorgente opzionale (IP o CIDR) → stato + nota; la più specifica vince; la valutazione manuale vince sulla regola; la voce `triage` di un problema ha `rule=<id>` se viene da una regola. File globale `valutazioni.json` accanto a `settings.json` (`settings.PATH.parent`). Cambiare le regole non rilancia Zeek (si applica dopo la cache dei problemi); `memo.clear()`.
+- API: `GET /api/jobs/{id}/case`, `PUT .../case/role`, `POST .../case/evidence`, `DELETE .../case/evidence/{eid}`, `PUT .../case/step`, `GET .../dossier/{ip}?payload=`, `POST .../dossier/{ip}/ai`, `GET/PUT /api/rules`, `POST .../rule` (`scope` tipo|sorgente|rete). Tutte le scritture richiedono l'header `x-pcap-analyzer`.
+- Chat (`ai.chat`): parametri `case_text` (nel prompt, scalato dal ripiego sul contesto) e `dossier` (nuovo strumento `dossier_host(ip)`); dopo ogni risposta `fascicolo.remember_qa`. `ai.conclude_host()` per la conclusione IA del dossier.
+- UI: scheda «Fascicolo» (attori, gruppi, roadmap, note/prove, ultime domande) e `dossierView` (8 sezioni); pulsante «Aggiungi al fascicolo» (`pin()`) su risposte della chat, dettagli dell'analisi IA, spiegazione e testo dei payload; in ogni problema «Salva come regola» con ambito; regole elencate in Perimetro; pulsante «Dossier» nella cronologia host. PDF: sezione «Fascicolo dell'indagine».
+- Test: `test_case_file_group_rules_and_dossier`, `test_chat_receives_case_memory_and_dossier_tool` (26 totali). Autotest: gruppo «Fascicolo» (3 controlli), «IA» (conclusione sul dossier, memoria della chat), UI (scheda e dossier). Gli screenshot nel README sono `11-fascicolo.png` e `12-dossier-host.png`.
+- Limiti: i ruoli sono euristici (il punteggio non è una prova); in `selftest` le regole usano una cartella temporanea, non toccano le tue.

@@ -375,6 +375,161 @@ class Tests(unittest.TestCase):
         finally:
             ai.call = real
 
+    def test_chat_empty_answer_after_tools_gets_final_call(self):
+        items = [{"id": "P1", "severity": "alta", "category": "c", "title": "Scansione", "meaning": "m",
+                  "src": "a", "dst": "b", "count": 1, "key": "1"}]
+        def fake(path, payload=None, timeout=0):
+            if path == "/v1/models":
+                return {"data": [{"id": "finto"}]}
+            if path == "/api/v0/models":
+                raise ai.AIError("404")
+            if "tools" in payload:
+                return {"choices": [{"message": {"content": "", "tool_calls": [{"id": "1", "function": {
+                    "name": "cerca_problemi", "arguments": '{"testo":"scansione"}'}}]}}]}
+            if "Non chiamare strumenti" in payload["messages"][-1]["content"]:
+                return {"choices": [{"message": {"content": "Risposta finale"}}]}
+            return {"choices": [{"message": {"content": "<tool_call>{}</tool_call>"}}]}
+        real, ai.call = ai.call, fake
+        try:
+            reply = ai.chat([{"role": "user", "content": "cronologia"}], items, ["zeek_conn"], lambda t, q: [], lambda r: [])
+            self.assertEqual(reply["answer"], "Risposta finale")
+        finally:
+            ai.call = real
+
+    def test_case_file_group_rules_and_dossier(self):
+        """Fascicolo (ruoli, prove, passi), regole di valutazione di gruppo, dossier host e memoria della chat."""
+        import json as _json
+        import settings
+        import fascicolo
+        def fake_zeek(pcap, log_dir):
+            conn = [{"ts": 1700000000 + i, "uid": f"S{i}", "id.orig_h": "10.0.0.1", "id.orig_p": 4000 + i,
+                     "id.resp_h": "10.0.0.2", "id.resp_p": 1000 + i, "proto": "tcp", "conn_state": "S0", "history": "S"} for i in range(25)]
+            conn.append({"ts": 1700000100, "uid": "OK1", "id.orig_h": "10.0.0.1", "id.orig_p": 5000, "id.resp_h": "10.0.0.2",
+                         "id.resp_p": 80, "proto": "tcp", "conn_state": "SF", "history": "ShADadfF"})
+            (log_dir / "conn.log").write_text("".join(_json.dumps(r) + "\n" for r in conn))
+            return 0.0
+        path = self.dir / "p.pcap"
+        wrpcap(str(path), sample())
+        real_zeek, real_data, real_path, real_call = engine.run_zeek, app.DATA, settings.PATH, ai.call
+        engine.run_zeek, app.DATA, settings.PATH = fake_zeek, self.dir / "data", self.dir / "settings.json"
+        settings._cache.clear()
+        try:
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            head = {"x-pcap-analyzer": "1"}
+            job = client.post("/api/jobs?name=p.pcap", content=path.read_bytes(), headers=head).json()
+            url = f"/api/jobs/{job['id']}"
+            for _ in range(100):
+                if client.get(url).json()["status"] != "in corso":
+                    break
+                time.sleep(0.1)
+            scan = next(f for f in client.get(url + "/findings").json()["items"] if f["title"].startswith("Scansione di porte"))
+            # fascicolo: ruoli calcolati, poi corretti a mano
+            case = client.get(url + "/case").json()
+            roles = {a["ip"]: a["role"] for a in case["actors"]}
+            self.assertEqual((roles["10.0.0.1"], roles["10.0.0.2"]), ("attaccante", "bersaglio"))
+            actor = next(a for a in case["actors"] if a["ip"] == "10.0.0.1")
+            self.assertIn("Ricognizione", actor["phases"])
+            self.assertTrue(any(s["key"] == "cronologia" for s in actor["steps"]))
+            self.assertEqual(client.put(url + "/case/role", json={"ip": "10.0.0.1", "role": "boh"}, headers=head).status_code, 400)
+            self.assertEqual(client.put(url + "/case/role", json={"ip": "10.0.0.1", "role": "sospetto", "note": "da capire"}, headers=head).status_code, 200)
+            actor = next(a for a in client.get(url + "/case").json()["actors"] if a["ip"] == "10.0.0.1")
+            self.assertEqual((actor["role"], actor["auto_role"], actor["manual"], actor["note"]), ("sospetto", "attaccante", True, "da capire"))
+            # prove e passi
+            ev = client.post(url + "/case/evidence", json={"kind": "ia", "title": "Scanner", "text": "10.0.0.1 scandisce 10.0.0.2", "ref": scan["id"]}, headers=head).json()
+            self.assertEqual(set(ev["ips"]), {"10.0.0.1", "10.0.0.2"})
+            self.assertEqual(client.post(url + "/case/evidence", json={"title": "", "text": ""}, headers=head).status_code, 400)
+            self.assertEqual(client.post(url + "/case/evidence", json={"title": "x"}).status_code, 403)
+            client.put(url + "/case/step", json={"ip": "10.0.0.1", "step": "cronologia", "done": True}, headers=head)
+            case = client.get(url + "/case").json()
+            actor = next(a for a in case["actors"] if a["ip"] == "10.0.0.1")
+            self.assertEqual(actor["evidence"], 1)
+            self.assertTrue(next(s for s in actor["steps"] if s["key"] == "cronologia")["done"])
+            memory = fascicolo.memory_text(case)
+            self.assertIn("10.0.0.1", memory)
+            self.assertIn("Scanner", memory)
+            self.assertIn("deciso dall", memory)
+            # dossier: chi ha contattato, esito, ordine dei problemi
+            d = client.get(url + "/dossier/10.0.0.1").json()
+            self.assertEqual(d["contacted"][0]["peer"], "10.0.0.2")
+            self.assertEqual((d["outcome"]["established"], d["outcome"]["failed"]), (1, 25))
+            self.assertEqual(d["chronology"][0]["id"], scan["id"])
+            self.assertEqual(d["evidence"][0]["title"], "Scanner")
+            self.assertEqual(client.get(url + "/dossier/non-un-ip").status_code, 400)
+            import dossier as dossier_mod
+            self.assertIn("HOST 10.0.0.1", dossier_mod.as_text(d))
+            # conclusione IA dal dossier
+            def fake(path_, payload=None, timeout=0):
+                if path_ == "/v1/models":
+                    return {"data": [{"id": "finto"}]}
+                if path_ == "/api/v0/models":
+                    raise ai.AIError("404")
+                self.assertIn("HOST 10.0.0.1", payload["messages"][-1]["content"])
+                return {"choices": [{"message": {"content": "Conclusione"}}]}
+            ai.call = fake
+            self.assertEqual(client.post(url + "/dossier/10.0.0.1/ai", json={}, headers=head).json()["answer"], "Conclusione")
+            ai.call = real_call
+            self.assertEqual(client.delete(url + f"/case/evidence/{ev['id']}", headers=head).status_code, 200)
+            self.assertEqual(client.delete(url + f"/case/evidence/{ev['id']}", headers=head).status_code, 404)
+            # regola di gruppo: tutta la rete 10.0.0.0/24 per le scansioni
+            self.assertEqual(client.get("/api/rules").json()["rules"], [])
+            before = client.get(url + "/findings").json()["counts"]["alta"]
+            r = client.post(url + "/rule", json={"key": scan["key"], "scope": "rete", "status": "falso_positivo", "note": "scanner del reparto"}, headers=head).json()
+            self.assertEqual(r["src"], "10.0.0.0/24")
+            after = client.get(url + "/findings").json()
+            self.assertLess(after["counts"]["alta"], before)
+            hit = next(f for f in after["items"] if f["key"] == scan["key"])
+            self.assertEqual((hit["triage"]["status"], hit["triage"]["note"]), ("falso_positivo", "scanner del reparto"))
+            self.assertTrue(hit["triage"]["rule"])
+            self.assertNotIn("Ricognizione", [p for a in client.get(url + "/case").json()["actors"] if a["ip"] == "10.0.0.1" for p in a["phases"]])
+            # la valutazione manuale prevale sulla regola
+            client.put(url + f"/triage/{scan['key']}", json={"status": "confermato", "note": "verificato"}, headers=head)
+            hit = next(f for f in client.get(url + "/findings").json()["items"] if f["key"] == scan["key"])
+            self.assertEqual((hit["triage"]["status"], hit["triage"].get("rule")), ("confermato", None))
+            # validazione e rimozione delle regole
+            self.assertEqual(client.put("/api/rules", json={"rules": [{"kind": "x", "src": "boh", "status": "confermato"}]}, headers=head).status_code, 400)
+            self.assertEqual(client.put("/api/rules", json={"rules": [{"kind": "x", "status": "boh"}]}, headers=head).status_code, 400)
+            self.assertEqual(client.put("/api/rules", json={"rules": []}).status_code, 403)
+            self.assertEqual(client.put("/api/rules", json={"rules": []}, headers=head).json()["rules"], [])
+            self.assertEqual(client.get("/api/rules").json()["rules"], [])
+            self.assertEqual(client.post(url + "/rule", json={"key": "inesistente"}, headers=head).status_code, 404)
+        finally:
+            ai.call = real_call
+            engine.run_zeek, app.DATA, settings.PATH = real_zeek, real_data, real_path
+            settings._cache.clear()
+
+    def test_chat_receives_case_memory_and_dossier_tool(self):
+        items = [{"id": "P1", "severity": "alta", "category": "c", "title": "Scansione", "meaning": "m",
+                  "src": "a", "dst": "b", "count": 1, "key": "1"}]
+        systems, tools_seen = [], []
+        def fake(path, payload=None, timeout=0):
+            if path == "/v1/models":
+                return {"data": [{"id": "finto"}]}
+            if path == "/api/v0/models":
+                raise ai.AIError("404")
+            systems.append(payload["messages"][0]["content"])
+            last = payload["messages"][-1]
+            if "tools" in payload and last["role"] == "user":
+                tools_seen.append([t["function"]["name"] for t in payload["tools"]])
+                if "dossier_host" not in tools_seen[-1]:
+                    return {"choices": [{"message": {"content": "ok"}}]}
+                return {"choices": [{"message": {"content": "", "tool_calls": [{"id": "1", "function": {
+                    "name": "dossier_host", "arguments": '{"ip":"10.9.9.9"}'}}]}}]}
+            self.assertIn("DOSSIER-DI-PROVA", last["content"])
+            return {"choices": [{"message": {"content": "Risposta"}}]}
+        real, ai.call = ai.call, fake
+        try:
+            reply = ai.chat([{"role": "user", "content": "Cosa ha fatto 10.9.9.9?"}], items, ["zeek_conn"],
+                            lambda t, q: [], lambda r: [], case_text="Fascicolo dell'indagine: 10.9.9.9 attaccante",
+                            dossier=lambda ip: "DOSSIER-DI-PROVA " + ip)
+            self.assertEqual(reply["answer"], "Risposta")
+            self.assertIn("dossier: 10.9.9.9", reply["queries"])
+            self.assertIn("10.9.9.9 attaccante", systems[0])
+            self.assertIn("dossier_host", tools_seen[0])
+            ai.chat([{"role": "user", "content": "ciao"}], items, ["zeek_conn"], lambda t, q: [], lambda r: [])
+            self.assertNotIn("dossier_host", tools_seen[-1])  # senza dossier non si offre lo strumento
+        finally:
+            ai.call = real
+
     def test_charts_with_bytes(self):
         import json
         conn = [{"ts": 1.0 + i, "uid": f"U{i}", "id.orig_h": "10.0.0.1", "id.resp_h": f"1.1.1.{i % 3}", "id.resp_p": 443,

@@ -14,11 +14,21 @@ const api = async (url, opts) => {
   return body;
 };
 const SEV = ["critica", "alta", "media", "bassa"];
-const MENU = [["Riepilogo"], ["Problemi"], ["Rete"], ["Host"], ["Livello 2"], ["Flussi"], ["Log Zeek"], ["Pacchetti"], ["Assistente IA"], ["Report"], ["Perimetro"]];
+const MENU = [["Riepilogo"], ["Problemi"], ["Fascicolo"], ["Rete"], ["Host"], ["Livello 2"], ["Flussi"], ["Log Zeek"], ["Pacchetti"], ["Assistente IA"], ["Report"], ["Perimetro"]];
 const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
-               findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi"};
+               findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""};
 const btn = (text, onclick, cls = "") => el("button", {textContent: text, onclick, className: `btn ${cls}`, type: "button"});
+const pin = (label, kind, title, text, ref = "") => {
+  const b = btn(label, async () => {
+    b.disabled = true;
+    try {
+      await post(`/api/jobs/${state.job.id}/case/evidence`, {kind, title, text: typeof text === "function" ? text() : text, ref});
+      b.textContent = "Aggiunto al fascicolo ✓";
+    } catch (e) { b.disabled = false; alert(e.message); }
+  });
+  return b;
+};
 const savedModelName = () => { try { return localStorage.getItem("model") || ""; } catch { return ""; } };
 
 async function sendChat(text, focus = "") {
@@ -57,7 +67,7 @@ async function refreshList() {
 
 async function openJob(id) {
   clearTimeout(state.timer);
-  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi"});
+  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""});
   await poll(id);
   refreshList();
 }
@@ -101,7 +111,7 @@ async function draw() {
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Host": hostView, "Livello 2": layer2, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Host": hostView, "Livello 2": layer2, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
@@ -137,8 +147,22 @@ function triageBox(f) {
       msg.textContent = `Applicato a ${r.changed} problemi di tipo «${r.kind}»`; draw();
     } catch (e) { msg.textContent = e.message; }
   });
+  const scope = el("select", {title: "A chi si applica la regola"},
+    el("option", {value: "tipo", textContent: "tutti i problemi di questo tipo"}),
+    ...(f.src ? [el("option", {value: "sorgente", textContent: `solo da ${f.src}`}), el("option", {value: "rete", textContent: `da tutta la sua rete (/24)`})] : []));
+  const rule = btn("Salva come regola", async () => {
+    if (!pick.value) { msg.textContent = "Scegli prima uno stato"; return; }
+    try {
+      const r = await api(`/api/jobs/${state.job.id}/rule`, {method: "POST", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+        body: JSON.stringify({key: f.key, scope: scope.value, status: pick.value, note: note.value})});
+      state.findings = await api(`/api/jobs/${state.job.id}/findings`);
+      msg.textContent = `Regola salvata (${r.kind}${r.src ? " da " + r.src : ""}): vale anche per le prossime analisi`; draw();
+    } catch (e) { msg.textContent = e.message; }
+  });
   return el("div", {className: "triage"}, el("b", {textContent: "Valutazione: "}), pick, note, save,
-    el("span", {className: "similar"}, similar, el("label", {}, same, " solo stessa sorgente")), msg);
+    el("span", {className: "similar"}, similar, el("label", {}, same, " solo stessa sorgente")),
+    el("span", {className: "similar"}, rule, scope),
+    ...(t.rule ? [el("small", {textContent: "Valutazione data da una regola di gruppo (la trovi in Perimetro): salvandola qui la sostituisci per questo problema."})] : []), msg);
 }
 
 const hostBtn = ip => ip ? btn(`Host ${ip}`, () => openHost(ip)) : null;
@@ -491,7 +515,8 @@ async function assistant() {
   if (analysis.status === "errore") out.push(el("p", {className: "warn", textContent: analysis.error}));
   if (analysis.status === "pronto") out.push(el("h2", {textContent: "Sintesi"}),
     el("div", {className: "card pre", textContent: analysis.summary}),
-    ...analysis.details.map(d => el("div", {className: "card"}, el("h3", {textContent: `${d.id} · ${d.title}`}), el("div", {className: "pre", textContent: d.text}))));
+    ...analysis.details.map(d => el("div", {className: "card"}, el("h3", {textContent: `${d.id} · ${d.title}`}), el("div", {className: "pre", textContent: d.text}),
+      pin("Aggiungi al fascicolo", "ia", `${d.id} · ${d.title}`, d.text, d.id))));
   const [quickList, ideas] = await Promise.all([api(`/api/jobs/${id}/quick`).catch(() => []),
                                                 api(`/api/jobs/${id}/suggestions`).catch(() => [])]);
   const quickOut = el("div", {className: "quick-result"});
@@ -522,8 +547,9 @@ async function assistant() {
     oninput: () => { state.draft = box.value; }, onfocus: () => { state.typing = true; }, onblur: () => { state.typing = false; }});
   const send = btn("Invia", () => { const text = box.value.trim(); if (text) sendChat(text); }, "primary");
   send.disabled = !status.online || state.busy === id;
-  const log = el("div", {}, ...history.map(m => el("div", {className: `msg ${m.role}`}, m.content,
-    ...(m.queries?.length ? [el("small", {textContent: `Consultato: ${m.queries.join("; ")}`})] : []))),
+  const log = el("div", {}, ...history.map((m, i) => el("div", {className: `msg ${m.role}`}, m.content,
+    ...(m.queries?.length ? [el("small", {textContent: `Consultato: ${m.queries.join("; ")}`})] : []),
+    ...(m.role === "assistant" ? [pin("Aggiungi al fascicolo", "ia", (history[i - 1]?.content || "Risposta dell'IA").slice(0, 120), m.content, history[i - 1]?.focus || "")] : []))),
     ...(state.busy === id ? [el("div", {className: "msg", textContent: "Sto analizzando log e pacchetti…"})] : []));
   out.push(el("h2", {textContent: "Chat"}), log, box, send);
   return out;
@@ -586,6 +612,7 @@ async function hostView() {
     el("div", {className: "toolbar"},
       ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: d.ip}; go("Pacchetti"); })] : []),
       btn("Rete", () => { state.net.host = d.ip; go("Rete"); }),
+      btn("Dossier", () => openDossier(d.ip), "primary"),
       btn("Chiedi all'IA", () => {
         state.tab = "Assistente IA";
         sendChat(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
@@ -657,7 +684,7 @@ async function perimeter() {
     mine,
     el("h3", {textContent: "Host fidati"}),
     el("small", {textContent: "I problemi che hanno come sorgente questi IP (es. il tuo scanner) sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu."}),
-    trusted, el("div", {className: "toolbar"}, save), msg, ...effect,
+    trusted, el("div", {className: "toolbar"}, save), msg, ...effect, ...(await rulesCard()),
     el("small", {textContent: "Le liste sono globali (file settings.json accanto all'app) e valgono per tutte le analisi. L'analisi IA già eseguita non viene rifatta."})];
 }
 
@@ -755,15 +782,20 @@ async function showPayload(ref) {
   box.showModal();
   try {
     const sessions = await api(`/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
-    const answer = el("div", {className: "pre"});
+    const answer = el("div", {className: "pre"}), pinned = el("span", {});
     const ask = btn("Spiega con l'IA", async () => {
       ask.disabled = true;
       answer.textContent = "L'IA sta leggendo…";
-      try { answer.textContent = (await post(`/api/jobs/${id}/payload/explain`, {ref})).answer; }
+      try {
+        answer.textContent = (await post(`/api/jobs/${id}/payload/explain`, {model: savedModelName(), ref})).answer;
+        pinned.replaceChildren(pin("Aggiungi al fascicolo", "payload", `Payload ${ref}`, answer.textContent, /^P\d+$/i.test(ref) ? ref : ""));
+      }
       catch (e) { answer.textContent = e.message; }
       ask.disabled = false;
     }, "primary");
-    body.replaceChildren(ask, answer, ...sessions.flatMap(s => [
+    const plain = (pin("Salva i payload nel fascicolo", "payload", `Payload ${ref}`, () => sessions.map(s =>
+      `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}\n` + s.streams.map(st => `[${st.direction}] ${st.text}`.slice(0, 500)).join("\n")).join("\n\n"), /^P\d+$/i.test(ref) ? ref : ""));
+    body.replaceChildren(ask, plain, pinned, answer, ...sessions.flatMap(s => [
       el("h2", {textContent: `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}`}),
       ...s.streams.flatMap(st => [
         el("h3", {textContent: `Dal ${st.direction} · ${num(st.bytes)} byte · frame ${st.frames.slice(0, 8).join(", ")}`}),
@@ -773,6 +805,145 @@ async function showPayload(ref) {
         el("pre", {textContent: s.industrial.map(m => Object.entries(m).map(([k, v]) => `${k}=${v}`).join("  ")).join("\n")})] : []),
       ...s.notes.map(n => el("small", {textContent: n}))]));
   } catch (e) { body.replaceChildren(el("p", {className: "warn", textContent: e.message})); }
+}
+
+
+// ---------------- Fascicolo, dossier e regole di gruppo ----------------
+const PHASE_COL = {"Ricognizione": "#2563eb", "Accesso": "#ea580c", "Controllo e dati": "#9333ea", "Impatto": "#b3002d", "Altro": "#64748b"};
+const phaseChips = phases => el("span", {}, ...Object.entries(phases).map(([p, ids]) =>
+  el("span", {className: "chip", style: `background:${PHASE_COL[p] || "#64748b"}`, title: ids.join(", "), textContent: `${p} ${ids.length}`})));
+const roleSelect = (a, roles, after) => {
+  const sel = el("select", {title: a.manual ? "Deciso da te" : "Calcolato dall'app"},
+    el("option", {value: "", textContent: `${roles[a.auto_role]} (auto)`, selected: !a.manual}),
+    ...["attaccante", "sospetto", "bersaglio", "normale"].map(r => el("option", {value: r, textContent: roles[r], selected: a.manual && a.role === r})));
+  sel.onchange = async () => {
+    await api(`/api/jobs/${state.job.id}/case/role`, {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+      body: JSON.stringify({ip: a.ip, role: sel.value, note: a.note || ""})});
+    after();
+  };
+  return sel;
+};
+const ipLink = ip => el("a", {href: "#", textContent: ip, onclick: ev => { ev.preventDefault(); openDossier(ip); }});
+
+function openDossier(ip) {
+  state.caseIp = ip;
+  state.tab = "Fascicolo";
+  draw();
+}
+
+const stepsBox = (a, again) => el("div", {}, ...a.steps.map(st => {
+  const box = el("input", {type: "checkbox", checked: st.done, onchange: async () => {
+    await api(`/api/jobs/${state.job.id}/case/step`, {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+      body: JSON.stringify({ip: a.ip, step: st.key, done: box.checked})});
+    again && again();
+  }});
+  return el("label", {className: "step"}, box, " " + st.text);
+}));
+
+async function caseView() {
+  if (state.caseIp) return dossierView(state.caseIp);
+  const id = state.job.id, c = await api(`/api/jobs/${id}/case`);
+  const out = [el("h2", {textContent: "Fascicolo dell'indagine"}),
+    el("p", {textContent: "Mappa costruita dai problemi attivi, senza IA: chi sembra attaccare, chi è il bersaglio, in quale fase si trova ciascuno e cosa resta da verificare. "
+      + "Puoi correggere i ruoli, completare i passi e aggiungere prove (note, risposte dell'IA, payload): la chat dell'IA le conosce e le usa."})];
+  if (!c.actors.length) return [...out, el("p", {textContent: "Nessun attore: non ci sono problemi attivi."})];
+  if (c.clusters.length) out.push(el("div", {className: "card"}, el("h3", {textContent: "Host con lo stesso comportamento"}),
+    ...c.clusters.map(k => el("p", {}, el("b", {textContent: `${c.roles[k.role]} (${k.ips.length}): `}), `${k.kinds.join(", ")} — `,
+      ...k.ips.flatMap(ip => [ipLink(ip), " "])))));
+  const rows = c.actors.slice(0, 60).map(a => el("tr", {className: a.role === "normale" ? "muted" : ""},
+    el("td", {}, ipLink(a.ip)), el("td", {}, roleSelect(a, c.roles, draw)), el("td", {textContent: a.score}),
+    el("td", {}, phaseChips(a.phases)), el("td", {textContent: a.problems.slice(0, 8).join(", ") + (a.problems.length > 8 ? "…" : "")}),
+    el("td", {textContent: a.first ? when(a.first) : ""}), el("td", {textContent: a.evidence || ""})));
+  out.push(el("h3", {textContent: "Attori"}), el("div", {className: "scroll"}, el("table", {},
+    el("thead", {}, el("tr", {}, ...["IP", "Ruolo", "Punti", "Fasi", "Problemi", "Primo evento (UTC)", "Prove"].map(t => el("th", {textContent: t})))),
+    el("tbody", {}, ...rows))));
+  out.push(el("h3", {textContent: "Roadmap: cosa verificare"}));
+  for (const a of c.actors.filter(x => x.role !== "normale").slice(0, 6))
+    out.push(el("div", {className: "card"}, el("h4", {}, ipLink(a.ip), ` · ${c.roles[a.role]}`),
+      el("small", {textContent: Object.entries(a.kinds).map(([k, n]) => `${k} x${n}`).join(" · ") + (a.targets.length ? ` → ${a.targets.slice(0, 3).join(", ")}` : "")}),
+      stepsBox(a), el("div", {className: "toolbar"}, btn("Apri il dossier", () => openDossier(a.ip), "primary"))));
+  const title = el("input", {placeholder: "Titolo della nota", size: 40, maxLength: 200});
+  const text = el("textarea", {rows: 3, placeholder: "Cosa hai dedotto (gli IP citati collegano la nota agli attori)", maxLength: 3000});
+  const add = btn("Aggiungi nota", async () => {
+    try { await post(`/api/jobs/${id}/case/evidence`, {kind: "nota", title: title.value, text: text.value}); draw(); } catch (e) { alert(e.message); }
+  }, "primary");
+  out.push(el("h3", {textContent: `Prove e note (${c.evidence.length})`}), el("div", {className: "card"}, title, text, add),
+    ...c.evidence.map(e => el("div", {className: "card"}, el("b", {textContent: e.title || e.kind}), " ", el("span", {className: "tag", textContent: e.kind}),
+      el("small", {textContent: `  ${when(e.ts)} UTC${e.ref ? " · " + e.ref : ""}`}),
+      el("div", {className: "pre", textContent: e.text}),
+      el("div", {className: "toolbar"}, ...e.ips.slice(0, 6).map(ip => ipLink(ip)),
+        btn("Elimina", async () => { await api(`/api/jobs/${id}/case/evidence/${e.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}); draw(); })))));
+  if (c.qa.length) out.push(el("h3", {textContent: "Ultime domande alla chat (la chat le ricorda)"}),
+    ...c.qa.slice().reverse().map(q => el("p", {}, el("b", {textContent: q.q}), el("br"), q.a.slice(0, 200))));
+  return out;
+}
+
+async function dossierView(ip) {
+  const id = state.job.id, d = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}`);
+  const c = await api(`/api/jobs/${id}/case`), a = c.actors.find(x => x.ip === ip);
+  const back = btn("← Fascicolo", () => { state.caseIp = ""; draw(); });
+  const section = (title, ...kids) => el("div", {className: "card"}, el("h3", {textContent: title}), ...kids);
+  const out = [el("div", {className: "toolbar"}, back, btn("Cronologia completa", () => openHost(ip)),
+    ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip}; go("Pacchetti"); })] : [])),
+    el("h2", {textContent: `Dossier ${ip}`})];
+  const cs = d.connections, facts = [];
+  if (cs) facts.push(`${num(cs.outgoing)} connessioni in uscita, ${num(cs.incoming)} in entrata, ${num(cs.peers)} host diversi`
+    + (cs.first ? ` · visto dal ${when(cs.first)} al ${when(cs.last)} UTC` : ""));
+  if (cs?.ports_used.length) facts.push("Porte contattate: " + cs.ports_used.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", "));
+  if (cs?.ports_served.length) facts.push("Porte offerte: " + cs.ports_served.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", "));
+  if (d.packets) facts.push(`${num(d.packets.packets)} pacchetti${d.packets.macs.length ? " · MAC: " + d.packets.macs.join(", ") : ""}`);
+  const counts = Object.entries(d.counts).filter(([k]) => k !== "problema").map(([k, v]) => `${k} ${num(v)}`).join(" · ");
+  out.push(section("1. Chi è", a ? el("p", {}, "Ruolo: ", roleSelect(a, c.roles, draw), ` · punti ${d.score}`) : el("p", {textContent: "Nessun problema attivo coinvolge questo host."}),
+    ...(a?.note ? [el("p", {textContent: "Nota: " + a.note})] : []), ...facts.map(t => el("p", {textContent: t})),
+    ...(counts ? [el("small", {textContent: "Eventi nei log: " + counts})] : [])));
+  out.push(section("2. Cosa ha fatto, in ordine di tempo", d.chronology.length ? el("div", {className: "scroll"}, el("table", {},
+    el("thead", {}, el("tr", {}, ...["Ora (UTC)", "Fase", "Problema", "Ruolo", "Altro host"].map(t => el("th", {textContent: t})))),
+    el("tbody", {}, ...d.chronology.map(x => el("tr", {className: "problem-row " + x.severity},
+      el("td", {textContent: when(x.ts)}), el("td", {textContent: x.phase || ""}), el("td", {textContent: `${x.id} · ${x.title}`}),
+      el("td", {textContent: x.role}), el("td", {}, ...(x.other ? [ipLink(x.other)] : []))))))) : el("p", {textContent: "Nessun problema attivo."})));
+  const peers = (rows, none) => rows?.length ? el("div", {className: "scroll"}, el("table", {},
+    el("thead", {}, el("tr", {}, ...["Host", "Connessioni", "Riuscite", "Fallite", "Porte diverse", "Porta più usata"].map(t => el("th", {textContent: t})))),
+    el("tbody", {}, ...rows.map(p => el("tr", {}, el("td", {}, ipLink(p.peer)), el("td", {textContent: num(p.conns)}),
+      el("td", {textContent: p.ok == null ? "?" : num(p.ok)}), el("td", {textContent: p.failed == null ? "?" : num(p.failed)}),
+      el("td", {textContent: num(p.ports)}), el("td", {textContent: p.top_port ?? ""})))))) : el("p", {textContent: none});
+  out.push(section("3. Chi ha contattato e chi lo ha contattato", el("h4", {textContent: "Ha contattato"}), peers(d.contacted, "Nessuna connessione in uscita."),
+    el("h4", {textContent: "È stato contattato da"}), peers(d.contacted_by, "Nessuna connessione in entrata.")));
+  const o = d.outcome;
+  out.push(section("4. Cosa è riuscito", el("p", {textContent: o ? `Connessioni in uscita: ${num(o.established)} riuscite, ${num(o.failed)} fallite o respinte, su ${num(o.total)}. `
+    + (o.failed > o.established * 5 && o.failed > 20 ? "Molti tentativi respinti: tipico di una scansione che non ha trovato porte aperte." : o.established ? "Almeno una connessione è andata a buon fine: verifica cosa è passato." : "") : "Lo stato delle connessioni non è disponibile."})));
+  const payloadBox = el("div", {});
+  out.push(section("5. Payload dei casi più gravi", payloadBox, btn("Carica i payload", async () => {
+    payloadBox.textContent = "Estraggo i payload…";
+    try {
+      const p = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}?payload=true`);
+      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text})]) : [el("p", {textContent: "Nessun problema con sessioni da leggere."})]));
+    } catch (e) { payloadBox.textContent = e.message; }
+  })));
+  out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna: usa «Aggiungi al fascicolo» sulle risposte dell'IA e sui payload."})])));
+  if (a) out.push(section("7. Prossimi passi", stepsBox(a)));
+  const answer = el("div", {className: "pre"}), pinned = el("span", {});
+  const ask = btn("Conclusione dell'IA", async () => {
+    ask.disabled = true; answer.textContent = "L'IA sta leggendo il dossier (con i payload)…";
+    try {
+      answer.textContent = (await post(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}/ai`, {model: savedModelName()})).answer;
+      pinned.replaceChildren(pin("Aggiungi al fascicolo", "dossier", `Conclusione su ${ip}`, answer.textContent));
+    } catch (e) { answer.textContent = e.message; }
+    ask.disabled = false;
+  }, "primary");
+  out.push(section("8. Conclusione", el("p", {textContent: "L'IA scrive la conclusione partendo da questi dati già raccolti; senza IA le sezioni qui sopra bastano."}), ask, pinned, answer));
+  return out;
+}
+
+async function rulesCard() {
+  const data = await api("/api/rules").catch(() => ({rules: []}));
+  const save = async list => { await api("/api/rules", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"}, body: JSON.stringify({rules: list})}); state.findings = null; draw(); };
+  return [el("h3", {textContent: "Regole di valutazione di gruppo"}),
+    el("small", {textContent: "Si creano dal pulsante «Salva come regola» in un problema: tipo di problema (e sorgente o rete) → stato + nota. Valgono per tutte le analisi; una valutazione fatta a mano su un singolo problema prevale."}),
+    ...(data.rules.length ? data.rules.map(r => el("div", {className: "card"},
+      el("b", {textContent: r.kind}), " ", el("span", {className: `tag t-${r.status}`, textContent: TRIAGE[r.status]}),
+      el("small", {textContent: r.src ? `  solo da ${r.src}` : "  tutte le sorgenti"}),
+      ...(r.note ? [el("p", {textContent: r.note})] : []),
+      btn("Elimina regola", () => save(data.rules.filter(x => x.id !== r.id))))) : [el("p", {textContent: "Nessuna regola."})])];
 }
 
 async function upload(file) {

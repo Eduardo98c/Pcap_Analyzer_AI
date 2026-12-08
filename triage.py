@@ -51,10 +51,18 @@ def excluded(f: dict) -> bool:
     return status == "falso_positivo" or (not status and bool(f.get("trusted")))
 
 
-def apply(result: dict, triage: dict, is_trusted=None) -> dict:
+def apply(result: dict, triage: dict, is_trusted=None, rule_for=None) -> dict:
     """Copia dei risultati con valutazione e flag 'trusted' su ogni problema. I conteggi per gravità escludono
     falsi positivi e problemi di host fidati."""
-    items = [{**f, "triage": triage.get(f.get("key")), "trusted": bool(is_trusted and is_trusted(f.get("src")))}
+    def entry(f):
+        """Valutazione manuale; altrimenti quella della regola di gruppo più specifica (segnata rule=True)."""
+        own = triage.get(f.get("key"))
+        if own or not rule_for:
+            return own
+        rule = rule_for(f)
+        return {"status": rule["status"], "note": rule["note"], "rule": rule["id"], "ts": 0} if rule else None
+
+    items = [{**f, "triage": entry(f), "trusted": bool(is_trusted and is_trusted(f.get("src")))}
              for f in result["items"]]
     active_items = [f for f in items if not excluded(f)]
     counts = {s: sum(f["severity"] == s for f in active_items) for s in result["counts"]}

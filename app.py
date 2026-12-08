@@ -21,7 +21,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import ai
 import engine
+import dossier
+import fascicolo
 import findings
+import groups
 import quick
 import payloads
 import reader
@@ -301,7 +304,9 @@ def get_findings(job_id: str) -> dict:
                         db.execute("DETACH DATABASE IF EXISTS pk")
                     except duckdb.Error:
                         pass
-        result = triage.apply(cache[job_id][2], triage.load(job_dir(job_id)), st.is_trusted)
+        stored_rules = groups.load()
+        result = triage.apply(cache[job_id][2], triage.load(job_dir(job_id)), st.is_trusted,
+                              lambda f: groups.find(stored_rules, findings.kind(f), f.get("src")))
     result["settings"] = st.data
     return result
 
@@ -466,6 +471,147 @@ def set_triage_similar(job_id: str, request: Request, body: dict):
         raise HTTPException(400, str(exc))
     memo.clear()
     return {"changed": len(keys), "kind": kind, "counts": get_findings(job_id)["counts"]}
+
+
+# ---------- fascicolo dell'indagine, regole di gruppo e dossier host ----------
+
+def case_data(job_id: str) -> dict:
+    return fascicolo.build(active_items(job_id), fascicolo.load(job_dir(job_id)))
+
+
+@app.get("/api/jobs/{job_id}/case")
+def case_api(job_id: str):
+    return json.loads(json.dumps(case_data(job_id), default=str))
+
+
+@app.put("/api/jobs/{job_id}/case/role")
+def case_role(job_id: str, request: Request, body: dict):
+    require_header(request)
+    try:
+        with lock:
+            fascicolo.set_role(job_dir(job_id), str(body.get("ip", "")), str(body.get("role") or ""), str(body.get("note") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/case/evidence")
+def case_add(job_id: str, request: Request, body: dict):
+    """Salva nel fascicolo una nota, una risposta dell'IA, un'analisi di payload o un dossier."""
+    require_header(request)
+    ips = body.get("ips") if isinstance(body.get("ips"), list) else []
+    try:
+        with lock:
+            return fascicolo.add_evidence(job_dir(job_id), str(body.get("kind") or "nota"), str(body.get("title") or ""),
+                                          str(body.get("text") or ""), str(body.get("ref") or ""), ips, get_findings(job_id)["items"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/jobs/{job_id}/case/evidence/{eid}")
+def case_delete(job_id: str, eid: str, request: Request):
+    require_header(request)
+    with lock:
+        if not fascicolo.delete_evidence(job_dir(job_id), eid):
+            raise HTTPException(404, "Prova non trovata")
+    return {"ok": True}
+
+
+@app.put("/api/jobs/{job_id}/case/step")
+def case_step(job_id: str, request: Request, body: dict):
+    require_header(request)
+    try:
+        with lock:
+            fascicolo.set_done(job_dir(job_id), str(body.get("ip", "")), str(body.get("step", "")), bool(body.get("done")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
+@app.get("/api/rules")
+def rules_get():
+    return {"rules": groups.load()}
+
+
+@app.put("/api/rules")
+def rules_put(request: Request, body: dict):
+    require_header(request)
+    try:
+        with lock:
+            saved = groups.save(body.get("rules"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    memo.clear()
+    return {"rules": saved}
+
+
+@app.post("/api/jobs/{job_id}/rule")
+def rule_from_problem(job_id: str, request: Request, body: dict):
+    """Crea una regola di gruppo dal problema indicato: scope = tipo | sorgente | rete (/24 della sorgente)."""
+    require_header(request)
+    base = next((f for f in get_findings(job_id)["items"] if f["key"] == str(body.get("key", ""))), None)
+    if not base:
+        raise HTTPException(404, "Problema non trovato")
+    scope, src = str(body.get("scope") or "tipo"), ""
+    if scope in ("sorgente", "rete"):
+        if not base.get("src"):
+            raise HTTPException(400, "Questo problema non ha una sorgente")
+        src = base["src"]
+        if scope == "rete":
+            ip = ipaddress.ip_address(src)
+            src = str(ipaddress.ip_network(f"{ip}/{24 if ip.version == 4 else 64}", strict=False))
+    elif scope != "tipo":
+        raise HTTPException(400, "Ambito non valido")
+    try:
+        with lock:
+            current = groups.load()
+            kind = findings.kind(base)
+            current = [r for r in current if not (r["kind"] == kind and r["src"] == src)]
+            saved = groups.save(current + [{"kind": kind, "src": src, "status": str(body.get("status") or ""),
+                                            "note": str(body.get("note") or "")}])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    memo.clear()
+    return {"rules": saved, "kind": kind, "src": src, "counts": get_findings(job_id)["counts"]}
+
+
+def actor_of(job_id: str, ip: str) -> dict | None:
+    return next((a for a in case_data(job_id)["actors"] if a["ip"] == ip), None)
+
+
+def host_dossier(job_id: str, ip: str, with_payload: bool = False) -> dict:
+    items = active_items(job_id)
+    stored = fascicolo.load(job_dir(job_id))
+    actor = next((a for a in fascicolo.build(items, stored)["actors"] if a["ip"] == ip), None)
+    tables = list(jobs[job_id].get("zeek_tables", {}))
+    with quick_db(job_id) as db:
+        pk = timeline.packet_summary(db, ip, "pk.packets") if jobs[job_id].get("index") == "pronto" else None
+        return dossier.build(db, ip, tables, items, actor, stored, current_settings().direction, pk,
+                             (lambda ref: ai.compact(read_payload(job_id, ref), 700)) if with_payload else None)
+
+
+def valid_host(ip: str) -> str:
+    try:
+        return str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        raise HTTPException(400, "Indirizzo IP non valido")
+
+
+@app.get("/api/jobs/{job_id}/dossier/{ip}")
+def dossier_api(job_id: str, ip: str, payload: bool = False):
+    return dossier.to_json(host_dossier(job_id, valid_host(ip), payload))
+
+
+@app.post("/api/jobs/{job_id}/dossier/{ip}/ai")
+def dossier_ai(job_id: str, ip: str, request: Request, body: dict | None = None):
+    """Conclusione dell'IA scritta a partire dal dossier già raccolto (con payload)."""
+    require_header(request)
+    ip = valid_host(ip)
+    try:
+        text = dossier.as_text(host_dossier(job_id, ip, True))
+        return {"answer": ai.conclude_host(ip, text, str((body or {}).get("model", "")), fascicolo.memory_text(case_data(job_id), 900))}
+    except ai.AIError as exc:
+        raise HTTPException(503, str(exc))
 
 
 @app.get("/api/jobs/{job_id}/host/{ip}")
@@ -697,21 +843,27 @@ def chat_api(job_id: str, body: dict, request: Request):
     if not history:
         raise HTTPException(400, "Messaggio vuoto")
     items = active_items(job_id)
+    case = case_data(job_id)
     focus = next((f for f in items if f["id"] == str(body.get("focus", "")).upper()), None)
     attach = ""
     if focus:  # domanda su un problema: si allegano subito log, pacchetti e payload
         attach = json.dumps({"problema": ai.brief(focus), "prove": ai.safe_rows(evidence_for(job_id, focus, True))},
                             default=str)[:6000]
     try:
-        return ai.chat(history, items, list(jobs[job_id].get("zeek_tables", {})),
+        reply = ai.chat(history, items, list(jobs[job_id].get("zeek_tables", {})),
                        lambda table, text: search_rows(job_id, table, text),
                        lambda reference: read_payload(job_id, reference),
                        str(body.get("model", "")),
                        quick=quick_cb(job_id), columns=columns_of(job_id), attach=attach,
+                       case_text=fascicolo.memory_text(case),
+                       dossier=lambda ip: dossier.as_text(host_dossier(job_id, valid_host(ip)), 2500),
                        packets=lambda flt: packet_sample(job_id, {
                            "ip": str(flt.get("ip", "")), "peer": str(flt.get("peer") or ""),
                            "port": int(flt["porta"]) if str(flt.get("porta") or "").isdigit() else None,
                            "proto": str(flt.get("protocollo") or "").lower()}, 15))
+        with lock:  # la chat ricorda le ultime domande anche dopo aver cambiato scheda o ricaricato la pagina
+            fascicolo.remember_qa(job_dir(job_id), history[-1]["content"], reply["answer"])
+        return reply
     except ai.AIError as exc:
         raise HTTPException(503, str(exc))
 
@@ -723,7 +875,7 @@ def report_api(job_id: str, with_ai: bool = False):
         analysis = ai_result(job_id)
         if analysis["status"] != "pronto":
             raise HTTPException(409, "Esegui prima l'analisi IA")
-    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis)  # items con triage
+    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis, case_data(job_id))  # items con triage
     name = f"report_{'ia' if with_ai else 'tecnico'}_{job_id}.pdf"
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})

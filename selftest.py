@@ -748,6 +748,85 @@ def triage_checks(client, args):
     check("Valutazione", "Falso positivo, note, simili, ripristino, PDF", triage, "findings")
 
 
+def case_checks(client, args):
+    jid = STATE["job_id"]
+    base = f"/api/jobs/{jid}"
+
+    def case(ctx):
+        c = jget(client, f"{base}/case")
+        ctx.require(set(c) >= {"actors", "clusters", "phases", "roles", "evidence", "qa"}, f"chiavi del fascicolo: {sorted(c)}")
+        ctx.require(c["actors"], "nessun attore nel fascicolo (ci sono problemi attivi?)")
+        for a in c["actors"]:
+            ctx.require(a["role"] in c["roles"], f"ruolo sconosciuto {a['role']} per {a['ip']}")
+            ctx.require(a["steps"], f"{a['ip']} senza passi da verificare")
+        top = c["actors"][0]
+        ctx.note("attori: " + " | ".join(f"{a['ip']} {a['role']} {a['score']}" for a in c["actors"][:8]))
+        ctx.note(f"gruppi di host simili: {len(c['clusters'])}")
+        api(client, "PUT", f"{base}/case/role", json={"ip": top["ip"], "role": "boh"}, expect=(400,))
+        api(client, "PUT", f"{base}/case/role", json={"ip": "non-ip", "role": "normale"}, expect=(400,))
+        api(client, "PUT", f"{base}/case/role", json={"ip": top["ip"], "role": "normale", "note": "prova"})
+        mine = next(a for a in jget(client, f"{base}/case")["actors"] if a["ip"] == top["ip"])
+        ctx.require((mine["role"], mine["manual"]) == ("normale", True), "il ruolo manuale non vale")
+        api(client, "PUT", f"{base}/case/role", json={"ip": top["ip"], "role": "", "note": ""})
+        mine = next(a for a in jget(client, f"{base}/case")["actors"] if a["ip"] == top["ip"])
+        ctx.require(mine["role"] == top["role"] and not mine["manual"], "ripristino del ruolo automatico non riuscito")
+        step = top["steps"][-1]["key"]
+        api(client, "PUT", f"{base}/case/step", json={"ip": top["ip"], "step": step, "done": True})
+        mine = next(a for a in jget(client, f"{base}/case")["actors"] if a["ip"] == top["ip"])
+        ctx.require(next(s for s in mine["steps"] if s["key"] == step)["done"], "passo non segnato come fatto")
+        api(client, "PUT", f"{base}/case/step", json={"ip": top["ip"], "step": step, "done": False})
+        ev = api(client, "POST", f"{base}/case/evidence", json={"kind": "nota", "title": "Prova autotest", "text": f"{top['ip']} è sospetto"}).json()
+        ctx.require(top["ip"] in ev["ips"], "la prova non è collegata all'IP citato")
+        api(client, "POST", f"{base}/case/evidence", json={"title": "", "text": ""}, expect=(400,))
+        ctx.require(any(e["id"] == ev["id"] for e in jget(client, f"{base}/case")["evidence"]), "prova non elencata")
+        api(client, "DELETE", f"{base}/case/evidence/{ev['id']}")
+        api(client, "DELETE", f"{base}/case/evidence/{ev['id']}", expect=(404,))
+
+    check("Fascicolo", "Attori, ruoli, passi, prove (e ripristino)", case, "findings")
+
+    def dossiers(ctx):
+        actors = jget(client, f"{base}/case")["actors"][:5]
+        for a in actors:
+            d = jget(client, f"{base}/dossier/{a['ip']}")
+            ctx.require(d["ip"] == a["ip"] and "chronology" in d and "counts" in d, f"dossier {a['ip']} incompleto: {sorted(d)}")
+            ts = [x["ts"] for x in d["chronology"] if x["ts"] is not None]
+            ctx.require(ts == sorted(ts), f"cronologia del dossier {a['ip']} non in ordine")
+            if d.get("outcome"):
+                o = d["outcome"]
+                ctx.require(o["established"] + o["failed"] <= o["total"], f"esito incoerente per {a['ip']}: {o}")
+            ctx.note(f"{a['ip']}: {len(d['chronology'])} problemi, contattati {len(d.get('contacted', []))}, contattato da {len(d.get('contacted_by', []))}")
+        api(client, "GET", f"{base}/dossier/non-un-ip", expect=(400,))
+        r = api(client, "GET", f"{base}/dossier/{actors[0]['ip']}?payload=true", expect=(200, 500))
+        ctx.expect(r.status_code == 200 and "payload" in r.json(), f"dossier con payload non riuscito (HTTP {r.status_code}): serve tshark")
+
+    check("Fascicolo", "Dossier host (ordine, esito, payload)", dossiers, "findings")
+
+    def group_rules(ctx):
+        items = [f for f in jget(client, f"{base}/findings")["items"] if not (f.get("triage") or {}).get("status")]
+        ctx.require(items, "nessun problema su cui provare una regola")
+        f = items[0]
+        before = jget(client, f"{base}/findings")["counts"]
+        api(client, "POST", f"{base}/rule", json={"key": "x", "scope": "tipo", "status": "falso_positivo"}, expect=(404,))
+        api(client, "POST", f"{base}/rule", json={"key": f["key"], "scope": "boh", "status": "falso_positivo"}, expect=(400,))
+        api(client, "PUT", "/api/rules", json={"rules": [{"kind": "x", "src": "boh", "status": "confermato"}]}, expect=(400,))
+        r = api(client, "POST", f"{base}/rule", json={"key": f["key"], "scope": "tipo", "status": "falso_positivo", "note": "regola di prova"}).json()
+        ctx.require(r["rules"], "regola non salvata")
+        after = jget(client, f"{base}/findings")
+        hit = next(x for x in after["items"] if x["key"] == f["key"])
+        ctx.require((hit["triage"] or {}).get("rule"), "il problema non porta la valutazione della regola")
+        ctx.require(after["counts"][f["severity"]] < before[f["severity"]], "la regola non toglie i falsi positivi dai conteggi")
+        ctx.note(f"regola «{r['kind']}»: {before} -> {after['counts']}")
+        api(client, "PUT", f"{base}/triage/{f['key']}", json={"status": "confermato", "note": "manuale"})
+        hit = next(x for x in jget(client, f"{base}/findings")["items"] if x["key"] == f["key"])
+        ctx.require(hit["triage"]["status"] == "confermato" and not hit["triage"].get("rule"), "la valutazione manuale non prevale")
+        api(client, "PUT", f"{base}/triage/{f['key']}", json={"status": "", "note": ""})
+        api(client, "PUT", "/api/rules", json={"rules": []})
+        ctx.require(jget(client, f"{base}/findings")["counts"] == before, "dopo aver tolto la regola i conteggi non sono tornati come prima")
+        ctx.require(api(client, "GET", f"{base}/report").content[:4] == b"%PDF", "PDF con fascicolo non valido")
+
+    check("Fascicolo", "Regole di valutazione di gruppo", group_rules, "findings")
+
+
 def settings_checks(client, args):
     jid = STATE["job_id"]
     base = f"/api/jobs/{jid}"
@@ -925,6 +1004,21 @@ def ai_checks(client, args):
 
     check("IA", "Spiegazione IA del payload", payload_ai, "findings")
 
+    def dossier_ai(ctx):
+        a = jget(client, f"{base}/case")["actors"][0]
+        r = api(client, "POST", f"{base}/dossier/{a['ip']}/ai", json={}, expect=(200, 503))
+        ctx.note(f"{a['ip']}: HTTP {r.status_code} {clip(r.text, 500)}")
+        ctx.expect(r.status_code == 200 and r.json()["answer"].strip() not in ("", "(nessuna risposta dal modello)"), "conclusione IA sul dossier non riuscita")
+
+    check("IA", "Conclusione IA sul dossier di un host", dossier_ai, "findings")
+
+    def memory(ctx):
+        c = jget(client, f"{base}/case")
+        ctx.require(c["qa"], "la chat non ha registrato nessuna domanda nel fascicolo")
+        ctx.note("domande ricordate: " + " | ".join(q["q"][:60] for q in c["qa"][-5:]))
+
+    check("IA", "La chat salva le domande nel fascicolo (memoria)", memory, "findings")
+
     def other_models(ctx):
         models = [m["id"] for m in status.get("models", [])]
         ctx.note("modelli: " + ", ".join(models))
@@ -992,7 +1086,7 @@ def ui_checks(args, app_module):
             page.wait_for_timeout(1000)
             step("Apertura analisi", lambda pg: pg.click(f"#jobs li button[title=\"{job_name}\"]"))
             tabs = [t.strip() for t in page.locator("#menu button span:first-child").all_inner_texts()]
-            for tab in tabs or ["Riepilogo", "Problemi", "Rete", "Host", "Livello 2", "Flussi", "Log Zeek", "Pacchetti",
+            for tab in tabs or ["Riepilogo", "Problemi", "Fascicolo", "Rete", "Host", "Livello 2", "Flussi", "Log Zeek", "Pacchetti",
                                 "Assistente IA", "Report", "Perimetro"]:
                 step(f"Scheda «{tab}»", lambda pg, t=tab: pg.click(f"#menu button:has(span:text-is('{t}'))"))
             step("Problemi: apri una scheda e «Vedi le evidenze»", lambda pg: (
@@ -1001,12 +1095,22 @@ def ui_checks(args, app_module):
             step("Problemi: salva una valutazione", lambda pg: (
                 pg.click("#menu button:has(span:text-is('Problemi'))"), pg.wait_for_timeout(500),
                 pg.click("details summary"), pg.fill("details[open] textarea", "nota ui"),
-                pg.select_option("details[open] select", "da_verificare"), pg.click("button:has-text('Salva valutazione')")))
+                pg.locator("details[open] .triage select").first.select_option("da_verificare"), pg.click("button:has-text('Salva valutazione')")))
             step("Problemi: ripristina la valutazione", lambda pg: (
                 pg.click("#menu button:has(span:text-is('Problemi'))"), pg.wait_for_timeout(500),
                 pg.click("button:has-text('Da verificare')"), pg.click("details summary"),
-                pg.select_option("details[open] select", ""), pg.fill("details[open] textarea", ""),
+                pg.locator("details[open] .triage select").first.select_option(""), pg.fill("details[open] textarea", ""),
                 pg.click("button:has-text('Salva valutazione')")))
+            step("Fascicolo: dossier di un attore, payload e nota", lambda pg: (
+                pg.click("#menu button:has(span:text-is('Fascicolo'))"), pg.wait_for_timeout(700),
+                pg.click("#view table tbody tr a"), pg.wait_for_timeout(1200),
+                pg.wait_for_selector("#view h2:has-text('Dossier')"),
+                pg.click("button:has-text('Carica i payload')"), pg.wait_for_timeout(1500),
+                pg.click("button:has-text('← Fascicolo')"), pg.wait_for_timeout(500),
+                pg.fill("input[placeholder='Titolo della nota']", "nota ui"),
+                pg.fill("textarea[placeholder^='Cosa hai dedotto']", "prova dall'interfaccia"),
+                pg.click("button:has-text('Aggiungi nota')"), pg.wait_for_timeout(700),
+                pg.wait_for_selector("text=nota ui"), pg.click("button:has-text('Elimina') >> nth=0")))
             step("Host: cronologia di un IP", lambda pg: (
                 pg.click("#menu button:has(span:text-is('Host'))"), pg.wait_for_timeout(300),
                 pg.fill("input[placeholder^='Indirizzo IP']", STATE.get("top_ip") or ATTACKER), pg.keyboard.press("Enter")))
@@ -1169,6 +1273,7 @@ def main():
             print("\n[4/6] Host, valutazione, perimetro, report")
             host_checks(client, args)
             triage_checks(client, args)
+            case_checks(client, args)
             settings_checks(client, args)
             report_checks(client, args)
             if args.no_ai:

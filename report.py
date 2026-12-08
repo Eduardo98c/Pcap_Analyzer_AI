@@ -17,7 +17,7 @@ def when(ts):
     return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
 
 
-def build(job, findings, overview, ai=None) -> bytes:
+def build(job, findings, overview, ai=None, case=None) -> bytes:
     styles = getSampleStyleSheet()
     out = io.BytesIO()
 
@@ -54,6 +54,19 @@ def build(job, findings, overview, ai=None) -> bytes:
         story += [p("Valutazione dell'analista", "Heading2"),
                   table([[tri.LABELS[k] for k in tri.STATUSES] + ["Host fidato"], [stats.get(k, 0) for k in tri.STATUSES] + [stats.get("fidato", 0)]], [127] * 4),
                   p("Falsi positivi e problemi di host fidati non sono conteggiati nella gravità né approfonditi dall'IA; sono elencati in fondo.", "Italic")]
+    if case and case.get("actors"):
+        labels = case["roles"]
+        story += [p("Fascicolo dell'indagine", "Heading2"),
+                  p("Ruoli calcolati dalle regole dell'app (o corretti dall'analista) e fasi in cui compaiono i problemi di ciascun host.", "Italic"),
+                  table([["Host", "Ruolo", "Fasi", "Problemi"]] +
+                        [[a["ip"], labels.get(a["role"], a["role"]) + (" *" if a["manual"] else ""), ", ".join(a["phases"]),
+                          ", ".join(a["problems"][:6])] for a in case["actors"][:15]], [100, 120, 150, 140]),
+                  p("* ruolo deciso dall'analista.", "Italic")]
+        todo = [(a["ip"], s["text"]) for a in case["actors"][:5] if a["role"] != "normale" for s in a["steps"] if not s["done"]]
+        if todo:
+            story += [p("Passi ancora da verificare", "Heading3")] + [p(f"{ip}: {text}") for ip, text in todo[:15]]
+        for e in case.get("evidence", [])[:20]:
+            story += [p(f"Prova salvata ({e['kind']}): {e['title']}", "Heading3"), p(e["text"][:1200])]
     story += [p("Tipi di problema", "Heading2"),
               table([["Tipo", "Gravità massima", "Quanti"]] +
                     [[k["kind"], k["severity"], k["n"]] for k in rules.kinds(items)[:40]], [300, 110, 100])]
