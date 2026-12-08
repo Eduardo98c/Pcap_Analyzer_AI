@@ -4,3 +4,5 @@ __pycache__/
 analisi/
 *.pcap
 *.pcapng
+settings.json
+selftest_report/

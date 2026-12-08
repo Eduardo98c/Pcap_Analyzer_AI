@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from xml.sax.saxutils import escape
 
 import findings as rules
+import triage as tri
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
@@ -39,9 +40,23 @@ def build(job, findings, overview, ai=None) -> bytes:
                     ["Generato (UTC)", datetime.now(UTC).strftime("%Y-%m-%d %H:%M")]], [110, 400]),
              Spacer(1, 12), p("Problemi per gravità", "Heading2"),
              table([["Critica", "Alta", "Media", "Bassa"], [findings["counts"][s] for s in COLORS]], [127] * 4)]
+    discarded = [f for f in findings["items"] if tri.excluded(f)]
+    items = [f for f in findings["items"] if f not in discarded]
+    stats = findings.get("triage_counts") or {}
+    cfg = findings.get("settings") or {}
+    if cfg.get("perimeter") or cfg.get("trusted"):
+        story += [p("Perimetro usato", "Heading2"),
+                  p("Mio: " + (", ".join(f"{e['net']}" + (f" ({e['name']})" if e.get("name") else "") for e in cfg["perimeter"][:40]) or "reti private standard")),
+                  p("Host fidati: " + (", ".join(f"{e['net']}" + (f" ({e['note']})" if e.get("note") else "") for e in cfg["trusted"][:40]) or "nessuno")),
+                  p("Con un perimetro definito, 'esterno' è tutto ciò che non è nelle liste (esclusi loopback, link-local, multicast "
+                    "e broadcast). Cambiare le liste cambia i risultati: riportale se rianalizzi.", "Italic")]
+    if any(stats.values()):
+        story += [p("Valutazione dell'analista", "Heading2"),
+                  table([[tri.LABELS[k] for k in tri.STATUSES] + ["Host fidato"], [stats.get(k, 0) for k in tri.STATUSES] + [stats.get("fidato", 0)]], [127] * 4),
+                  p("Falsi positivi e problemi di host fidati non sono conteggiati nella gravità né approfonditi dall'IA; sono elencati in fondo.", "Italic")]
     story += [p("Tipi di problema", "Heading2"),
               table([["Tipo", "Gravità massima", "Quanti"]] +
-                    [[k["kind"], k["severity"], k["n"]] for k in rules.kinds(findings["items"])[:40]], [300, 110, 100])]
+                    [[k["kind"], k["severity"], k["n"]] for k in rules.kinds(items)[:40]], [300, 110, 100])]
     if ai:
         story += [p("Sintesi dell'IA", "Heading2"),
                   p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze. "
@@ -49,7 +64,7 @@ def build(job, findings, overview, ai=None) -> bytes:
                     "Italic"), p(ai["summary"])]
     story.append(p("Dettaglio problemi", "Heading2"))
     notes = {d["id"]: d["text"] for d in ai["details"]} if ai else {}
-    shown = findings["items"]
+    shown = items
     if len(shown) > 200:  # elenco variato: ogni tipo di problema ha il suo posto
         keep = {f["id"] for f in rules.pick(shown, 200)}
         shown = [f for f in shown if f["id"] in keep]
@@ -61,12 +76,20 @@ def build(job, findings, overview, ai=None) -> bytes:
                   p(f["meaning"]), p("Cosa fare: " + f["action"])]
         if f["uids"]:
             story.append(p("UID Zeek: " + ", ".join(f["uids"])))
+        mark = f.get("triage")
+        if mark:
+            story.append(p("Valutazione dell'analista: " + tri.LABELS.get(mark["status"], "nota") +
+                           (f" - {mark['note']}" if mark.get("note") else ""), "Italic"))
         if f["id"] in notes:
             story.append(p("Analisi IA: " + notes[f["id"]]))
-    if not findings["items"]:
+    if not items:
         story.append(p("Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."))
-    if len(findings["items"]) > 200:
-        story.append(p(f"Mostrati 200 problemi su {len(findings['items'])}, scelti per coprire tutti i tipi."))
+    if len(items) > 200:
+        story.append(p(f"Mostrati 200 problemi su {len(items)}, scelti per coprire tutti i tipi."))
+    if discarded:
+        story.append(p("Scartati (falsi positivi e host fidati)", "Heading2"))
+        story.append(table([["ID", "Problema", "Nota"]] + [[f["id"], f["title"], ((f["triage"] or {}).get("note") or ("Host fidato" if f.get("trusted") else "-"))]
+                                                          for f in discarded[:200]], [40, 270, 200]))
     for key, label in (("sources", "Sorgenti più attive"), ("ports", "Porte di destinazione"), ("services", "Servizi")):
         if overview.get(key):
             story += [p(label, "Heading2"), table([["Valore", "Connessioni"]] + [[r["value"], r["n"]] for r in overview[key]], [300, 100])]

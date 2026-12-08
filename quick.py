@@ -46,7 +46,7 @@ QUESTIONS = [
                'count(DISTINCT "id.orig_h") AS client FROM zeek_conn GROUP BY ALL ORDER BY connessioni DESC LIMIT 15', False),
     ("external_top", "Destinazioni esterne più contattate", "zeek_conn", ["id.resp_h"],
      lambda c: 'SELECT "id.resp_h" AS destinazione, count(*) AS connessioni, count(DISTINCT "id.orig_h") AS host_interni '
-               "FROM zeek_conn WHERE NOT regexp_matches(\"id.resp_h\", '" + findings.LOCAL + "') "
+               "FROM zeek_conn WHERE " + findings.external('"id.resp_h"') + " "
                "GROUP BY 1 ORDER BY 2 DESC LIMIT 15", False),
     ("failed_top", "Host con più connessioni fallite", "zeek_conn", ["conn_state"],
      lambda c: 'SELECT "id.orig_h" AS origine, count(*) AS fallite, count(DISTINCT "id.resp_h") AS destinazioni, '

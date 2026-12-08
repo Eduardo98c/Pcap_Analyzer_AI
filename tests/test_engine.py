@@ -142,6 +142,7 @@ class Tests(unittest.TestCase):
             i.update(severity="alta", count=1)
         self.assertEqual([f["id"] for f in ai.find_problems(items, "Smurf attack")], ["P1"])
         self.assertEqual(ai.find_problems(items, "zzz"), [])
+        self.assertTrue(ai.find_problems(items, items[0]["severity"]))  # si cerca anche per gravità
         self.assertNotIn("vlan", engine.bpf_filter(2, 4))  # offset assoluti: nessuno stato nascosto di libpcap
 
     def test_quick_questions(self):
@@ -339,6 +340,41 @@ class Tests(unittest.TestCase):
             pdf = report.build({"name": "<x>.pcap"}, found, {}, extra)
             self.assertTrue(pdf.startswith(b"%PDF"))
 
+    def test_chat_small_context_text_tool_call_and_cited_problem(self):
+        items = [{"id": f"P{i}", "severity": "alta", "category": "c", "title": f"Scansione {i}", "meaning": "m",
+                  "src": "1.1.1.1", "dst": "2.2.2.2", "count": 100 - i, "key": str(i)} for i in range(1, 60)]
+        items.append({"id": "P99", "severity": "media", "category": "modbus", "title": "Comandi di scrittura Modbus",
+                      "meaning": "m", "src": "a", "dst": "b", "count": 3, "key": "z"})
+        import json
+        seen, systems = [], []
+        def fake(path, payload=None, timeout=0):
+            if path == "/v1/models":
+                return {"data": [{"id": "finto"}]}
+            if path == "/api/v0/models":
+                raise ai.AIError("404")
+            text = json.dumps(payload["messages"])
+            seen.append(len(text))
+            systems.append(payload["messages"][0]["content"])
+            if len(text) > 9000:
+                raise ai.AIError('LM Studio ha risposto 400: request (10434 tokens) exceeds the available '
+                                 'context size (8192 tokens), try increasing it')
+            last = payload["messages"][-1]
+            if "tools" in payload and last["role"] == "user":
+                return {"choices": [{"message": {"content": '<tool_call>\n{"name": "cerca_problemi", '
+                                                 '"arguments": {"testo": "modbus"}}\n</tool_call>'}}]}
+            return {"choices": [{"message": {"content": "ok"}}]}
+        real, ai.call = ai.call, fake
+        try:
+            big = "x" * 12000
+            reply = ai.chat([{"role": "user", "content": "Spiegami P99"}], items, ["zeek_conn"],
+                            lambda t, q: [], lambda r: [], attach=big)
+            self.assertEqual(reply["answer"], "ok")
+            self.assertIn("problemi: modbus", reply["queries"])
+            self.assertTrue(seen[0] > 9000 >= seen[-1])  # primo tentativo troppo grande, poi ridotto
+            self.assertIn("P99 [media]", systems[-1])  # citato nella domanda: presente anche oltre i primi
+        finally:
+            ai.call = real
+
     def test_charts_with_bytes(self):
         import json
         conn = [{"ts": 1.0 + i, "uid": f"U{i}", "id.orig_h": "10.0.0.1", "id.resp_h": f"1.1.1.{i % 3}", "id.resp_p": 443,
@@ -425,6 +461,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(found["items"][0]["table"], "packets")
         self.assertEqual([f["packet_filter"]["ip"] for f in found["items"] if "smurf" in f["title"]], ["10.0.0.5"])
 
+    def test_flood_burst_inside_long_capture(self):
+        """Un'ondata breve in una cattura lunga si vede; lo stesso numero di SYN distribuito nel tempo no."""
+        e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        pkts = [e / IP(src="10.0.0.7", dst="10.0.0.2") / TCP(sport=999, dport=80, flags="S")]  # un SYN normale, molto prima
+        pkts[0].time = 1000
+        burst = [e / IP(src=f"172.16.0.{i % 250 + 1}", dst="10.0.0.2") / TCP(sport=1000 + i, dport=80, flags="S") for i in range(1200)]
+        for i, p in enumerate(burst):
+            p.time = 1700 + i * 0.0005
+        slow = [e / IP(src=f"172.17.0.{i % 250 + 1}", dst="10.0.0.3") / TCP(sport=1000 + i, dport=80, flags="S") for i in range(1200)]
+        for i, p in enumerate(slow):
+            p.time = 1000 + i * 1.0  # 1 al secondo per 20 minuti
+        pings = [e / IP(src="10.0.0.66", dst="10.0.0.2") / ICMP(type=8) for _ in range(1200)]
+        for i, p in enumerate(pings):
+            p.time = 1750 + i * 0.0005
+        allp = pkts + burst + slow + pings
+        pcap = self.dir / "burst.pcap"
+        wrpcap(str(pcap), allp)
+        engine.build_index(pcap, self.dir)
+        with duckdb.connect() as db:
+            titles = [f["title"] for f in findings.detect(db, self.dir / "packets.duckdb")["items"]]
+        self.assertTrue(any("SYN flood su 10.0.0.2:80: 1200 SYN" in t for t in titles), titles)
+        self.assertFalse(any("SYN flood su 10.0.0.3" in t for t in titles), titles)
+        self.assertTrue(any("ICMP flood: 1200" in t for t in titles), titles)
+
     def test_land_syn_only_and_variety(self):
         e = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
         pkts = [e / IP(src="10.0.0.9", dst="10.0.0.9") / TCP(sport=139, dport=139, flags="S")] * 30  # Land
@@ -450,6 +510,159 @@ class Tests(unittest.TestCase):
         self.assertIn("P99", [f["id"] for f in picked])
         self.assertEqual(len(picked), 8)
         self.assertEqual({k["kind"]: k["n"] for k in findings.kinds(many)}["Scansione di porte"], 30)
+
+    def test_triage_and_host_timeline(self):
+        """Valutazione dei problemi (falso positivo/note) e cronologia di un host."""
+        import json as _json
+        def fake_zeek(pcap, log_dir):
+            conn = [{"ts": 1700000000 + i, "uid": f"S{i}", "id.orig_h": "10.0.0.1", "id.orig_p": 4000 + i,
+                     "id.resp_h": "10.0.0.2", "id.resp_p": 1000 + i, "proto": "tcp", "conn_state": "S0"} for i in range(25)]
+            conn.append({"ts": 1700000100, "uid": "OK", "id.orig_h": "10.0.0.3", "id.orig_p": 5000, "id.resp_h": "10.0.0.1",
+                         "id.resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "duration": 1.5,
+                         "orig_ip_bytes": 400, "resp_ip_bytes": 2000})
+            (log_dir / "conn.log").write_text("".join(_json.dumps(r) + "\n" for r in conn))
+            (log_dir / "dns.log").write_text(_json.dumps({"ts": 1700000050, "uid": "D1", "id.orig_h": "10.0.0.1", "id.orig_p": 5353,
+                "id.resp_h": "10.0.0.9", "id.resp_p": 53, "query": "example.org", "qtype_name": "A", "rcode_name": "NOERROR",
+                "answers": ["93.184.216.34"]}) + "\n")
+            return 0.0
+        path = self.dir / "t.pcap"
+        wrpcap(str(path), sample())
+        real_zeek, real_data = engine.run_zeek, app.DATA
+        engine.run_zeek, app.DATA = fake_zeek, self.dir / "data"
+        try:
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            head = {"x-pcap-analyzer": "1"}
+            job = client.post("/api/jobs?name=t.pcap", content=path.read_bytes(), headers=head).json()
+            url = f"/api/jobs/{job['id']}"
+            for _ in range(100):
+                if client.get(url).json()["status"] != "in corso":
+                    break
+                time.sleep(0.1)
+            found = client.get(url + "/findings").json()
+            scan = next(f for f in found["items"] if f["title"].startswith("Scansione di porte"))
+            self.assertEqual(len(scan["key"]), 12)
+            self.assertEqual(found["counts"]["alta"], 1)
+            # senza header: rifiutato; stato non valido: 400; problema inesistente: 404
+            body = {"status": "falso_positivo", "note": "Scanner interno autorizzato"}
+            self.assertEqual(client.put(f"{url}/triage/{scan['key']}", json=body).status_code, 403)
+            self.assertEqual(client.put(f"{url}/triage/{scan['key']}", json={"status": "boh"}, headers=head).status_code, 400)
+            self.assertEqual(client.put(f"{url}/triage/nonesiste", json=body, headers=head).status_code, 404)
+            r = client.put(f"{url}/triage/{scan['key']}", json=body, headers=head).json()
+            self.assertEqual(r["counts"]["alta"], 0)  # il falso positivo esce dai conteggi
+            again = client.get(url + "/findings").json()
+            mine = next(f for f in again["items"] if f["key"] == scan["key"])
+            self.assertEqual(mine["triage"]["note"], "Scanner interno autorizzato")
+            self.assertEqual(again["triage_counts"]["falso_positivo"], 1)
+            self.assertEqual(client.get(url + "/network?problems=true").json()["nodes"], [])  # non colora i nodi
+            self.assertTrue((app.DATA / job["id"] / "triage.json").exists())
+            pdf = client.get(url + "/report")
+            self.assertEqual(pdf.content[:4], b"%PDF")
+            # cancellare la valutazione la ripristina
+            client.put(f"{url}/triage/{scan['key']}", json={"status": "", "note": ""}, headers=head)
+            self.assertEqual(client.get(url + "/findings").json()["counts"]["alta"], 1)
+            self.assertEqual(app.triage.load(app.DATA / job["id"]), {})
+
+            # cronologia host: ordinata, filtri per tipo, paginazione, riepiloghi
+            tl = client.get(url + "/host/10.0.0.1").json()
+            self.assertEqual(tl["counts"]["conn"], 26)
+            self.assertEqual(tl["counts"]["dns"], 1)
+            self.assertEqual(tl["counts"]["problema"], 1)
+            stamps = [e["ts"] for e in tl["events"]]
+            self.assertEqual(stamps, sorted(stamps))
+            self.assertEqual(tl["total"], 28)
+            self.assertIn("DNS A example.org", next(e["text"] for e in tl["events"] if e["type"] == "dns"))
+            self.assertEqual(tl["summary"]["connections"]["outgoing"], 25)
+            self.assertEqual(tl["summary"]["connections"]["incoming"], 1)
+            self.assertEqual(tl["summary"]["connections"]["bytes_received"], 400)  # il byte dell'unica entrata (verso 10.0.0.1)
+            self.assertGreater(tl["summary"]["packets"]["packets"], 0)
+            only = client.get(url + "/host/10.0.0.1?types=dns,problema").json()
+            self.assertEqual({e["type"] for e in only["events"]}, {"dns", "problema"})
+            page = client.get(url + "/host/10.0.0.1?limit=5&offset=5&desc=true").json()
+            self.assertEqual(len(page["events"]), 5)
+            self.assertTrue(page["events"][0]["ts"] >= page["events"][-1]["ts"])
+            self.assertEqual(client.get(url + "/host/boh").status_code, 400)
+            self.assertEqual(client.get(url + "/host/10.9.9.9").json()["total"], 0)
+        finally:
+            engine.run_zeek, app.DATA = real_zeek, real_data
+
+    def test_perimeter_trusted_hosts_and_similar(self):
+        """Perimetro globale, direzione delle connessioni, host fidati e valutazione di tutti i simili."""
+        import json as _json
+        import settings
+        def fake_zeek(pcap, log_dir):
+            conn = [{"ts": 1700000000 + i, "uid": f"S{i}", "id.orig_h": "10.0.0.1", "id.orig_p": 4000 + i,
+                     "id.resp_h": "10.0.0.2", "id.resp_p": 1000 + i, "proto": "tcp", "conn_state": "S0", "history": "S"} for i in range(25)]
+            conn.append({"ts": 1700000100, "uid": "OT", "id.orig_h": "10.0.0.77", "id.orig_p": 5000, "id.resp_h": "10.0.0.2",
+                         "id.resp_p": 502, "proto": "tcp", "conn_state": "SF", "history": "ShADadfF"})
+            conn.append({"ts": 1700000200, "uid": "MID", "id.orig_h": "8.8.8.8", "id.orig_p": 443, "id.resp_h": "10.0.0.2",
+                         "id.resp_p": 5555, "proto": "tcp", "conn_state": "SF", "history": "DdAaFf"})  # cattura partita a metà
+            (log_dir / "conn.log").write_text("".join(_json.dumps(r) + "\n" for r in conn))
+            return 0.0
+        path = self.dir / "p.pcap"
+        wrpcap(str(path), sample())
+        real_zeek, real_data, real_path = engine.run_zeek, app.DATA, settings.PATH
+        engine.run_zeek, app.DATA, settings.PATH = fake_zeek, self.dir / "data", self.dir / "settings.json"
+        settings._cache.clear()
+        try:
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            head = {"x-pcap-analyzer": "1"}
+            job = client.post("/api/jobs?name=p.pcap", content=path.read_bytes(), headers=head).json()
+            url = f"/api/jobs/{job['id']}"
+            for _ in range(100):
+                if client.get(url).json()["status"] != "in corso":
+                    break
+                time.sleep(0.1)
+            titles = lambda: [f["title"] for f in client.get(url + "/findings").json()["items"]]
+            # predefinito: tutto privato = interno, nessun servizio industriale "esposto"
+            self.assertFalse(any("industriale" in t for t in titles()))
+            d = client.get(url + "/directions").json()
+            self.assertEqual((d["counts"]["interna"], d["counts"]["inbound"], d["uncertain"]), (26, 1, 1))
+            # voci non valide, senza header
+            self.assertEqual(client.put("/api/settings", json={"perimeter": [{"net": "10.0.0.2"}]}).status_code, 403)
+            bad = client.put("/api/settings", json={"perimeter": [{"net": "boh"}]}, headers=head)
+            self.assertEqual(bad.status_code, 400)
+            self.assertIn("non è un IP", bad.json()["detail"])
+            # perimetro: solo 10.0.0.2 è mio -> 10.0.0.77 diventa esterno e il servizio OT risulta esposto, subito
+            r = client.put("/api/settings", json={"perimeter": [{"net": "10.0.0.2", "name": "server"}]}, headers=head)
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(any("industriale" in t for t in titles()))
+            d = client.get(url + "/directions").json()
+            self.assertEqual((d["counts"]["inbound"], d["counts"]["interna"], d["counts"]["outbound"]), (27, 0, 0))
+            self.assertEqual(client.get(url + "/logs/zeek_conn?direction=inbound").json()["total"], 27)
+            self.assertEqual(client.get(url + "/logs/zeek_conn?direction=outbound").json()["total"], 0)
+            self.assertEqual(client.get(url + "/logs/zeek_conn?direction=incerta").json()["total"], 1)
+            self.assertEqual(client.get(url + "/logs/zeek_conn?direction=boh").status_code, 400)
+            row = client.get(url + "/logs/zeek_conn?q=MID").json()["rows"][0]
+            self.assertEqual(row["direzione"], "inbound?")
+            self.assertEqual(settings.state().perimeter.name_of("10.0.0.2"), "server")
+            self.assertTrue((self.dir / "settings.json").exists())
+            # host fidato: il problema resta ma è messo da parte
+            before = client.get(url + "/findings").json()
+            self.assertEqual(before["counts"]["critica"], 1)
+            client.put("/api/settings", json={"perimeter": [{"net": "10.0.0.2"}], "trusted": [{"net": "10.0.0.77", "note": "scanner OT"}]}, headers=head)
+            after = client.get(url + "/findings").json()
+            ot = next(f for f in after["items"] if "industriale" in f["title"])
+            self.assertTrue(ot["trusted"])
+            self.assertEqual(after["counts"]["critica"], 0)
+            self.assertEqual(after["triage_counts"]["fidato"], 1)
+            self.assertNotIn(ot["key"], [f["key"] for f in app.active_items(job["id"])])
+            # una valutazione esplicita dell'analista prevale sul host fidato
+            client.put(f"{url}/triage/{ot['key']}", json={"status": "confermato", "note": "ci penso io"}, headers=head)
+            self.assertEqual(client.get(url + "/findings").json()["counts"]["critica"], 1)
+            self.assertEqual(client.get(url + "/report").content[:4], b"%PDF")
+            # tutti i simili
+            scan = next(f for f in after["items"] if f["title"].startswith("Scansione di porte"))
+            res = client.post(url + "/triage-similar", json={"key": scan["key"], "status": "falso_positivo", "note": "scanner"}, headers=head).json()
+            self.assertGreaterEqual(res["changed"], 1)
+            self.assertEqual(client.post(url + "/triage-similar", json={"key": "x"}, headers=head).status_code, 404)
+            self.assertEqual(client.post(url + "/triage-similar", json={"key": scan["key"]}).status_code, 403)
+            # svuotare le liste ripristina il comportamento predefinito
+            client.put("/api/settings", json={"perimeter": [], "trusted": []}, headers=head)
+            self.assertFalse(any("industriale" in t for t in titles()))
+        finally:
+            engine.run_zeek, app.DATA, settings.PATH = real_zeek, real_data, real_path
+            settings._cache.clear()
+            findings.use_settings(None)
 
     def test_api_flow(self):
         def fake_zeek(pcap, log_dir):  # qui Docker non c'è

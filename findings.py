@@ -1,6 +1,8 @@
 """Problemi rilevati dai log Zeek. Zeek non assegna una gravità: la stabiliscono queste regole."""
+import hashlib
 import re
 
+import settings
 
 SEVERITIES = ["critica", "alta", "media", "bassa"]
 LOCAL = (r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|255\.|0\.|fe80|f[cd]|ff|::)")
@@ -8,12 +10,20 @@ SRC, DST, PORT = '"id.orig_h"', '"id.resp_h"', '"id.resp_p"'
 FAILED = "conn_state IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
 
 
+PERIM = None  # State di settings.py se l'utente ha definito un perimetro (funzioni SQL is_mine/is_ext registrate dall'app)
+
+
+def use_settings(state) -> None:
+    global PERIM
+    PERIM = state if state is not None and state.custom else None
+
+
 def external(col):
-    return f"NOT regexp_matches({col}, '{LOCAL}')"
+    return settings.ext_sql(col) if PERIM else f"NOT regexp_matches({col}, '{LOCAL}')"
 
 
 def internal(col):
-    return f"regexp_matches({col}, '{LOCAL}')"
+    return settings.mine_sql(col) if PERIM else f"regexp_matches({col}, '{LOCAL}')"
 
 
 def finding(severity, category, title, meaning, action, row, table):
@@ -255,10 +265,13 @@ def fraggle(db):
 
 
 def icmp_flood(db):
+    """Almeno 100 echo request al secondo dallo stesso host verso lo stesso bersaglio, almeno 1000 in totale."""
     for src, dst, n, a, b in db.execute(
-            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 "
-            "AND NOT regexp_matches(dst_ip, '" + BROADCAST + "') GROUP BY src_ip, dst_ip "
-            "HAVING count(*) >= 1000 AND count(*) / greatest(max(ts) - min(ts), 1) >= 100 ORDER BY 3 DESC LIMIT 50").fetchall():
+            f"WITH s AS (SELECT src_ip, dst_ip, floor(ts) sec, count(*) c, min(ts) a, max(ts) b FROM {PK} "
+            "WHERE transport = 'icmp' AND icmp_type = 8 AND NOT regexp_matches(dst_ip, '" + BROADCAST + "') "
+            "GROUP BY 1, 2, 3 HAVING count(*) >= 100) "
+            "SELECT src_ip, dst_ip, sum(c), min(a), max(b) FROM s GROUP BY 1, 2 HAVING sum(c) >= 1000 "
+            "ORDER BY 3 DESC LIMIT 50").fetchall():
         yield pfinding("media", "Denial of service", f"Possibile ICMP flood: {n} richieste echo",
                        "Moltissime richieste ping in poco tempo verso lo stesso host.",
                        "Verifica carico e disponibilità del bersaglio e limita ICMP sul perimetro.",
@@ -299,10 +312,13 @@ def arp_scan(db):
 
 
 def syn_flood(db):
+    """Almeno 100 SYN al secondo verso lo stesso servizio, per un totale di almeno 1000 SYN in quei secondi.
+    La velocità si misura per secondo, non sull'intera cattura: un'ondata breve in una cattura lunga si vede comunque."""
     for dst, port, n, srcs, a, b in db.execute(
-            f"SELECT dst_ip, dst_port, count(*), count(DISTINCT src_ip), min(ts), max(ts) FROM {PK} "
-            "WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 GROUP BY dst_ip, dst_port "
-            "HAVING count(*) >= 1000 AND count(*) / greatest(max(ts) - min(ts), 1) >= 100 ORDER BY 3 DESC LIMIT 20").fetchall():
+            f"WITH s AS (SELECT dst_ip, dst_port, floor(ts) sec, count(*) c, count(DISTINCT src_ip) srcs, min(ts) a, max(ts) b "
+            f"FROM {PK} WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 GROUP BY 1, 2, 3 HAVING count(*) >= 100) "
+            "SELECT dst_ip, dst_port, sum(c), max(srcs), min(a), max(b) FROM s GROUP BY 1, 2 "
+            "HAVING sum(c) >= 1000 ORDER BY 3 DESC LIMIT 20").fetchall():
         yield pfinding("alta", "Denial of service", f"Possibile SYN flood su {dst}:{port}: {n} SYN da {srcs} sorgenti",
                        "Moltissime richieste di connessione in poco tempo verso lo stesso servizio.",
                        "Controlla lo stato del servizio e attiva SYN cookies o limiti sul firewall.",
@@ -361,6 +377,13 @@ def syn_only(db):
 
 PACKET_RULES = [smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,
                 land_attack, odd_flags]
+
+
+def stable_key(f) -> str:
+    """Identificativo che resta uguale tra una rianalisi e l'altra (P1, P2... cambiano se cambiano le regole):
+    serve a ritrovare la valutazione dell'analista (falso positivo, note)."""
+    raw = "|".join(str(f.get(k) or "") for k in ("category", "title", "src", "dst", "table"))
+    return hashlib.sha1(raw.encode()).hexdigest()[:12]
 
 
 def kind(f) -> str:
@@ -425,5 +448,6 @@ def detect(db, packets_path=None) -> dict:
     items.sort(key=lambda f: (SEVERITIES.index(f["severity"]), -f["count"]))
     for i, f in enumerate(items, 1):
         f["id"] = f"P{i}"
+        f["key"] = stable_key(f)
     return {"items": items, "skipped": skipped,
             "counts": {s: sum(f["severity"] == s for f in items) for s in SEVERITIES}}

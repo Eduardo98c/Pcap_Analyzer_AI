@@ -1,0 +1,191 @@
+"""Impostazioni globali: perimetro (i miei IP) e host fidati. File settings.json accanto all'app.
+
+Perimetro vuoto = si usano le reti private standard (comportamento predefinito).
+Perimetro impostato = "mio" è solo ciò che è nelle liste; "esterno" è tutto il resto, tranne loopback,
+link-local, multicast e broadcast (che non sono né miei né esterni).
+"""
+import functools
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import tempfile
+import threading
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parent / "settings.json"
+MAX_ENTRIES = 500
+DEFAULT_MINE = re.compile(r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|255\.|0\.|fe80|f[cd]|ff|::)")
+LABELS = ("inbound", "outbound", "interna", "esterna", "altro")
+_lock = threading.Lock()
+_cache: dict = {}
+
+
+def parse_net(text: str):
+    text = str(text).strip()
+    if not text:
+        raise ValueError("riga vuota")
+    try:
+        return ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        raise ValueError(f"'{text[:60]}' non è un IP o una rete valida (esempi: 10.0.0.5, 192.168.1.0/24, fd00::/8)")
+
+
+def clean_entries(raw, key: str, label: str) -> list[dict]:
+    """Normalizza e valida; solleva ValueError con il messaggio da mostrare all'utente."""
+    if not isinstance(raw, list):
+        raise ValueError(f"{label}: formato non valido")
+    if len(raw) > MAX_ENTRIES:
+        raise ValueError(f"{label}: al massimo {MAX_ENTRIES} voci")
+    out, seen = [], set()
+    for i, item in enumerate(raw, 1):
+        item = item if isinstance(item, dict) else {"net": item}
+        try:
+            net = parse_net(item.get("net", ""))
+        except ValueError as exc:
+            raise ValueError(f"{label}, voce {i}: {exc}")
+        if str(net) in seen:
+            continue
+        seen.add(str(net))
+        note = "".join(c for c in str(item.get("name", item.get("note", "")) or "") if ord(c) >= 32).strip()[:80]
+        out.append({"net": str(net), key: note})
+    return out
+
+
+class Nets:
+    def __init__(self, entries: list[dict]):
+        self.nets = [ipaddress.ip_network(e["net"]) for e in entries]
+        self.names = [e.get("name") or e.get("note") or "" for e in entries]
+        self.contains = functools.lru_cache(maxsize=200_000)(self._contains)
+
+    def __bool__(self):
+        return bool(self.nets)
+
+    def _contains(self, ip: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr.version == n.version and addr in n for n in self.nets)
+
+    def name_of(self, ip: str) -> str:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ""
+        return next((nm for n, nm in zip(self.nets, self.names) if addr.version == n.version and addr in n), "")
+
+
+class State:
+    def __init__(self, data: dict):
+        self.data = data
+        self.perimeter = Nets(data["perimeter"])
+        self.trusted = Nets(data["trusted"])
+        self.version = hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:10]
+
+    @property
+    def custom(self) -> bool:
+        return bool(self.perimeter)
+
+    def is_mine(self, ip) -> bool:
+        if not ip:
+            return False
+        return self.perimeter.contains(str(ip)) if self.custom else bool(DEFAULT_MINE.match(str(ip)))
+
+    def is_external(self, ip) -> bool:
+        if not ip:
+            return False
+        ip = str(ip)
+        if self.custom:
+            if self.perimeter.contains(ip):
+                return False
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                return False
+            return not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or ip == "255.255.255.255")
+        return not DEFAULT_MINE.match(ip)
+
+    def is_trusted(self, ip) -> bool:
+        return bool(ip) and bool(self.trusted) and self.trusted.contains(str(ip))
+
+    def direction(self, orig, resp, proto=None, history=None) -> tuple[str, bool]:
+        """(etichetta, incerta). Il verso è quello del primo pacchetto visto: se una connessione TCP non inizia
+        con un SYN dell'originatore (cattura partita a metà) il verso può essere invertito."""
+        a_mine, b_mine = self.is_mine(orig), self.is_mine(resp)
+        a_ext, b_ext = self.is_external(orig), self.is_external(resp)
+        if a_mine and b_mine:
+            label = "interna"
+        elif a_mine and b_ext:
+            label = "outbound"
+        elif a_ext and b_mine:
+            label = "inbound"
+        elif a_ext and b_ext:
+            label = "esterna"
+        else:
+            label = "altro"
+        uncertain = proto == "tcp" and bool(history) and not str(history).startswith("S")
+        return label, uncertain
+
+    def install(self, db) -> None:
+        """Crea la tabella temporanea ipclass(ip, mine, ext) con gli IP distinti di zeek_conn, classificati in Python.
+        Le regole SQL la usano con mine_sql()/ext_sql(): niente funzioni Python in DuckDB (richiederebbero numpy)."""
+        have = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
+        ips = []
+        if "zeek_conn" in have:
+            cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+            if {"id.orig_h", "id.resp_h"} <= cols:
+                ips = [r[0] for r in db.execute('SELECT "id.orig_h" AS ip FROM zeek_conn UNION SELECT "id.resp_h" FROM zeek_conn').fetchall()
+                       if r[0]]
+        db.execute("CREATE OR REPLACE TEMP TABLE ipclass(ip VARCHAR, mine BOOLEAN, ext BOOLEAN)")
+        if ips:
+            db.executemany("INSERT INTO ipclass VALUES (?, ?, ?)", [(ip, self.is_mine(ip), self.is_external(ip)) for ip in ips])
+
+    def direction_where(self, value: str, cols: set | None = None, o='"id.orig_h"', r='"id.resp_h"') -> str | None:
+        if value == "incerta":
+            return "proto = 'tcp' AND history IS NOT NULL AND left(history, 1) <> 'S'" if cols is None or "history" in cols else "1 = 0"
+        mo, mr, eo, er = mine_sql(o), mine_sql(r), ext_sql(o), ext_sql(r)
+        return {"inbound": f"{eo} AND {mr}", "outbound": f"{mo} AND {er}",
+                "interna": f"{mo} AND {mr}", "esterna": f"{eo} AND {er}",
+                "altro": f"NOT (({mo} OR {eo}) AND ({mr} OR {er}))"}.get(value)
+
+
+def mine_sql(col: str) -> str:
+    return f"coalesce({col} IN (SELECT ip FROM ipclass WHERE mine), false)"
+
+
+def ext_sql(col: str) -> str:
+    return f"coalesce({col} IN (SELECT ip FROM ipclass WHERE ext), false)"
+
+
+def _read() -> dict:
+    try:
+        raw = json.loads(PATH.read_text(encoding="utf-8"))
+        return {"perimeter": clean_entries(raw.get("perimeter", []), "name", "Perimetro"),
+                "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati")}
+    except (OSError, ValueError, AttributeError):
+        return {"perimeter": [], "trusted": []}
+
+
+def state() -> State:
+    """Impostazioni correnti (rilette solo se il file cambia)."""
+    try:
+        st = PATH.stat()
+        stamp = (str(PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (str(PATH), 0, 0)
+    with _lock:
+        if _cache.get("stamp") != stamp:
+            _cache.update(stamp=stamp, state=State(_read()))
+        return _cache["state"]
+
+
+def save(perimeter, trusted) -> State:
+    data = {"perimeter": clean_entries(perimeter, "name", "Perimetro"),
+            "trusted": clean_entries(trusted, "note", "Host fidati")}
+    fd, tmp = tempfile.mkstemp(dir=PATH.parent, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PATH)
+    return state()

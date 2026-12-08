@@ -26,6 +26,9 @@ import quick
 import payloads
 import reader
 import report
+import settings
+import timeline
+import triage
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "analisi"
@@ -171,8 +174,10 @@ def overview(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/logs/{table}")
-def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", desc: bool = False):
+def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", desc: bool = False, direction: str = ""):
+    st = current_settings()
     with database(job_id, "zeek") as db:
+        st.install(db)
         if table not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
             raise HTTPException(404, "Log non presente")
         cols = [r[0] for r in db.execute(f'DESCRIBE "{table}"').fetchall()]
@@ -183,11 +188,21 @@ def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", de
             text = "concat_ws(' ', " + ", ".join(f"CAST({c} AS VARCHAR)" for c in quoted) + ")"
             where = "WHERE " + " AND ".join(f"contains(lower({text}), ?)" for _ in terms)
             params = [t.lower() for t in terms]
+        if direction and table == "zeek_conn" and "id.orig_h" in cols:
+            clause = st.direction_where(direction, set(cols))
+            if not clause:
+                raise HTTPException(400, "Direzione non valida")
+            where = f"{where} AND ({clause})" if where else f"WHERE {clause}"
         order = f"ORDER BY {quoted[cols.index(sort)]} {'DESC' if desc else 'ASC'} NULLS LAST" if sort in cols else ""
         total = db.execute(f'SELECT count(*) FROM "{table}" {where}', params).fetchone()[0]
         result = db.execute(f'SELECT * FROM "{table}" {where} {order} LIMIT {PAGE} OFFSET ?',
                             params + [max(page, 0) * PAGE])
         data = json.loads(json.dumps(rows(result), default=str))
+        if table == "zeek_conn" and "id.orig_h" in cols:  # verso rispetto al perimetro, solo per le righe mostrate
+            for row in data:
+                label, uncertain = st.direction(row.get("id.orig_h"), row.get("id.resp_h"), row.get("proto"), row.get("history"))
+                row["direzione"] = label + ("?" if uncertain else "")
+            cols = cols + ["direzione"]
         return {"columns": cols, "rows": data, "total": total, "page_size": PAGE}
 
 
@@ -263,19 +278,37 @@ cache: dict[str, dict] = {}
 ai_state: dict[str, dict] = {}
 
 
+def current_settings() -> settings.State:
+    """Perimetro e host fidati correnti; le regole SQL leggono il perimetro da findings.PERIM."""
+    st = settings.state()
+    findings.use_settings(st)
+    return st
+
+
 def get_findings(job_id: str) -> dict:
     ready = jobs[job_id].get("index") == "pronto"
-    if job_id not in cache or cache[job_id][0] != ready:  # le regole sui pacchetti servono l'indice
-        path = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16] / "packets.duckdb" if ready else None
-        with db_lock, database(job_id, "zeek") as db:
-            try:
-                cache[job_id] = (ready, findings.detect(db, path))
-            finally:
+    with db_lock:
+        st = current_settings()
+        entry = cache.get(job_id)
+        if entry is None or entry[0] != ready or entry[1] != st.version:  # i pacchetti e il perimetro cambiano i risultati
+            path = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16] / "packets.duckdb" if ready else None
+            with database(job_id, "zeek") as db:
+                st.install(db)
                 try:
-                    db.execute("DETACH DATABASE IF EXISTS pk")
-                except duckdb.Error:
-                    pass
-    return cache[job_id][1]
+                    cache[job_id] = (ready, st.version, findings.detect(db, path))
+                finally:
+                    try:
+                        db.execute("DETACH DATABASE IF EXISTS pk")
+                    except duckdb.Error:
+                        pass
+        result = triage.apply(cache[job_id][2], triage.load(job_dir(job_id)), st.is_trusted)
+    result["settings"] = st.data
+    return result
+
+
+def active_items(job_id: str) -> list[dict]:
+    """Problemi non scartati come falsi positivi: quelli che contano per IA, report e mappe."""
+    return triage.active(get_findings(job_id))
 
 
 def search_rows(job_id: str, table: str, text: str, limit: int = 15) -> list[dict]:
@@ -362,6 +395,100 @@ def findings_api(job_id: str):
     return get_findings(job_id)
 
 
+@app.put("/api/jobs/{job_id}/triage/{key}")
+def set_triage(job_id: str, key: str, request: Request, body: dict):
+    """Valutazione dell'analista su un problema: status (confermato/falso_positivo/da_verificare/"") e nota."""
+    require_header(request)
+    if not any(f["key"] == key for f in get_findings(job_id)["items"]):
+        raise HTTPException(404, "Problema non trovato")
+    try:
+        with lock:
+            entry = triage.set_entry(job_dir(job_id), key, str(body.get("status") or ""), str(body.get("note") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    for memo_key in [k for k in memo if k[1] == job_id]:  # i riepiloghi dipendono dai problemi attivi
+        del memo[memo_key]
+    return {"key": key, "triage": entry, "counts": get_findings(job_id)["counts"]}
+
+
+@app.get("/api/settings")
+def get_settings():
+    st = current_settings()
+    return {**st.data, "version": st.version, "custom": st.custom}
+
+
+@app.put("/api/settings")
+def put_settings(request: Request, body: dict):
+    """Salva perimetro e host fidati. I risultati si ricalcolano da soli alla prossima lettura (Zeek non si rifà)."""
+    require_header(request)
+    try:
+        with db_lock:
+            st = settings.save(body.get("perimeter", []), body.get("trusted", []))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    findings.use_settings(st)
+    cache.clear()
+    memo.clear()
+    return {**st.data, "version": st.version, "custom": st.custom}
+
+
+@app.get("/api/jobs/{job_id}/directions")
+def directions(job_id: str):
+    """Quante connessioni sono inbound/outbound/interne/esterne col perimetro attuale (per verificarlo)."""
+    st = current_settings()
+    with database(job_id, "zeek") as db:
+        if "zeek_conn" not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+            return {"total": 0, "counts": {}, "uncertain": 0}
+        cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+        st.install(db)
+        counts = {label: db.execute(f"SELECT count(*) FROM zeek_conn WHERE {st.direction_where(label)}").fetchone()[0]
+                  for label in settings.LABELS}
+        unsure = db.execute(f"SELECT count(*) FROM zeek_conn WHERE {st.direction_where('incerta', cols)}").fetchone()[0]
+        total = db.execute("SELECT count(*) FROM zeek_conn").fetchone()[0]
+    return {"total": total, "counts": counts, "uncertain": unsure, "custom": st.custom}
+
+
+@app.post("/api/jobs/{job_id}/triage-similar")
+def set_triage_similar(job_id: str, request: Request, body: dict):
+    """Applica la stessa valutazione a tutti i problemi dello stesso tipo (e, se richiesto, della stessa sorgente)."""
+    require_header(request)
+    items = get_findings(job_id)["items"]
+    base = next((f for f in items if f["key"] == str(body.get("key", ""))), None)
+    if not base:
+        raise HTTPException(404, "Problema non trovato")
+    same_source = bool(body.get("same_source", True))
+    kind = findings.kind(base)
+    keys = [f["key"] for f in items if findings.kind(f) == kind and (not same_source or f["src"] == base["src"])]
+    try:
+        with lock:
+            triage.set_many(job_dir(job_id), keys, str(body.get("status") or ""), str(body.get("note") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    memo.clear()
+    return {"changed": len(keys), "kind": kind, "counts": get_findings(job_id)["counts"]}
+
+
+@app.get("/api/jobs/{job_id}/host/{ip}")
+def host_timeline(job_id: str, ip: str, types: str = "", offset: int = 0, limit: int = timeline.PAGE, desc: bool = False):
+    """Cronologia di un host: log Zeek + problemi in ordine di tempo, con riepilogo di connessioni e pacchetti."""
+    try:
+        ip = str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        raise HTTPException(400, "Indirizzo IP non valido")
+    limit, offset = min(max(limit, 1), 500), max(offset, 0)
+    wanted = {t for t in types.split(",") if re.fullmatch(r"[a-z0-9_]{1,30}", t)}
+    tables = list(jobs[job_id].get("zeek_tables", {}))
+    items = active_items(job_id)
+    with quick_db(job_id) as db:
+        data = timeline.build(db, ip, tables, items, wanted or None, offset, limit, desc, current_settings().direction)
+        data["summary"] = {"connections": timeline.connection_summary(db, ip), "packets": None}
+        if jobs[job_id].get("index") == "pronto":
+            data["summary"]["packets"] = timeline.packet_summary(db, ip, "pk.packets")
+        data["problems"] = [{"id": f["id"], "severity": f["severity"], "title": f["title"]}
+                            for f in items if ip in (f["src"], f["dst"])]
+    return json.loads(json.dumps(data, default=str))
+
+
 @contextlib.contextmanager
 def quick_db(job_id: str):
     """Connessione con i log Zeek (se ci sono) e l'indice pacchetti collegato come pk."""
@@ -370,6 +497,7 @@ def quick_db(job_id: str):
             db = database(job_id, "zeek")
         except HTTPException:
             db = duckdb.connect()
+        current_settings().install(db)
         attached = False
         try:
             if jobs[job_id].get("index") == "pronto":
@@ -406,7 +534,7 @@ def quick_run(job_id: str, key: str):
 @app.get("/api/jobs/{job_id}/suggestions")
 def suggestions(job_id: str):
     """Domande pronte da fare all'IA, scelte in base a cosa c'è davvero in questo pcap."""
-    items = get_findings(job_id)["items"]
+    items = active_items(job_id)
     tables = set(jobs[job_id].get("zeek_tables", {}))
     out = []
     if items:
@@ -530,7 +658,7 @@ def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = Fal
 def start_ai(job_id: str, request: Request, body: dict | None = None):
     deep = bool((body or {}).get("deep"))
     require_header(request)
-    items = get_findings(job_id)["items"]
+    items = active_items(job_id)
     with lock:
         if ai_state.get(job_id, {}).get("status") == "in corso":
             return ai_state[job_id]
@@ -568,7 +696,7 @@ def chat_api(job_id: str, body: dict, request: Request):
                for m in body.get("messages", []) if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
     if not history:
         raise HTTPException(400, "Messaggio vuoto")
-    items = get_findings(job_id)["items"]
+    items = active_items(job_id)
     focus = next((f for f in items if f["id"] == str(body.get("focus", "")).upper()), None)
     attach = ""
     if focus:  # domanda su un problema: si allegano subito log, pacchetti e payload
@@ -595,7 +723,7 @@ def report_api(job_id: str, with_ai: bool = False):
         analysis = ai_result(job_id)
         if analysis["status"] != "pronto":
             raise HTTPException(409, "Esegui prima l'analisi IA")
-    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis)
+    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis)  # items con triage
     name = f"report_{'ia' if with_ai else 'tecnico'}_{job_id}.pdf"
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -674,7 +802,7 @@ def network(job_id: str, limit: int = 100, host: str = "", problems: bool = Fals
     except ValueError:
         raise HTTPException(400, "Indirizzo IP non valido")
     worst: dict[str, str] = {}
-    for f in get_findings(job_id)["items"]:
+    for f in active_items(job_id):
         for ip in (f["src"], f["dst"]):
             if ip and RANK[f["severity"]] < RANK.get(worst.get(ip), 99):
                 worst[ip] = f["severity"]
@@ -702,7 +830,7 @@ def network(job_id: str, limit: int = 100, host: str = "", problems: bool = Fals
         e["conns"] += n
         e["bytes"] += int(volume or 0)
         for ip in (a, c):
-            v = nodes.setdefault(ip, {"id": ip, "conns": 0, "bytes": 0, "internal": bool(LOCAL_RE.match(ip)),
+            v = nodes.setdefault(ip, {"id": ip, "conns": 0, "bytes": 0, "internal": current_settings().is_mine(ip),
                                       "severity": worst.get(ip)})
             v["conns"] += n
             v["bytes"] += int(volume or 0)
@@ -775,7 +903,7 @@ def layer2(job_id: str, limit: int = 120):
         m["ip_count"] = len(m["ips"])
         m["ips"] = m["ips"][:5]
     multi = [{"ip": ip, "macs": sorted(v, key=lambda x: -x["n"])} for ip, v in by_ip.items()
-             if len(v) >= 2 and PRIVATE_RE.match(ip) and not any(special(x["mac"]) for x in v)]
+             if len(v) >= 2 and (current_settings().is_mine(ip) if current_settings().custom else PRIVATE_RE.match(ip)) and not any(special(x["mac"]) for x in v)]
     multi.sort(key=lambda x: (-len(x["macs"]), -sum(m["n"] for m in x["macs"])))
     edges, nodes = {}, {}
     for a, c, n, volume in raw:

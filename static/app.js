@@ -14,10 +14,10 @@ const api = async (url, opts) => {
   return body;
 };
 const SEV = ["critica", "alta", "media", "bassa"];
-const MENU = [["Riepilogo"], ["Problemi"], ["Rete"], ["Livello 2"], ["Flussi"], ["Log Zeek"], ["Pacchetti"], ["Assistente IA"], ["Report"]];
-const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false});
+const MENU = [["Riepilogo"], ["Problemi"], ["Rete"], ["Host"], ["Livello 2"], ["Flussi"], ["Log Zeek"], ["Pacchetti"], ["Assistente IA"], ["Report"], ["Perimetro"]];
+const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
-               findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}};
+               findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi"};
 const btn = (text, onclick, cls = "") => el("button", {textContent: text, onclick, className: `btn ${cls}`, type: "button"});
 const savedModelName = () => { try { return localStorage.getItem("model") || ""; } catch { return ""; } };
 
@@ -57,7 +57,7 @@ async function refreshList() {
 
 async function openJob(id) {
   clearTimeout(state.timer);
-  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}});
+  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi"});
   await poll(id);
   refreshList();
 }
@@ -83,7 +83,7 @@ async function poll(id) {
 const showError = e => $("#view").replaceChildren(el("p", {className: "warn", textContent: e.message}));
 
 function menu() {
-  const total = state.findings?.items.length;
+  const total = state.findings?.items.filter(f => !(((f.triage || {}).status === "falso_positivo") || (!(f.triage || {}).status && f.trusted))).length;
   $("#menu").replaceChildren(...MENU.map(([t]) => el("button", {className: t === state.tab ? "active" : "",
     onclick: () => { if (t === "Flussi") state.log = freshLog(); go(t); }},
     el("span", {textContent: t}), el("span", {textContent: t === "Problemi" && total != null ? total : ""}))));
@@ -92,27 +92,68 @@ function menu() {
 async function draw() {
   const ticket = ++state.render;
   menu();
-  const need = ["Pacchetti", "Livello 2"].includes(state.tab) ? state.job.index : state.job.zeek;
+  const need = state.tab === "Perimetro" ? "pronto" : ["Pacchetti", "Livello 2"].includes(state.tab) ? state.job.index : state.job.zeek;
   if (need !== "pronto") return $("#view").replaceChildren(el("p", {textContent: need === "errore" ? "Questa fase è fallita: vedi gli avvisi." : "Analisi in corso: la sezione compare appena pronta."}));
   try {
-    if (!state.findings) {
+    if (!state.findings && state.tab !== "Perimetro") {
       const id = state.job.id, found = await api(`/api/jobs/${id}/findings`);
       if (state.job.id !== id) return;
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Livello 2": layer2, "Assistente IA": assistant, "Report": reports};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Host": hostView, "Livello 2": layer2, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
 }
 
+const excluded = f => { const st = (f.triage || {}).status; return st === "falso_positivo" || (!st && !!f.trusted); };
+const TRIAGE = {confermato: "Confermato", falso_positivo: "Falso positivo", da_verificare: "Da verificare"};
+
+async function saveTriage(f, status, note) {
+  const r = await api(`/api/jobs/${state.job.id}/triage/${f.key}`, {method: "PUT",
+    headers: {"x-pcap-analyzer": "1", "content-type": "application/json"}, body: JSON.stringify({status, note})});
+  f.triage = r.triage;
+  state.findings = await api(`/api/jobs/${state.job.id}/findings`);
+  return r;
+}
+
+function triageBox(f) {
+  const t = f.triage || {};
+  const pick = el("select", {}, el("option", {value: "", textContent: "Da valutare"}),
+    ...Object.entries(TRIAGE).map(([k, v]) => el("option", {value: k, textContent: v, selected: t.status === k})));
+  const note = el("textarea", {value: t.note || "", placeholder: "Nota (visibile nel PDF)", rows: 2, maxLength: 2000});
+  const msg = el("small", {});
+  const save = btn("Salva valutazione", async () => {
+    try { await saveTriage(f, pick.value, note.value); msg.textContent = "Salvato"; draw(); } catch (e) { msg.textContent = e.message; }
+  });
+  const same = el("input", {type: "checkbox", checked: true});
+  const similar = btn("Applica a tutti i simili", async () => {
+    try {
+      const r = await api(`/api/jobs/${state.job.id}/triage-similar`, {method: "POST",
+        headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+        body: JSON.stringify({key: f.key, status: pick.value, note: note.value, same_source: same.checked})});
+      state.findings = await api(`/api/jobs/${state.job.id}/findings`);
+      msg.textContent = `Applicato a ${r.changed} problemi di tipo «${r.kind}»`; draw();
+    } catch (e) { msg.textContent = e.message; }
+  });
+  return el("div", {className: "triage"}, el("b", {textContent: "Valutazione: "}), pick, note, save,
+    el("span", {className: "similar"}, similar, el("label", {}, same, " solo stessa sorgente")), msg);
+}
+
+const hostBtn = ip => ip ? btn(`Host ${ip}`, () => openHost(ip)) : null;
+
 function problemCard(f) {
-  return el("details", {className: f.severity},
+  const st = (f.triage || {}).status;
+  const trusted = !st && f.trusted;
+  const card = el("details", {className: `${f.severity}${st ? " t-" + st : trusted ? " t-falso_positivo" : ""}`},
     el("summary", {}, el("span", {className: "sev", textContent: f.severity}), el("b", {textContent: f.title}),
+      ...(st ? [el("span", {className: `tag t-${st}`, textContent: TRIAGE[st]})] : f.triage ? [el("span", {className: "tag", textContent: "Nota"})] : []),
+      ...(trusted ? [el("span", {className: "tag t-falso_positivo", textContent: "Host fidato"})] : []),
       el("span", {className: "who", textContent: [f.src, f.dst].filter(Boolean).join(" → ")})),
     el("p", {textContent: f.meaning}),
     el("p", {}, el("b", {textContent: "Cosa fare: "}), f.action),
+    ...(f.triage && f.triage.note ? [el("p", {className: "note", textContent: "Nota: " + f.triage.note})] : []),
     el("small", {textContent: `${f.id} · ${f.category} · dal ${when(f.first)} al ${when(f.last)} UTC`}),
     el("div", {className: "toolbar"},
       ...(f.uids.length ? [btn("Analizza payload", () => showPayload(f.id), "primary")] : []),
@@ -123,7 +164,10 @@ function problemCard(f) {
       btn("Chiedi all'IA", () => {
         state.tab = "Assistente IA";
         sendChat(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
-      })));
+      }),
+      ...[hostBtn(f.src), f.dst !== f.src ? hostBtn(f.dst) : null].filter(Boolean)),
+    triageBox(f));
+  return card;
 }
 
 const COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#a16207", "#64748b"];
@@ -351,6 +395,7 @@ async function network() {
       ...(v.severity ? [el("p", {}, el("span", {className: `sev ${v.severity}`, textContent: v.severity}), " ha almeno un problema")] : []),
       el("div", {className: "toolbar"},
         btn("Vedi i flussi", () => { state.log = freshLog("zeek_conn", v.id); go("Flussi"); }),
+        btn("Cronologia host", () => openHost(v.id), "primary"),
         btn("Solo i vicini", () => { s.host = v.id; draw(); }),
         ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: v.id}; go("Pacchetti"); })] : []))],
   });
@@ -397,11 +442,17 @@ async function layer2() {
 }
 
 async function problems() {
-  const f = state.findings;
-  const bar = el("div", {className: "toolbar"}, ...["", ...SEV].map(s => btn(s ? `${s} (${f.counts[s]})` : `tutti (${f.items.length})`,
+  const f = state.findings, tc = f.triage_counts || {};
+  const bar = el("div", {className: "toolbar"}, ...["", ...SEV].map(s => btn(s ? `${s} (${f.counts[s]})` : `tutti (${f.items.filter(x => !excluded(x)).length})`,
     () => { state.filter = s; draw(); }, state.filter === s ? "primary" : "")));
-  const list = f.items.filter(x => !state.filter || x.severity === state.filter);
-  return [el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata."}), bar,
+  const views = [["attivi", "Attivi"], ["da_valutare", "Da valutare"], ...(tc.fidato ? [["fidato", `Host fidati (${tc.fidato})`]] : []), ["confermato", `Confermati (${tc.confermato || 0})`],
+    ["da_verificare", `Da verificare (${tc.da_verificare || 0})`], ["falso_positivo", `Falsi positivi (${tc.falso_positivo || 0})`]];
+  const statusBar = el("div", {className: "toolbar"}, ...views.map(([k, label]) => btn(label, () => { state.status = k; draw(); }, state.status === k ? "primary" : "")));
+  const status = x => (x.triage || {}).status || "";
+  const show = x => ({attivi: !excluded(x), da_valutare: !status(x) && !x.trusted, fidato: !status(x) && !!x.trusted, confermato: status(x) === "confermato",
+    da_verificare: status(x) === "da_verificare", falso_positivo: status(x) === "falso_positivo"})[state.status];
+  const list = f.items.filter(x => (!state.filter || x.severity === state.filter) && show(x));
+  return [el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
     ...(list.length ? list.slice(0, 300).map(problemCard) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
     ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`}))];
 }
@@ -467,7 +518,7 @@ async function assistant() {
       onclick: () => sendChat(i.text, i.focus || "")}))),
     status.online ? "" : el("small", {textContent: "Collega LM Studio per usare queste domande."})));
   const history = state.chats[id] ||= [];
-  const box = el("textarea", {placeholder: "Scrivi una domanda, es. quali host scrivono via Modbus?", value: state.draft,
+  const box = el("textarea", {placeholder: "Scrivi una domanda, es. quali host hanno generato più traffico verso Internet?", value: state.draft,
     oninput: () => { state.draft = box.value; }, onfocus: () => { state.typing = true; }, onblur: () => { state.typing = false; }});
   const send = btn("Invia", () => { const text = box.value.trim(); if (text) sendChat(text); }, "primary");
   send.disabled = !status.online || state.busy === id;
@@ -497,17 +548,133 @@ function pager(s, data) {
 }
 
 const when = ts => ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 23) : "";
-const FIRST = ["ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "proto", "service", "conn_state"];
+const FIRST = ["ts", "uid", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "proto", "service", "conn_state", "direzione"];
+
+
+const HOST_TYPES = {conn: "connessioni", dns: "DNS", http: "HTTP", ssl: "TLS", ssh: "SSH", ftp: "FTP", files: "file", weird: "anomalie", notice: "avvisi", problema: "problemi"};
+
+function openHost(ip) {
+  state.host = {ip, types: [], desc: false, offset: 0};
+  state.tab = "Host";
+  draw();
+}
+
+async function hostView() {
+  const h = state.host;
+  const input = el("input", {value: h.ip, placeholder: "Indirizzo IP (es. 192.168.1.10)", size: 24,
+    onkeydown: e => { if (e.key === "Enter") openHost(input.value.trim()); }});
+  const top = el("div", {className: "toolbar"}, input, btn("Mostra cronologia", () => openHost(input.value.trim()), "primary"));
+  if (!h.ip) {
+    const seen = [...new Set(state.findings.items.filter(f => !excluded(f)).flatMap(f => [f.src, f.dst]).filter(Boolean))].slice(0, 20);
+    return [top, el("p", {textContent: "Tutto ciò che un host ha fatto, in ordine di tempo: connessioni, DNS, HTTP, TLS, problemi. Scrivi un IP, oppure clicca un indirizzo in Problemi, Rete o Flussi."}),
+      ...(seen.length ? [el("h3", {textContent: "Host con problemi"}), el("div", {className: "toolbar"}, ...seen.map(ip => btn(ip, () => openHost(ip))))] : [])];
+  }
+  const q = new URLSearchParams({types: h.types.join(","), offset: h.offset, limit: 200, desc: h.desc});
+  const d = await api(`/api/jobs/${state.job.id}/host/${encodeURIComponent(h.ip)}?${q}`);
+  const c = d.summary.connections, p = d.summary.packets;
+  const facts = [];
+  if (c) facts.push(`${num(c.outgoing)} connessioni in uscita, ${num(c.incoming)} in entrata, ${num(c.peers)} host diversi`,
+    ...(c.bytes_sent != null ? [`byte IP: ${human(c.bytes_sent)} inviati, ${human(c.bytes_received)} ricevuti`] : []),
+    ...(c.ports_used.length ? [`porte contattate: ${c.ports_used.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", ")}`] : []),
+    ...(c.ports_served.length ? [`porte offerte: ${c.ports_served.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", ")}`] : []));
+  if (p) facts.push(`${num(p.packets)} pacchetti (${num(p.sent)} inviati, ${num(p.received)} ricevuti)${p.macs.length ? " · MAC: " + p.macs.join(", ") : ""}`);
+  if (c && c.first) facts.push(`visto dal ${when(c.first)} al ${when(c.last)} UTC`);
+  const summary = el("div", {className: "card"}, el("h3", {textContent: d.ip}),
+    ...(facts.length ? facts.map(t => el("p", {textContent: t})) : [el("p", {textContent: "Nessuna attività trovata per questo indirizzo."})]),
+    ...(d.problems.length ? [el("p", {}, el("b", {textContent: "Problemi: "}),
+      ...d.problems.map(x => el("span", {className: `sev ${x.severity}`, textContent: x.id, title: x.title, style: "margin-right:6px"})))] : []),
+    el("div", {className: "toolbar"},
+      ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: d.ip}; go("Pacchetti"); })] : []),
+      btn("Rete", () => { state.net.host = d.ip; go("Rete"); }),
+      btn("Chiedi all'IA", () => {
+        state.tab = "Assistente IA";
+        sendChat(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
+      })));
+  const chips = el("div", {className: "toolbar"}, ...Object.entries(HOST_TYPES).filter(([k]) => d.counts[k]).map(([k, label]) => {
+    const on = !h.types.length || h.types.includes(k);
+    return btn(`${label} (${num(d.counts[k])})`, () => {
+      const set = new Set(h.types.length ? h.types : Object.keys(d.counts));
+      set.has(k) ? set.delete(k) : set.add(k);
+      h.types = set.size === Object.keys(d.counts).length ? [] : [...set]; h.offset = 0; draw();
+    }, on ? "primary" : "");
+  }), btn(h.desc ? "▼ dal più recente" : "▲ dal più vecchio", () => { h.desc = !h.desc; h.offset = 0; draw(); }));
+  const rows = d.events.map(e => {
+    const tr = el("tr", {className: e.type === "problema" ? "problem-row " + e.severity : e.uid ? "click" : ""},
+      el("td", {textContent: when(e.ts)}), el("td", {textContent: HOST_TYPES[e.type] || e.type}), el("td", {textContent: e.text, title: e.text}),
+      el("td", {}, ...(e.peer && e.peer !== d.ip ? [el("a", {href: "#", textContent: e.peer, onclick: ev => { ev.preventDefault(); ev.stopPropagation(); openHost(e.peer); }})] : [])));
+    if (e.type === "problema") tr.onclick = () => { state.filter = ""; state.status = "attivi"; go("Problemi"); };
+    else if (e.uid && state.job.index === "pronto") tr.onclick = async () => {
+      const r = await api(`/api/jobs/${state.job.id}/logs/zeek_conn?${new URLSearchParams({q: e.uid})}`).catch(() => null);
+      if (r && r.rows[0]) openFlow(r.rows[0]);
+    };
+    return tr;
+  });
+  const end = h.offset + d.events.length;
+  const pager2 = el("div", {className: "toolbar"},
+    el("button", {textContent: "‹", disabled: h.offset === 0, onclick: () => { h.offset = Math.max(0, h.offset - 200); draw(); }}),
+    el("span", {textContent: `${num(d.total ? h.offset + 1 : 0)}–${num(end)} di ${num(d.total)} eventi`}),
+    el("button", {textContent: "›", disabled: end >= d.total, onclick: () => { h.offset += 200; draw(); }}));
+  return [top, summary, chips, ...(d.truncated ? [el("small", {textContent: "Cronologia limitata ai primi 5000 eventi per tipo: restringi con i filtri."})] : []), pager2,
+    el("div", {className: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, ...["Ora (UTC)", "Tipo", "Evento", "Altro host"].map(t => el("th", {textContent: t})))), el("tbody", {}, ...rows))),
+    el("small", {textContent: "Clicca un evento per aprire i suoi pacchetti; un problema porta alla lista; clicca un IP per spostarti su quell'host."})];
+}
+
+
+const linesOf = text => text.split("\n").map(l => l.trim()).filter(l => l && !l.startsWith("#")).map(l => {
+  const i = l.search(/\s/);
+  return i < 0 ? {net: l, name: ""} : {net: l.slice(0, i), name: l.slice(i).trim()};
+});
+const toText = entries => entries.map(e => `${e.net}${(e.name || e.note) ? "  " + (e.name || e.note) : ""}`).join("\n");
+
+async function perimeter() {
+  const cfg = await api("/api/settings");
+  const mine = el("textarea", {rows: 8, value: toText(cfg.perimeter), spellcheck: false,
+    placeholder: "192.168.1.0/24  uffici\n10.20.0.0/16  server\n203.0.113.7  sito web"});
+  const trusted = el("textarea", {rows: 5, value: toText(cfg.trusted.map(e => ({net: e.net, name: e.note}))), spellcheck: false,
+    placeholder: "192.168.1.5  scanner di vulnerabilità"});
+  const msg = el("p", {});
+  const save = btn("Salva e rianalizza", async () => {
+    try {
+      await api("/api/settings", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+        body: JSON.stringify({perimeter: linesOf(mine.value), trusted: linesOf(trusted.value).map(e => ({net: e.net, note: e.name}))})});
+      state.findings = null; msg.textContent = "Salvato: problemi e mappe ricalcolati sui dati già caricati.";
+      await draw();
+    } catch (e) { msg.textContent = e.message; msg.className = "warn"; }
+  }, "primary");
+  let effect = [];
+  if (state.job && state.job.zeek === "pronto") {
+    const d = await api(`/api/jobs/${state.job.id}/directions`).catch(() => null);
+    if (d && d.total) effect = [el("h3", {textContent: "Effetto su questa analisi"}),
+      el("p", {textContent: `${num(d.total)} connessioni: ` + Object.entries(d.counts).map(([k, v]) => `${k} ${num(v)}`).join(" · ") +
+        ` · direzione incerta ${num(d.uncertain)}`}),
+      el("small", {textContent: "Il verso è quello del primo pacchetto visto (originatore Zeek). Le connessioni TCP che non iniziano con un SYN (cattura partita a metà) sono marcate «incerte»: il verso potrebbe essere invertito."})];
+  }
+  return [el("h2", {textContent: "Perimetro e host fidati"}),
+    el("p", {textContent: cfg.custom ? "Perimetro personalizzato attivo: «mio» è solo ciò che è in lista; «esterno» è tutto il resto (esclusi loopback, link-local, multicast, broadcast)."
+      : "Nessun perimetro impostato: si usano le reti private standard (10.x, 172.16-31.x, 192.168.x) come «mie»."}),
+    el("h3", {textContent: "I miei IP e reti"}),
+    el("small", {textContent: "Uno per riga: IP o rete CIDR, poi un nome facoltativo. Righe che iniziano con # ignorate. Inbound = parte da fuori verso di te, outbound = parte da un tuo IP."}),
+    mine,
+    el("h3", {textContent: "Host fidati"}),
+    el("small", {textContent: "I problemi che hanno come sorgente questi IP (es. il tuo scanner) sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu."}),
+    trusted, el("div", {className: "toolbar"}, save), msg, ...effect,
+    el("small", {textContent: "Le liste sono globali (file settings.json accanto all'app) e valgono per tutte le analisi. L'analisi IA già eseguita non viene rifatta."})];
+}
 
 async function logs() {
   const s = state.log;
   if (state.tab === "Flussi") s.table = "zeek_conn";
-  const query = new URLSearchParams({q: s.q, page: s.page, sort: s.sort, desc: s.desc});
+  const query = new URLSearchParams({q: s.q, page: s.page, sort: s.sort, desc: s.desc, direction: s.table === "zeek_conn" ? s.dir || "" : ""});
   const data = await api(`/api/jobs/${state.job.id}/logs/${s.table}?${query}`);
   const cols = [...FIRST.filter(c => data.columns.includes(c)), ...data.columns.filter(c => !FIRST.includes(c))];
   const search = el("input", {value: s.q, placeholder: "Cerca (es. 10.0.0.1 S0) e premi Invio", size: 36,
     onkeydown: e => { if (e.key === "Enter") { s.q = search.value; s.page = 0; draw(); } }});
   const bar = el("div", {className: "toolbar"}, search, ...pager(s, data));
+  if (s.table === "zeek_conn") {
+    const dirs = [["", "tutte le direzioni"], ["inbound", "inbound (da fuori)"], ["outbound", "outbound (dal mio perimetro)"], ["interna", "interne"], ["esterna", "solo esterne"], ["altro", "altro (multicast...)"], ["incerta", "direzione incerta"]];
+    bar.prepend(el("select", {title: "Direzione rispetto al perimetro (scheda Perimetro)", onchange: ev => { s.dir = ev.target.value; s.page = 0; draw(); }},
+      ...dirs.map(([v, t]) => el("option", {value: v, textContent: t, selected: (s.dir || "") === v}))));
+  }
   if (state.tab === "Log Zeek") {
     const pick = el("select", {onchange: () => { Object.assign(s, {table: pick.value, page: 0, sort: ""}); draw(); }},
       ...Object.keys(state.job.zeek_tables).map(t => el("option", {value: t, textContent: t.slice(5), selected: t === s.table})));
@@ -518,7 +685,13 @@ async function logs() {
   const body = data.rows.map(r => {
     const tr = el("tr", {}, ...cols.map(c => {
       const v = r[c] == null ? "" : c === "ts" ? when(r[c]) : typeof r[c] === "object" ? JSON.stringify(r[c]) : String(r[c]);
-      return el("td", {textContent: v, title: v});
+      const td = el("td", {textContent: v, title: v});
+      if ((c === "id.orig_h" || c === "id.resp_h") && v) {
+        td.className = "ipcell";
+        td.title = `${v}: apri la cronologia dell'host`;
+        td.onclick = ev => { ev.stopPropagation(); openHost(v); };
+      }
+      return td;
     }));
     if (r["id.orig_h"] && r["id.resp_h"]) {
       tr.className = "click";

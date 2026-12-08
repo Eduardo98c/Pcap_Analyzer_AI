@@ -16,6 +16,7 @@ con un'**IA locale opzionale** (LM Studio) per approfondire e fare domande. Ness
 - [Come si usa](#come-si-usa)
 - [Gravità e regole](#gravità-e-regole)
 - [IA locale (opzionale)](#ia-locale-opzionale)
+- [Autotest completo](#autotest-completo-selftestpy)
 - [Velocità di Zeek](#velocità-di-zeek)
 - [Configurazione](#configurazione)
 - [Sicurezza e privacy](#sicurezza-e-privacy)
@@ -28,6 +29,9 @@ con un'**IA locale opzionale** (LM Studio) per approfondire e fare domande. Ness
 - **Un click:** parsing → problemi → analisi. Appena Zeek ha finito consulti i risultati, mentre l'indice dei pacchetti si completa.
 - **Zeek completo** sull'intero file (nessun filtro o limite di righe) e **indice leggero dei pacchetti** (senza payload).
 - **Problemi** critici / alti / medi / bassi con spiegazione, azione consigliata ed evidenze.
+- **Valutazione dei problemi:** segna ogni problema come *confermato*, *falso positivo* o *da verificare* e aggiungi una nota. I falsi positivi escono dai conteggi, dall'IA e dalle mappe; stato e note finiscono nel PDF.
+- **Perimetro e host fidati (liste globali):** dichiari quali IP/reti sono tuoi. Ogni connessione è classificata *inbound* (parte da fuori verso di te), *outbound* (parte da un tuo IP), *interna* o *esterna*; le regole (servizio industriale esposto, invio voluminoso, beaconing) usano il tuo perimetro, e i problemi di un host fidato (es. il tuo scanner) sono messi da parte. Salvando, tutto si ricalcola subito senza rifare Zeek.
+- **Cronologia di un host:** tutto ciò che un IP ha fatto in ordine di tempo (connessioni, DNS, HTTP, TLS, SSH, FTP, anomalie, problemi), con riepilogo di byte, porte e pacchetti.
 - **Rilevamenti sui pacchetti** per ciò che Zeek non segnala: smurf, fraggle, ARP spoofing, SYN flood, attacco Land, SYN senza handshake.
 - **Grafici e mappe** senza librerie esterne: timeline, host per traffico, servizi, mappa di rete, matrice tra sottoreti, mappa dei MAC (livello 2).
 - **Domande rapide** con risposte esatte calcolate in SQL (senza IA) e **assistente IA** con chat che cerca nei log e nei pacchetti.
@@ -77,27 +81,43 @@ Per l'IA installa [LM Studio](https://lmstudio.ai/), carica un modello e avvia i
 
    ![Problemi](docs/img/02-problemi.png)
 
+   **Valutazione:** in ogni problema, in fondo, scegli *Confermato / Falso positivo / Da verificare* e scrivi una nota, poi *Salva valutazione*. Con i filtri sopra la lista passi da *Attivi* a *Da valutare*, *Confermati*, *Da verificare* o *Falsi positivi*. La valutazione resta legata al problema anche se rianalizzi lo stesso file, ed è salvata in `analisi/<id>/triage.json`.
+
+   Con **Applica a tutti i simili** la stessa valutazione vale per tutti i problemi dello stesso tipo (di default, solo della stessa sorgente).
+
+   ![Valutazione dei problemi](docs/img/02b-falsi-positivi.png)
+
 4. **Rete:** mappa degli host (nodo più grande = più traffico; colore = gravità; blu = locale, grigio = esterno). Rotella per ingrandire, clic su un nodo per flussi e pacchetti. Sotto, la matrice tra sottoreti /24.
 
    ![Rete](docs/img/03-rete.png)
 
-5. **Livello 2:** dispositivi per MAC, probabili router e IP privati visti con più MAC (normale oppure ARP spoofing).
+5. **Host:** scrivi un IP, oppure clicca un indirizzo in Problemi ("Host 192.168.1.12"), nella mappa di Rete ("Cronologia host") o in una tabella di Flussi/Log. Vedi il riepilogo (connessioni in uscita/entrata, byte, porte contattate e offerte, pacchetti, MAC, problemi collegati) e sotto la cronologia unita in ordine di tempo, con filtri per tipo, ordine inverso e paginazione. Clic su un evento per aprire i suoi pacchetti, su "Altro host" per spostarti su quell'IP.
+
+   ![Cronologia di un host](docs/img/09b-host-timeline.png)
+
+6. **Livello 2:** dispositivi per MAC, probabili router e IP privati visti con più MAC (normale oppure ARP spoofing).
 
    ![Livello 2](docs/img/04-livello2.png)
 
-6. **Flussi / Log Zeek:** tabelle con ricerca e ordinamento; un clic su un flusso apre i suoi pacchetti.
+7. **Flussi / Log Zeek:** tabelle con ricerca e ordinamento; un clic su un flusso apre i suoi pacchetti, un clic su un IP la cronologia di quell'host. Nei Flussi puoi filtrare per direzione (inbound, outbound, interne, esterne, incerta) e vedi la colonna `direzione`.
 
    ![Flussi](docs/img/05-flussi.png)
 
-7. **Pacchetti:** filtro per IP e porta, dettaglio ed esadecimale.
+8. **Pacchetti:** filtro per IP e porta, dettaglio ed esadecimale.
 
    ![Pacchetti](docs/img/06-pacchetti.png)
 
-8. **Assistente IA:** 32 domande rapide con risposte esatte (senza IA), pulsanti di domande da fare all'IA generati dal tuo pcap, "Analizza con IA" e chat.
+9. **Assistente IA:** 32 domande rapide con risposte esatte (senza IA), pulsanti di domande da fare all'IA generati dal tuo pcap, "Analizza con IA" e chat.
 
    ![Assistente IA](docs/img/07-assistente-ia.png)
 
-9. **Report:** PDF tecnico, oppure con IA dopo l'analisi IA.
+10. **Perimetro:** due liste, una riga per voce: `192.168.1.0/24  uffici` (IP o rete CIDR, nome facoltativo). *I miei IP e reti* definiscono "mio"; *Host fidati* sono IP i cui problemi (come sorgente) non devono contare. **Salva e rianalizza** applica subito le liste; sotto vedi quante connessioni risultano inbound/outbound/interne/esterne.
+
+    ![Perimetro](docs/img/10-perimetro.png)
+
+    Regole: perimetro vuoto = reti private standard come "mie". Perimetro impostato = "mio" è solo ciò che è in lista e "esterno" tutto il resto (esclusi loopback, link-local, multicast, broadcast): una rete privata non elencata conta come esterna. Il verso è quello del primo pacchetto visto; le connessioni TCP che non iniziano con un SYN (cattura partita a metà) sono marcate *incerte* (`?`) perché il verso potrebbe essere invertito. Le liste sono globali (`settings.json` accanto all'app, escluso dal repository) e il PDF riporta il perimetro usato.
+
+11. **Report:** PDF tecnico, oppure con IA dopo l'analisi IA. Include la tabella delle valutazioni, note dell'analista e l'elenco dei falsi positivi scartati.
 
 Le analisi restano salvate nella barra a sinistra; la ✕ elimina l'analisi e la copia del PCAP.
 
@@ -111,14 +131,27 @@ La gravità **non** la assegna Zeek: la decidono le regole in `findings.py`. Son
 | Media | Telnet, upload voluminosi, beaconing, DNS sospetto, ICMP flood, tunneling ICMP, scansione ARP, flag TCP anomali |
 | Bassa | anomalie `weird.log`, molte risoluzioni DNS inesistenti, avvisi minori |
 
-L'IA e il report non prendono "i primi N" problemi: scelgono uno per *tipo* (scansione, credenziali, smurf…) a rotazione, così non si perdono eventi diversi (`AI_MAX_FINDINGS`, predefinito 12).
+L'IA e il report escludono falsi positivi e host fidati e non prendono "i primi N" problemi: scelgono uno per *tipo* (scansione, credenziali, smurf…) a rotazione, così non si perdono eventi diversi (`AI_MAX_FINDINGS`, predefinito 12).
 
 ## IA locale (opzionale)
 - Avvia in LM Studio il server su `http://127.0.0.1:1234` con un modello caricato; il modello si sceglie dal menu nella sezione "Assistente IA".
 - Approfondimento opzionale con i **pacchetti reali** (casella "Approfondisci anche con i pacchetti", più lento). "Chiedi all'IA" su un problema allega già log, pacchetti e payload.
 - La chat può cercare nei log, nei problemi e nei pacchetti e leggere i payload (serve un modello con tool calling).
+- I modelli piccoli (4B) rispondono bene a domande mirate ma meno a quelle generiche; per analisi migliori usa un modello più grande o più contesto.
 - Il testo dell'IA è un aiuto da verificare sulle evidenze, mai una prova. **Senza IA tutto il resto funziona.**
 - **Payload:** vengono estratte solo le sessioni collegate al problema; password, cookie e `Authorization` sono oscurati (non garantito); TLS/SSH non sono leggibili; il payload è trattato come dato non fidato.
+
+## Autotest completo (`selftest.py`)
+Per verificare tutto sul tuo PC (con Docker/Zeek e, se vuoi, LM Studio) e avere un rapporto da passare a Claude:
+```powershell
+pip install scapy httpx
+python selftest.py                  # tutto; l'IA solo se LM Studio risponde
+python selftest.py --no-ai          # senza IA
+python selftest.py --ui             # in più apre l'interfaccia con Playwright (pip install playwright; playwright install chromium)
+python selftest.py --pcap file.pcap # usa il tuo pcap (niente controlli sugli scenari noti)
+```
+Genera un pcap sintetico con scenari noti (scansioni, SYN flood, Land, smurf, ARP spoofing, FTP/HTTP/Telnet in chiaro, Modbus, beaconing, DNS lungo…), lo analizza con Zeek vero in una cartella temporanea (le tue analisi e `settings.json` non si toccano) e prova ogni endpoint: dati, log, pacchetti, problemi ed evidenze, **tutte le domande rapide**, cronologia host, valutazione, perimetro e host fidati, report PDF e, con LM Studio, analisi IA, chat (libera, suggerita, su un problema, a più turni), payload e cambio modello.
+Risultato: `selftest_report/report.md` (errori con traccia, avvisi, tempi, ambiente, risposte dell'IA) e `report.json`. **Invia `report.md` a Claude** per far correggere i problemi. Altre opzioni: `--ai-deep`, `--ai-all-models`, `--ai-all-suggestions`, `--tests`, `--keep` (`--help` per l'elenco).
 
 ## Velocità di Zeek
 Predefinito: **un solo Zeek, risultati esatti** (~100 s su un pcap da 200 MB). Opzioni:
@@ -151,6 +184,7 @@ Il parallelo può differire di pochissimi record (~1 connessione, qualche weird/
 |---|---|
 | "Zeek: errore" | Docker Desktop avviato? `docker pull zeek/zeek:latest` eseguito? Leggi l'avviso in alto |
 | "tshark non trovato" | installa Wireshark o imposta `TSHARK_PATH` |
+| IA: «poco contesto» / errore 400 | in LM Studio aumenta la *Context Length* del modello (almeno 8192, meglio 16384+); l'app riprova da sola con meno dati |
 | IA "non collegata" | server LM Studio attivo su `:1234` con un modello caricato; riapri la sezione |
 | Nessun problema su ICMP/ARP o "Livello 2" in errore | ricarica il PCAP (indice creato da una versione precedente) |
 | Errore su pcapng | converti con `editcap -F pcapng` |
@@ -171,7 +205,10 @@ Servono `tshark` (e `tcpdump` per i test del filtro parallelo); Zeek e LM Studio
 ```
 app.py        web app e API          engine.py    Zeek + indice -> DuckDB
 reader.py     lettore pcap/pcapng    findings.py  regole e gravità
-quick.py      domande rapide         payloads.py  payload di sessione
+selftest.py   autotest completo
+quick.py      domande rapide     triage.py    valutazione problemi
+settings.py   perimetro, host fidati
+timeline.py   cronologia host           payloads.py  payload di sessione
 ai.py         LM Studio, chat        report.py    PDF
 static/       interfaccia            tests/       test automatici
 docs/img/     screenshot             CONTEXT.md   contesto tecnico completo
