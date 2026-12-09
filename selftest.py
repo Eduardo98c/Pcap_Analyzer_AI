@@ -826,6 +826,32 @@ def case_checks(client, args):
 
     check("Fascicolo", "Regole di valutazione di gruppo", group_rules, "findings")
 
+    def manual_problem(ctx):
+        conns = jget(client, f"{base}/dossier/{jget(client, f'{base}/case')['actors'][0]['ip']}")["contacted"] if jget(client, f"{base}/case")["actors"] else []
+        if conns:
+            a, b = jget(client, f"{base}/case")["actors"][0]["ip"], conns[0]["ip"] if isinstance(conns[0], dict) else conns[0]
+        else:
+            a, b = "192.0.2.1", "192.0.2.2"
+        api(client, "GET", f"{base}/flow-payload?ip=non-un-ip&peer={b}", expect=(400,))
+        r = api(client, "GET", f"{base}/flow-payload?ip={a}&peer={b}&proto=icmp", expect=(200, 500))
+        ctx.expect(r.status_code == 200 and isinstance(r.json(), list), f"payload della conversazione {a}↔{b} non riuscito (HTTP {r.status_code}): serve tshark")
+        d = api(client, "POST", f"{base}/problem-draft", json={"ip": a, "peer": b, "ai": False}).json()
+        ctx.require(d["draft"]["title"] and d["source"] == "regole", f"bozza incompleta: {d}")
+        api(client, "POST", f"{base}/problems", json={"title": ""}, expect=(400, 422))
+        before = jget(client, f"{base}/findings")["counts"]
+        m = api(client, "POST", f"{base}/problems", json={"severity": "media", "category": "Anomalie", "title": "Problema di prova",
+                "meaning": "m", "action": "a", "src": a, "dst": b, "filter": {"ip": a, "peer": b}, "origin": "analista"}).json()
+        ctx.require(m["id"].startswith("M"), f"id inatteso: {m}")
+        items = jget(client, f"{base}/findings")["items"]
+        ctx.require(any(x["id"] == m["id"] and x.get("manual") for x in items), "problema manuale non elencato")
+        ctx.require(any(a == x["ip"] for x in jget(client, f"{base}/case")["actors"]), "il problema manuale non entra nel fascicolo")
+        api(client, "DELETE", f"{base}/problems/{m['id']}")
+        api(client, "DELETE", f"{base}/problems/{m['id']}", expect=(404,))
+        ctx.require(jget(client, f"{base}/findings")["counts"] == before, "dopo l'eliminazione i conteggi non sono tornati come prima")
+
+    check("Fascicolo", "Problema manuale, bozza e payload della conversazione", manual_problem, "findings")
+
+
 
 def settings_checks(client, args):
     jid = STATE["job_id"]

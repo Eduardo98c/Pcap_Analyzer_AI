@@ -19,11 +19,11 @@ const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "",
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
                findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""};
 const btn = (text, onclick, cls = "") => el("button", {textContent: text, onclick, className: `btn ${cls}`, type: "button"});
-const pin = (label, kind, title, text, ref = "") => {
+const pin = (label, kind, title, text, ref = "", ips = []) => {
   const b = btn(label, async () => {
     b.disabled = true;
     try {
-      await post(`/api/jobs/${state.job.id}/case/evidence`, {kind, title, text: typeof text === "function" ? text() : text, ref});
+      await post(`/api/jobs/${state.job.id}/case/evidence`, {kind, title, text: typeof text === "function" ? text() : text, ref, ips});
       b.textContent = "Aggiunto al fascicolo ✓";
     } catch (e) { b.disabled = false; alert(e.message); }
   });
@@ -67,7 +67,7 @@ async function refreshList() {
 
 async function openJob(id) {
   clearTimeout(state.timer);
-  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""});
+  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: "", problemDraft: null});
   await poll(id);
   refreshList();
 }
@@ -174,13 +174,14 @@ function problemCard(f) {
     el("summary", {}, el("span", {className: "sev", textContent: f.severity}), el("b", {textContent: f.title}),
       ...(st ? [el("span", {className: `tag t-${st}`, textContent: TRIAGE[st]})] : f.triage ? [el("span", {className: "tag", textContent: "Nota"})] : []),
       ...(trusted ? [el("span", {className: "tag t-falso_positivo", textContent: "Host fidato"})] : []),
+      ...(f.manual ? [el("span", {className: "tag", textContent: f.origin === "ia" ? "Manuale (bozza IA)" : "Manuale"})] : []),
       el("span", {className: "who", textContent: [f.src, f.dst].filter(Boolean).join(" → ")})),
     el("p", {textContent: f.meaning}),
     el("p", {}, el("b", {textContent: "Cosa fare: "}), f.action),
     ...(f.triage && f.triage.note ? [el("p", {className: "note", textContent: "Nota: " + f.triage.note})] : []),
     el("small", {textContent: `${f.id} · ${f.category} · dal ${when(f.first)} al ${when(f.last)} UTC`}),
     el("div", {className: "toolbar"},
-      ...(f.uids.length ? [btn("Analizza payload", () => showPayload(f.id), "primary")] : []),
+      ...(f.uids.length || (f.packet_filter?.ip && f.packet_filter?.peer) ? [btn("Analizza payload", () => showPayload(f.id), "primary")] : []),
       btn("Vedi le evidenze", () => {
         if (f.table === "packets") { state.pk = {page: 0, ...f.packet_filter}; go("Pacchetti"); }
         else { state.log = freshLog(f.table, f.search); go("Log Zeek"); }
@@ -189,7 +190,12 @@ function problemCard(f) {
         state.tab = "Assistente IA";
         sendChat(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
       }),
-      ...[hostBtn(f.src), f.dst !== f.src ? hostBtn(f.dst) : null].filter(Boolean)),
+      ...[hostBtn(f.src), f.dst !== f.src ? hostBtn(f.dst) : null].filter(Boolean),
+      ...(f.manual ? [btn("Elimina problema manuale", async () => {
+        if (!confirm(`Eliminare ${f.id}?`)) return;
+        await api(`/api/jobs/${state.job.id}/problems/${f.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}});
+        state.findings = await api(`/api/jobs/${state.job.id}/findings`); draw();
+      })] : [])),
     triageBox(f));
   return card;
 }
@@ -745,7 +751,7 @@ function openFlow(r) {
 const FLAGS = ["FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"];
 const ICMP = {0: "echo reply", 3: "destinazione irraggiungibile", 5: "redirect", 8: "echo request", 11: "TTL scaduto"};
 const info = p => p.transport === "arp" ? ({1: "ARP richiesta", 2: "ARP risposta"}[p.arp_op] || "ARP")
-  : p.transport === "icmp" ? (ICMP[p.icmp_type] ?? `ICMP tipo ${p.icmp_type}`)
+  : p.transport === "icmp" ? (p.icmp_type == null ? "ICMP: frammento IP (senza intestazione ICMP)" : (ICMP[p.icmp_type] ?? `ICMP tipo ${p.icmp_type}`))
   : p.tcp_flags == null ? "" : FLAGS.filter((_, i) => p.tcp_flags >> i & 1).join(" ");
 
 async function packets() {
@@ -753,13 +759,25 @@ async function packets() {
   const data = await api(`/api/jobs/${state.job.id}/packets?${new URLSearchParams(s)}`);
   const ip = el("input", {value: s.ip || "", placeholder: "IP"});
   const port = el("input", {value: s.port ?? "", placeholder: "Porta", type: "number", min: 0, max: 65535});
-  const apply = () => { state.pk = {page: 0}; if (ip.value) state.pk.ip = ip.value; if (port.value) state.pk.port = port.value; draw(); };
-  ip.onkeydown = port.onkeydown = e => { if (e.key === "Enter") apply(); };
-  const bar = el("div", {className: "toolbar"}, ip, port, el("button", {textContent: "Filtra", onclick: apply}),
+  const peer = el("input", {value: s.peer || "", placeholder: "Altro host"});
+  const proto = el("select", {title: "Protocollo"}, ...["", "icmp", "tcp", "udp"].map(p => el("option", {value: p, textContent: p || "tutti i protocolli", selected: (s.proto || "") === p})));
+  const apply = () => {
+    state.pk = {page: 0};
+    if (ip.value) state.pk.ip = ip.value;
+    if (peer.value) state.pk.peer = peer.value;
+    if (proto.value) state.pk.proto = proto.value;
+    if (port.value) state.pk.port = port.value;
+    draw();
+  };
+  ip.onkeydown = peer.onkeydown = port.onkeydown = e => { if (e.key === "Enter") apply(); };
+  const flow = s.ip && s.peer ? {ip: s.ip, peer: s.peer, proto: s.proto || "", port: s.port ?? ""} : null;
+  const bar = el("div", {className: "toolbar"}, ip, peer, proto, port, el("button", {textContent: "Filtra", onclick: apply}),
     el("button", {textContent: "Azzera", onclick: () => { state.pk = {page: 0}; draw(); }}), ...pager(s, data));
   const note = s.peer ? el("p", {textContent: `Conversazione ${s.ip}${s.sport != null ? ":" + s.sport : ""} ↔ ${s.peer}${s.port != null ? ":" + s.port : ""}`})
     : s.mac ? el("p", {textContent: `Pacchetti del MAC ${s.mac}`}) : "";
   if (s.uid) bar.append(btn("Analizza payload", () => showPayload(s.uid), "primary"));
+  else if (flow) bar.append(btn("Payload della conversazione", () => showPayload({flow}), "primary"),
+    btn("Segnala come problema", () => openProblemForm(flow)));
   const body = data.rows.map(p => el("tr", {className: "click", onclick: () => showPacket(p.frame)},
     ...[p.frame, when(p.ts), p.src_ip, p.src_port, p.dst_ip, p.dst_port, p.transport,
         info(p), p.length]
@@ -776,26 +794,32 @@ async function showPacket(frame) {
   catch (e) { pre.textContent = e.message; }
 }
 
-async function showPayload(ref) {
+async function showPayload(target) {
   const id = state.job.id, box = $("#payload"), body = $("#payload div");
+  const flow = typeof target === "object" ? target.flow : null;  // conversazione tra due host, anche senza problema o sessione
+  const ref = flow ? "" : target, label = flow ? `${flow.ip} ↔ ${flow.peer}${flow.proto ? " " + flow.proto : ""}` : ref;
+  const pid = /^[PM]\d+$/i.test(ref) ? ref : "";
   body.replaceChildren(el("p", {textContent: "Estraggo i payload…"}));
   box.showModal();
   try {
-    const sessions = await api(`/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
+    const flowQuery = () => new URLSearchParams(Object.fromEntries(Object.entries(flow).filter(([, v]) => v !== undefined && v !== "")));
+    const sessions = await api(flow ? `/api/jobs/${id}/flow-payload?${flowQuery()}` : `/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
     const answer = el("div", {className: "pre"}), pinned = el("span", {});
     const ask = btn("Spiega con l'IA", async () => {
       ask.disabled = true;
       answer.textContent = "L'IA sta leggendo…";
       try {
-        answer.textContent = (await post(`/api/jobs/${id}/payload/explain`, {model: savedModelName(), ref})).answer;
-        pinned.replaceChildren(pin("Aggiungi al fascicolo", "payload", `Payload ${ref}`, answer.textContent, /^P\d+$/i.test(ref) ? ref : ""));
+        answer.textContent = (await post(flow ? `/api/jobs/${id}/flow-payload/explain` : `/api/jobs/${id}/payload/explain`,
+          flow ? {...flow, model: savedModelName()} : {model: savedModelName(), ref})).answer;
+        pinned.replaceChildren(pin("Aggiungi al fascicolo", "payload", `Payload ${label}`, answer.textContent, pid, flow ? [flow.ip, flow.peer] : []));
       }
       catch (e) { answer.textContent = e.message; }
       ask.disabled = false;
     }, "primary");
-    const plain = (pin("Salva i payload nel fascicolo", "payload", `Payload ${ref}`, () => sessions.map(s =>
-      `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}\n` + s.streams.map(st => `[${st.direction}] ${st.text}`.slice(0, 500)).join("\n")).join("\n\n"), /^P\d+$/i.test(ref) ? ref : ""));
-    body.replaceChildren(ask, plain, pinned, answer, ...sessions.flatMap(s => [
+    const plain = (pin("Salva i payload nel fascicolo", "payload", `Payload ${label}`, () => sessions.map(s =>
+      `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}\n` + s.streams.map(st => `[${st.direction}] ${st.text}`.slice(0, 500)).join("\n")).join("\n\n"), pid, flow ? [flow.ip, flow.peer] : []));
+    const report = flow ? btn("Segnala come problema", () => { box.close(); openProblemForm(flow); }) : "";
+    body.replaceChildren(ask, plain, ...(report ? [report] : []), pinned, answer, ...sessions.flatMap(s => [
       el("h2", {textContent: `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}`}),
       ...s.streams.flatMap(st => [
         el("h3", {textContent: `Dal ${st.direction} · ${num(st.bytes)} byte · frame ${st.frames.slice(0, 8).join(", ")}`}),
@@ -840,28 +864,93 @@ const stepsBox = (a, again) => el("div", {}, ...a.steps.map(st => {
   return el("label", {className: "step"}, box, " " + st.text);
 }));
 
+const CATEGORIES = ["Ricognizione", "Accessi", "Credenziali", "Protocolli insicuri", "Possibile C2", "Esfiltrazione", "DNS", "File",
+  "Denial of service", "Industriale (OT)", "Livello 2", "Anomalie"];
+
+function openProblemForm(flow) {
+  state.problemDraft = flow;
+  state.caseIp = "";
+  state.tab = "Fascicolo";
+  draw();
+}
+
+function problemForm(prefill) {
+  const f = prefill || {};
+  const a = el("input", {placeholder: "IP sorgente / host A", value: f.ip || "", size: 18}), b = el("input", {placeholder: "IP destinazione / host B", value: f.peer || "", size: 18});
+  const proto = el("select", {}, ...["", "icmp", "tcp", "udp"].map(p => el("option", {value: p, textContent: p || "tutti i protocolli", selected: (f.proto || "") === p})));
+  const port = el("input", {placeholder: "Porta", type: "number", min: 1, max: 65535, value: f.port ?? "", style: "width:90px"});
+  const sev = el("select", {}, ...["critica", "alta", "media", "bassa"].map(x => el("option", {value: x, textContent: x, selected: x === "media"})));
+  const cat = el("select", {}, ...CATEGORIES.map(x => el("option", {value: x, textContent: x, selected: x === "Anomalie"})));
+  const title = el("input", {placeholder: "Titolo del problema", size: 60, maxLength: 200});
+  const meaning = el("textarea", {rows: 3, placeholder: "Cosa significa, cosa hai visto", maxLength: 1500});
+  const action = el("textarea", {rows: 2, placeholder: "Cosa fare", maxLength: 800});
+  const hint = el("input", {placeholder: "Indicazione per l'IA (facoltativa): cosa sospetti?", size: 50});
+  const msg = el("p", {className: "note"});
+  let source = "analista";
+  const flowArgs = () => ({ip: a.value.trim(), peer: b.value.trim(), proto: proto.value, port: port.value});
+  const draft = async useAi => {
+    if (!a.value.trim() || !b.value.trim()) { msg.textContent = "Servono i due indirizzi IP della conversazione"; return; }
+    msg.textContent = useAi ? "L'IA sta leggendo i pacchetti e il payload…" : "Preparo la bozza…";
+    try {
+      const r = await post(`/api/jobs/${state.job.id}/problem-draft`, {...flowArgs(), ai: useAi, hint: hint.value, model: savedModelName()});
+      const d = r.draft;
+      sev.value = d.severity; cat.value = d.category; title.value = d.title; meaning.value = d.meaning; action.value = d.action;
+      source = r.source === "ia" ? "ia" : "analista";
+      msg.textContent = `Bozza ${r.source === "ia" ? "scritta dall'IA" : "preparata dalle regole"}: rivedila prima di salvare.` + (r.ai_error ? ` (IA non utilizzabile: ${r.ai_error})` : "");
+    } catch (e) { msg.textContent = e.message; }
+  };
+  const save = btn("Salva come problema", async () => {
+    try {
+      const flt = {ip: a.value.trim(), peer: b.value.trim(), proto: proto.value, port: port.value};
+      const made = await post(`/api/jobs/${state.job.id}/problems`, {severity: sev.value, category: cat.value, title: title.value,
+        meaning: meaning.value, action: action.value, src: a.value.trim(), dst: b.value.trim(), filter: flt, origin: source});
+      state.findings = await api(`/api/jobs/${state.job.id}/findings`);
+      state.status = "attivi";
+      state.notice = `Problema salvato come ${made.id}: lo trovi nella scheda Problemi e tra gli attori del fascicolo.`;
+      draw();
+    } catch (e) { msg.textContent = e.message; }
+  }, "primary");
+  return el("div", {className: "card"}, el("h3", {textContent: "Segnala un problema non rilevato"}),
+    el("small", {textContent: "Indica la conversazione (due host, protocollo e porta facoltativi): la bozza usa pacchetti e payload; l'IA è facoltativa. Il problema compare con id M1, M2… e si valuta come gli altri."}),
+    el("div", {className: "toolbar"}, a, b, proto, port,
+      btn("Bozza automatica", () => draft(false)), btn("Bozza con IA", () => draft(true)),
+      btn("Leggi il payload", () => { if (a.value.trim() && b.value.trim()) showPayload({flow: flowArgs()}); else msg.textContent = "Servono i due indirizzi IP"; })),
+    el("div", {className: "toolbar"}, hint),
+    el("div", {className: "toolbar"}, el("label", {}, "Gravità ", sev), el("label", {}, "Categoria ", cat)),
+    title, meaning, action, el("div", {className: "toolbar"}, save), msg);
+}
+
 async function caseView() {
   if (state.caseIp) return dossierView(state.caseIp);
   const id = state.job.id, c = await api(`/api/jobs/${id}/case`);
-  const out = [el("h2", {textContent: "Fascicolo dell'indagine"}),
+  const prefill = state.problemDraft; state.problemDraft = null;
+  const form = problemForm(prefill);
+  if (prefill) setTimeout(() => form.querySelector("button")?.click(), 0);  // da una conversazione: si prepara subito la bozza
+  const open = el("input", {placeholder: "IP di cui aprire il dossier", size: 20});
+  const notice = state.notice; state.notice = "";
+  const out = [el("h2", {textContent: "Fascicolo dell'indagine"}), ...(notice ? [el("p", {className: "note", textContent: notice})] : []),
     el("p", {textContent: "Mappa costruita dai problemi attivi, senza IA: chi sembra attaccare, chi è il bersaglio, in quale fase si trova ciascuno e cosa resta da verificare. "
-      + "Puoi correggere i ruoli, completare i passi e aggiungere prove (note, risposte dell'IA, payload): la chat dell'IA le conosce e le usa."})];
-  if (!c.actors.length) return [...out, el("p", {textContent: "Nessun attore: non ci sono problemi attivi."})];
-  if (c.clusters.length) out.push(el("div", {className: "card"}, el("h3", {textContent: "Host con lo stesso comportamento"}),
-    ...c.clusters.map(k => el("p", {}, el("b", {textContent: `${c.roles[k.role]} (${k.ips.length}): `}), `${k.kinds.join(", ")} — `,
-      ...k.ips.flatMap(ip => [ipLink(ip), " "])))));
-  const rows = c.actors.slice(0, 60).map(a => el("tr", {className: a.role === "normale" ? "muted" : ""},
-    el("td", {}, ipLink(a.ip)), el("td", {}, roleSelect(a, c.roles, draw)), el("td", {textContent: a.score}),
-    el("td", {}, phaseChips(a.phases)), el("td", {textContent: a.problems.slice(0, 8).join(", ") + (a.problems.length > 8 ? "…" : "")}),
-    el("td", {textContent: a.first ? when(a.first) : ""}), el("td", {textContent: a.evidence || ""})));
-  out.push(el("h3", {textContent: "Attori"}), el("div", {className: "scroll"}, el("table", {},
-    el("thead", {}, el("tr", {}, ...["IP", "Ruolo", "Punti", "Fasi", "Problemi", "Primo evento (UTC)", "Prove"].map(t => el("th", {textContent: t})))),
-    el("tbody", {}, ...rows))));
-  out.push(el("h3", {textContent: "Roadmap: cosa verificare"}));
-  for (const a of c.actors.filter(x => x.role !== "normale").slice(0, 6))
-    out.push(el("div", {className: "card"}, el("h4", {}, ipLink(a.ip), ` · ${c.roles[a.role]}`),
-      el("small", {textContent: Object.entries(a.kinds).map(([k, n]) => `${k} x${n}`).join(" · ") + (a.targets.length ? ` → ${a.targets.slice(0, 3).join(", ")}` : "")}),
-      stepsBox(a), el("div", {className: "toolbar"}, btn("Apri il dossier", () => openDossier(a.ip), "primary"))));
+      + "Puoi correggere i ruoli, completare i passi, segnalare problemi che le regole non hanno rilevato e aggiungere prove (note, risposte dell'IA, payload): la chat dell'IA le conosce e le usa."}),
+    form,
+    el("div", {className: "toolbar"}, open, btn("Apri il dossier", () => { if (open.value.trim()) openDossier(open.value.trim()); }))];
+  if (!c.actors.length) out.push(el("p", {textContent: "Nessun attore: non ci sono problemi attivi. Segnala un problema qui sopra, oppure apri il dossier di un IP."}));
+  else {
+    if (c.clusters.length) out.push(el("div", {className: "card"}, el("h3", {textContent: "Host con lo stesso comportamento"}),
+      ...c.clusters.map(k => el("p", {}, el("b", {textContent: `${c.roles[k.role]} (${k.ips.length}): `}), `${k.kinds.join(", ")} — `,
+        ...k.ips.flatMap(ip => [ipLink(ip), " "])))));
+    const rows = c.actors.slice(0, 60).map(a => el("tr", {className: a.role === "normale" ? "muted" : ""},
+      el("td", {}, ipLink(a.ip)), el("td", {}, roleSelect(a, c.roles, draw)), el("td", {textContent: a.score}),
+      el("td", {}, phaseChips(a.phases)), el("td", {textContent: a.problems.slice(0, 8).join(", ") + (a.problems.length > 8 ? "…" : "")}),
+      el("td", {textContent: a.first ? when(a.first) : ""}), el("td", {textContent: a.evidence || ""})));
+    out.push(el("h3", {textContent: "Attori"}), el("div", {className: "scroll"}, el("table", {},
+      el("thead", {}, el("tr", {}, ...["IP", "Ruolo", "Punti", "Fasi", "Problemi", "Primo evento (UTC)", "Prove"].map(t => el("th", {textContent: t})))),
+      el("tbody", {}, ...rows))));
+    out.push(el("h3", {textContent: "Roadmap: cosa verificare"}));
+    for (const a of c.actors.filter(x => x.role !== "normale").slice(0, 6))
+      out.push(el("div", {className: "card"}, el("h4", {}, ipLink(a.ip), ` · ${c.roles[a.role]}`),
+        el("small", {textContent: Object.entries(a.kinds).map(([k, n]) => `${k} x${n}`).join(" · ") + (a.targets.length ? ` → ${a.targets.slice(0, 3).join(", ")}` : "")}),
+        stepsBox(a), el("div", {className: "toolbar"}, btn("Apri il dossier", () => openDossier(a.ip), "primary"))));
+  }
   const title = el("input", {placeholder: "Titolo della nota", size: 40, maxLength: 200});
   const text = el("textarea", {rows: 3, placeholder: "Cosa hai dedotto (gli IP citati collegano la nota agli attori)", maxLength: 3000});
   const add = btn("Aggiungi nota", async () => {

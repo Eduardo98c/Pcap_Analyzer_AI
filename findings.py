@@ -279,13 +279,16 @@ def icmp_flood(db):
 
 
 def icmp_large(db):
-    for src, dst, n, a, b in db.execute(
-            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' "
-            "AND icmp_type IN (0, 8) AND length > 800 GROUP BY src_ip, dst_ip HAVING count(*) >= 20 "
-            "ORDER BY 3 DESC LIMIT 50").fetchall():
+    """Pacchetti ICMP grandi e ripetuti: i frammenti IP non hanno intestazione ICMP (tipo nullo) e vanno contati."""
+    for src, dst, n, a, b, frag in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts), count(*) FILTER (WHERE icmp_type IS NULL) FROM {PK} "
+            "WHERE transport = 'icmp' AND (icmp_type IN (0, 8) OR icmp_type IS NULL) AND length > 800 "
+            "GROUP BY src_ip, dst_ip HAVING count(*) >= 10 ORDER BY 3 DESC LIMIT 50").fetchall():
         yield pfinding("media", "Possibile C2", f"Echo ICMP con dati voluminosi: {n} pacchetti",
-                       "Un ping normale porta pochi byte: pacchetti grandi e ripetuti possono nascondere un tunnel ICMP.",
-                       "Esamina il contenuto dei pacchetti e confrontalo con il traffico atteso.",
+                       "Un ping normale porta pochi byte: pacchetti grandi e ripetuti possono nascondere un tunnel ICMP."
+                       + (f" {frag} sono frammenti IP (continuazioni senza intestazione ICMP): i dati sono spezzati su più pacchetti."
+                          if frag else ""),
+                       "Esamina il contenuto dei pacchetti (Pacchetti → «Payload della conversazione») e confrontalo con il traffico atteso.",
                        (src, dst, n, a, b, []), ip=src, peer=dst, proto="icmp")
 
 

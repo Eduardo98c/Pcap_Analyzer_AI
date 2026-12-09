@@ -530,6 +530,91 @@ class Tests(unittest.TestCase):
         finally:
             ai.call = real
 
+    def test_icmp_tunnel_payload_manual_problem_and_draft(self):
+        """Tunnel ICMP con frammenti IP: regola, payload della conversazione, bozza e problema manuale."""
+        import json as _json
+        import settings
+        from scapy.all import Ether, IP, ICMP, Raw, fragment
+        pkts = []
+        for i in range(12):
+            for frag in fragment(IP(src="192.168.10.5", dst="192.168.10.1", id=100 + i) / ICMP(type=8, id=1, seq=i)
+                                 / Raw(b"root; Password: hunter2 " + b"A" * 3000), fragsize=1480):
+                p = Ether() / frag
+                p.time = 1700000000 + i
+                pkts.append(p)
+        path = self.dir / "t.pcap"
+        wrpcap(str(path), pkts)
+        def fake_zeek(pcap, log_dir):
+            (log_dir / "conn.log").write_text(_json.dumps({"ts": 1700000000, "uid": "C1", "id.orig_h": "192.168.10.5", "id.orig_p": 8,
+                                                           "id.resp_h": "192.168.10.1", "id.resp_p": 0, "proto": "icmp"}) + "\n")
+            return 0.0
+        real_zeek, real_data, real_path, real_call = engine.run_zeek, app.DATA, settings.PATH, ai.call
+        engine.run_zeek, app.DATA, settings.PATH = fake_zeek, self.dir / "data", self.dir / "settings.json"
+        settings._cache.clear()
+        try:
+            client = TestClient(app.app, base_url="http://127.0.0.1")
+            head = {"x-pcap-analyzer": "1"}
+            job = client.post("/api/jobs?name=t.pcap", content=path.read_bytes(), headers=head).json()
+            url = f"/api/jobs/{job['id']}"
+            for _ in range(100):
+                j = client.get(url).json()
+                if j["status"] != "in corso" and j["index"] == "pronto":
+                    break
+                time.sleep(0.1)
+            items = client.get(url + "/findings").json()["items"]
+            big = next(f for f in items if f["title"].startswith("Echo ICMP con dati voluminosi"))
+            self.assertIn("frammenti IP", big["meaning"])
+            # payload della conversazione e del problema (senza UID): i frammenti si ricompongono
+            q = "?ip=192.168.10.5&peer=192.168.10.1&proto=icmp"
+            flow = client.get(url + "/flow-payload" + q).json()
+            stream = flow[0]["streams"][0]
+            self.assertIn("Password: [oscurato]", stream["text"])
+            self.assertIn("credenziali", stream["indicators"])
+            self.assertTrue(any("frammenti IP" in n for n in flow[0]["notes"]))
+            self.assertEqual(client.get(url + "/payload?ref=" + big["id"]).json()[0]["streams"][0]["text"], stream["text"])
+            self.assertEqual(client.get(url + "/flow-payload?ip=x&peer=y").status_code, 400)
+            # bozza senza IA
+            d = client.post(url + "/problem-draft", json={"ip": "192.168.10.5", "peer": "192.168.10.1", "proto": "icmp"}, headers=head).json()
+            self.assertEqual((d["source"], d["draft"]["category"], d["draft"]["severity"]), ("regole", "Credenziali", "alta"))
+            self.assertEqual(client.post(url + "/problem-draft", json={"ip": "192.168.10.5", "peer": "192.168.10.1"}).status_code, 403)
+            # bozza con IA (finta): JSON valido, poi risposta non valida -> si resta sulla bozza a regole
+            answers = ['Ecco: {"severity": "alta", "category": "Possibile C2", "title": "Tunnel ICMP", "meaning": "dati nei ping", "action": "isola"}',
+                       "non so"]
+            def fake(path_, payload=None, timeout=0):
+                if path_ == "/v1/models":
+                    return {"data": [{"id": "finto"}]}
+                if path_ == "/api/v0/models":
+                    raise ai.AIError("404")
+                return {"choices": [{"message": {"content": answers.pop(0)}}]}
+            ai.call = fake
+            body = {"ip": "192.168.10.5", "peer": "192.168.10.1", "proto": "icmp", "ai": True}
+            d = client.post(url + "/problem-draft", json=body, headers=head).json()
+            self.assertEqual((d["source"], d["draft"]["title"], d["draft"]["origin"]), ("ia", "Tunnel ICMP", "ia"))
+            d2 = client.post(url + "/problem-draft", json=body, headers=head).json()
+            self.assertEqual(d2["source"], "regole")
+            self.assertIn("ai_error", d2)
+            ai.call = real_call
+            # problema manuale: id M1, nei conteggi, valutabile, nel fascicolo, con payload; poi si elimina
+            before = client.get(url + "/findings").json()["counts"]
+            self.assertEqual(client.post(url + "/problems", json={"title": "x"}, headers=head).status_code, 400)
+            self.assertEqual(client.post(url + "/problems", json={**d["draft"], "severity": "boh"}, headers=head).status_code, 400)
+            made = client.post(url + "/problems", json=d["draft"], headers=head).json()
+            self.assertEqual((made["id"], made["manual"], made["origin"]), ("M1", True, "ia"))
+            self.assertGreater(made["count"], 10)
+            after = client.get(url + "/findings").json()
+            self.assertEqual(after["counts"]["alta"], before["alta"] + 1)
+            self.assertEqual(client.get(url + "/payload?ref=M1").json()[0]["streams"][0]["text"], stream["text"])
+            self.assertEqual(client.put(url + f"/triage/{made['key']}", json={"status": "confermato", "note": "ok"}, headers=head).status_code, 200)
+            actor = next(a for a in client.get(url + "/case").json()["actors"] if a["ip"] == "192.168.10.5")
+            self.assertIn("M1", actor["problems"])
+            self.assertEqual(client.delete(url + "/problems/M1", headers=head).status_code, 200)
+            self.assertEqual(client.delete(url + "/problems/M1", headers=head).status_code, 404)
+            self.assertEqual(client.get(url + "/findings").json()["counts"], before)
+        finally:
+            ai.call = real_call
+            engine.run_zeek, app.DATA, settings.PATH = real_zeek, real_data, real_path
+            settings._cache.clear()
+
     def test_charts_with_bytes(self):
         import json
         conn = [{"ts": 1.0 + i, "uid": f"U{i}", "id.orig_h": "10.0.0.1", "id.resp_h": f"1.1.1.{i % 3}", "id.resp_p": 443,

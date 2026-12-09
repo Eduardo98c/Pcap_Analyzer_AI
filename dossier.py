@@ -55,7 +55,7 @@ def build(db, ip: str, tables: list[str], items: list[dict], actor: dict | None,
         out["outcome"] = outcome(db, ip, has_state)
     if payload:
         shots = []
-        for f in sorted((f for f in mine if f.get("uids")), key=lambda f: SEV_ORDER.index(f["severity"]))[:3]:
+        for f in sorted((f for f in mine if f.get("uids") or (f.get("packet_filter") or {}).get("peer")), key=lambda f: SEV_ORDER.index(f["severity"]))[:3]:
             try:
                 shots.append({"id": f["id"], "title": f["title"], "text": payload(f["id"])})
             except Exception as exc:  # il dossier resta valido anche senza payload

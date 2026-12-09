@@ -120,6 +120,10 @@ Per l'IA installa [LM Studio](https://lmstudio.ai/), carica un modello e avvia i
 11. **Fascicolo e dossier host:** una mappa dell'indagine costruita dai problemi attivi, senza IA. Elenca gli *attori* con un ruolo calcolato (attaccante probabile, sospetto, bersaglio, coinvolto; lo puoi correggere), le *fasi* in cui compaiono (ricognizione → accesso → controllo e dati → impatto), i gruppi di host con lo stesso comportamento e una *roadmap* di passi da verificare da spuntare. Un clic su un IP apre il **dossier**: chi è, cosa ha fatto in ordine di tempo, chi ha contattato e chi lo ha contattato (riuscite/fallite), payload dei casi più gravi, prove salvate, prossimi passi e, con l'IA, una conclusione scritta a partire da questi dati. Con **Aggiungi al fascicolo** salvi risposte dell'IA, analisi dei payload e note: la chat le conosce, ricorda le ultime domande e può chiedere da sola il dossier di un host.
 
     ![Fascicolo](docs/img/11-fascicolo.png)
+
+    **Problemi non rilevati.** Se le regole non segnalano nulla (per esempio un tunnel ICMP), nella scheda Fascicolo trovi sempre il modulo *Segnala un problema non rilevato*: indichi i due host (e facoltativamente protocollo e porta), premi *Bozza automatica* (conteggi di pacchetti e byte, senza IA) o *Bozza con IA* (legge anche il payload), correggi il testo e salvi. Il problema compare come `M1`, `M2`… tra i Problemi, si valuta come gli altri ed entra nel fascicolo e nel report. Il payload si legge anche per le conversazioni **ICMP** (frammenti ricomposti) da *Leggi il payload*, o dai Pacchetti con *Payload della conversazione*.
+
+    ![Segnala un problema](docs/img/13-segnala-problema.png)
     ![Dossier host](docs/img/12-dossier-host.png)
 
     **Regole di valutazione di gruppo:** in un problema, «Salva come regola» applica stato e nota a tutti i problemi dello stesso tipo (o solo a una sorgente, o alla sua rete /24), anche nelle analisi future. Si gestiscono in *Perimetro*; la valutazione manuale su un singolo problema prevale. Il fascicolo (`caso.json`) è per analisi; le regole (`valutazioni.json`) sono globali e restano fuori dal repository.

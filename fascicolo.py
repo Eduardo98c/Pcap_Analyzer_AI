@@ -151,6 +151,130 @@ def remember_qa(folder: Path, question: str, answer: str) -> None:
     save(folder, data)
 
 
+# ---------- problemi segnalati dall'analista (a mano, con bozza automatica o con IA) ----------
+SEVERITIES = ("critica", "alta", "media", "bassa")
+CATEGORIES = ["Ricognizione", "Accessi", "Credenziali", "Protocolli insicuri", "Possibile C2", "Esfiltrazione", "DNS", "File",
+              "Denial of service", "Industriale (OT)", "Livello 2", "Anomalie"]
+PROTOS = ("", "icmp", "tcp", "udp", "icmpv6", "arp")
+MAX_MANUAL = 100
+
+
+def clean_problem(body: dict) -> dict:
+    """Valida un problema inserito dall'analista o proposto dall'IA."""
+    title = " ".join(str(body.get("title") or "").split())[:200]
+    if len(title) < 3:
+        raise ValueError("Scrivi un titolo (almeno 3 caratteri)")
+    severity = str(body.get("severity") or "media")
+    category = str(body.get("category") or "Anomalie")
+    if severity not in SEVERITIES:
+        raise ValueError("Gravità non valida")
+    if category not in CATEGORIES:
+        raise ValueError("Categoria non valida")
+    out = {"severity": severity, "category": category, "title": title,
+           "meaning": clean_text(body.get("meaning"), 1500), "action": clean_text(body.get("action"), 800),
+           "src": "", "dst": ""}
+    for key in ("src", "dst"):
+        val = str(body.get(key) or "").strip()
+        if val and not valid_ip(val):
+            raise ValueError(f"Indirizzo {key} non valido")
+        out[key] = valid_ip(val) if val else ""
+    flt = body.get("filter") if isinstance(body.get("filter"), dict) else {}
+    pf = {}
+    for key in ("ip", "peer"):
+        val = str(flt.get(key) or "").strip()
+        if val:
+            if not valid_ip(val):
+                raise ValueError("Filtro pacchetti: indirizzo non valido")
+            pf[key] = valid_ip(val)
+    proto = str(flt.get("proto") or "").lower()
+    if proto not in PROTOS:
+        raise ValueError("Filtro pacchetti: protocollo non valido")
+    if proto:
+        pf["proto"] = proto
+    if flt.get("port") not in (None, ""):
+        try:
+            port = int(flt["port"])
+        except (TypeError, ValueError):
+            raise ValueError("Filtro pacchetti: porta non valida")
+        if not 1 <= port <= 65535:
+            raise ValueError("Filtro pacchetti: porta non valida")
+        pf["port"] = port
+    if pf and "ip" not in pf and out["src"]:
+        pf["ip"] = out["src"]
+        if out["dst"] and "peer" not in pf:
+            pf["peer"] = out["dst"]
+    out["filter"] = pf
+    out["origin"] = "ia" if body.get("origin") == "ia" else "analista"
+    return out
+
+
+def add_problem(folder: Path, body: dict, counted: tuple = (1, None, None)) -> dict:
+    problem = clean_problem(body)
+    data = load(folder)
+    manual = data.setdefault("manual", [])
+    if len(manual) >= MAX_MANUAL:
+        raise ValueError(f"Massimo {MAX_MANUAL} problemi manuali")
+    n = max([m["n"] for m in manual] + [0]) + 1
+    count, first, last = counted
+    manual.append({**problem, "n": n, "ts": round(time.time()), "count": count, "first": first, "last": last})
+    save(folder, data)
+    return manual[-1]
+
+
+def delete_problem(folder: Path, mid: str) -> bool:
+    data = load(folder)
+    before = len(data.get("manual", []))
+    data["manual"] = [m for m in data.get("manual", []) if f"M{m['n']}" != mid.upper()]
+    save(folder, data)
+    return len(data["manual"]) < before
+
+
+def manual_items(folder: Path) -> list[dict]:
+    """I problemi manuali nello stesso formato di quelli rilevati dalle regole (id M1, M2…)."""
+    import hashlib
+    out = []
+    for m in load(folder).get("manual", []):
+        key = hashlib.sha1(f"manuale|{m['n']}|{m['title']}".encode()).hexdigest()[:12]
+        flt = m.get("filter") or {}
+        out.append({"id": f"M{m['n']}", "severity": m["severity"], "category": m["category"], "title": m["title"],
+                    "meaning": m["meaning"] or "Problema segnalato dall'analista.",
+                    "action": m["action"] or "Verifica le prove collegate e decidi se confermarlo.",
+                    "src": m["src"] or None, "dst": m["dst"] or None, "count": m.get("count") or 1,
+                    "first": m.get("first"), "last": m.get("last"), "uids": [], "table": "packets" if flt else "zeek_conn",
+                    "search": " ".join(x for x in (m["src"], m["dst"]) if x), "key": key, "manual": True,
+                    "origin": m.get("origin", "analista"), "packet_filter": flt})
+    return out
+
+
+def draft(flow: list[dict], stats: dict, ip: str, peer: str, proto: str) -> dict:
+    """Bozza di problema senza IA, dai fatti raccolti su una conversazione (payload e statistiche dei pacchetti)."""
+    found = sorted({i for s in flow for st in s.get("streams", []) for i in st.get("indicators", [])})
+    sizes = f"{stats.get('packets', 0)} pacchetti, {stats.get('bytes', 0)} byte" if stats.get("packets") else "pochi dati"
+    label = (proto or "IP").upper()
+    category, severity, title = "Anomalie", "bassa", f"Traffico {label} da verificare tra {ip} e {peer}"
+    meaning = f"Conversazione tra {ip} e {peer} ({sizes}) segnalata dall'analista."
+    big = stats.get("avg_len", 0) > 200
+    if proto in ("icmp", "icmpv6"):
+        if big or found:
+            category, severity = "Possibile C2", "media"
+            title = f"Possibile tunnel ICMP tra {ip} e {peer}"
+            meaning = (f"Gli ICMP tra {ip} e {peer} portano dati ({sizes}, in media {stats.get('avg_len', 0)} byte per pacchetto): "
+                       "un ping normale ne porta pochi. Possono nascondere un canale di comunicazione.")
+    elif proto in ("tcp", "udp") and found:
+        title = f"Contenuto sospetto nel traffico {label} tra {ip} e {peer}"
+        severity = "media"
+    if "credenziali" in found:
+        category, severity = "Credenziali", "alta"
+        title = f"Credenziali in chiaro nel traffico {label} tra {ip} e {peer}"
+    elif any(x in found for x in ("comandi di shell", "intestazione di un eseguibile")):
+        category, severity = "Possibile C2", "alta"
+    if found:
+        meaning += " Indicatori trovati nel contenuto: " + ", ".join(found) + "."
+    action = "Esamina il contenuto della conversazione e confrontalo con il traffico atteso; conferma o scarta il problema dopo la verifica."
+    return {"severity": severity, "category": category, "title": title, "meaning": meaning, "action": action,
+            "src": ip, "dst": peer, "filter": {"ip": ip, "peer": peer, **({"proto": proto} if proto else {})}}
+
+
 def auto_role(att: float, sus: float, tgt: float) -> str:
     if att >= 4:
         return "attaccante"

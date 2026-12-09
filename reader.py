@@ -87,6 +87,32 @@ def decode(data: bytes, linktype: int):
         return empty
 
 
+def ip_payload(data: bytes, linktype: int):
+    """IPv4: (src, dst, protocollo, identificativo, offset del frammento in byte, altri frammenti, dati IP).
+    None se non è IPv4 o il pacchetto è troncato."""
+    try:
+        if linktype == 1:
+            etype, pos = data[12] << 8 | data[13], 14
+        elif linktype == 113:
+            etype, pos = data[14] << 8 | data[15], 16
+        elif linktype in (12, 101, 228, 229):
+            etype, pos = (0x86DD if data[0] >> 4 == 6 else 0x0800), 0
+        else:
+            return None
+        while etype in (0x8100, 0x88A8, 0x9100):
+            etype, pos = data[pos + 2] << 8 | data[pos + 3], pos + 4
+        if etype != 0x0800 or data[pos] >> 4 != 4:
+            return None
+        ihl, total = (data[pos] & 0x0F) * 4, data[pos + 2] << 8 | data[pos + 3]
+        flags_off = data[pos + 6] << 8 | data[pos + 7]
+        end = min(len(data), pos + total) if total >= ihl else len(data)
+        return (ip_text(data[pos + 12:pos + 16]), ip_text(data[pos + 16:pos + 20]), data[pos + 9],
+                data[pos + 4] << 8 | data[pos + 5], (flags_off & 0x1FFF) * 8, bool(flags_off & 0x2000),
+                data[pos + ihl:end])
+    except IndexError:
+        return None
+
+
 def _records_pcap(f, magic):
     endian, unit = PCAP_MAGIC[magic]
     header = f.read(20)

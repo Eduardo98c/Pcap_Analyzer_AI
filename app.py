@@ -305,7 +305,12 @@ def get_findings(job_id: str) -> dict:
                     except duckdb.Error:
                         pass
         stored_rules = groups.load()
-        result = triage.apply(cache[job_id][2], triage.load(job_dir(job_id)), st.is_trusted,
+        base = cache[job_id][2]
+        extra = fascicolo.manual_items(job_dir(job_id))
+        if extra:  # problemi segnalati dall'analista: dopo la cache, come le regole di gruppo
+            rank = {s: i for i, s in enumerate(fascicolo.SEVERITIES)}
+            base = {**base, "items": sorted(base["items"] + extra, key=lambda f: rank.get(f["severity"], 9))}
+        result = triage.apply(base, triage.load(job_dir(job_id)), st.is_trusted,
                               lambda f: groups.find(stored_rules, findings.kind(f), f.get("src")))
     result["settings"] = st.data
     return result
@@ -349,10 +354,81 @@ def session_payload(job_id: str, uid: str) -> dict:
             raise HTTPException(500, str(exc))
 
 
+def flow_payload(job_id: str, ip: str, peer: str, proto: str = "", port: int | None = None) -> list[dict]:
+    """Payload di una conversazione tra due host, per qualsiasi protocollo: TCP/UDP dalle sessioni di Zeek
+    (le tre più grandi), ICMP direttamente dai pacchetti (compresi i frammenti IP)."""
+    proto = (proto or "").lower()
+    out: list[dict] = []
+    if proto in ("", "tcp", "udp"):
+        with database(job_id, "zeek") as db:
+            cols = conn_columns(db)
+            if cols:
+                cond = ['((("id.orig_h" = ? AND "id.resp_h" = ?) OR ("id.orig_h" = ? AND "id.resp_h" = ?)))', "proto IN ('tcp', 'udp')"]
+                params = [ip, peer, peer, ip]
+                if proto:
+                    cond[1] = "proto = ?"
+                    params.append(proto)
+                if port is not None:
+                    cond.append('("id.orig_p" = ? OR "id.resp_p" = ?)')
+                    params += [port, port]
+                uids = [r[0] for r in db.execute(f"SELECT uid FROM zeek_conn WHERE {' AND '.join(cond)} "
+                                                 f"ORDER BY {bytes_sql(cols)} DESC LIMIT 3", params).fetchall()]
+            else:
+                uids = []
+        for uid in uids:
+            try:
+                out.append(session_payload(job_id, uid))
+            except HTTPException as exc:
+                out.append({"uid": uid, "notes": [str(exc.detail)], "streams": [], "industrial": []})
+    if proto in ("", "icmp"):
+        try:
+            with database(job_id, "packets") as db:
+                icmp = payloads.extract_icmp(db, job_dir(job_id) / "capture.pcap", ip, peer)
+            if proto == "icmp" or icmp["streams"] or not out:
+                out.append(icmp)
+        except HTTPException:
+            out.append({"uid": "-", "notes": ["Indice dei pacchetti non pronto: i payload ICMP non sono ancora leggibili."],
+                        "streams": [], "industrial": []})
+        except (OSError, duckdb.Error) as exc:
+            out.append({"uid": "-", "notes": [f"Lettura dei pacchetti non riuscita: {exc}"], "streams": [], "industrial": []})
+    if proto not in ("", "tcp", "udp", "icmp"):
+        out.append({"uid": "-", "notes": [f"Estrazione del payload non disponibile per il protocollo {proto}."], "streams": [], "industrial": []})
+    if not out:
+        out.append({"uid": "-", "notes": ["Nessuna sessione trovata tra questi due host."], "streams": [], "industrial": []})
+    return out
+
+
+def flow_args(ip: str, peer: str, proto: str, port) -> tuple:
+    ip, peer = valid_host(ip), valid_host(peer)
+    try:
+        port = int(port) if port not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Porta non valida")
+    return ip, peer, str(proto or "").lower()[:10], port
+
+
+@app.get("/api/jobs/{job_id}/flow-payload")
+def flow_payload_api(job_id: str, ip: str, peer: str, proto: str = "", port: str = ""):
+    return flow_payload(job_id, *flow_args(ip, peer, proto, port))
+
+
+@app.post("/api/jobs/{job_id}/flow-payload/explain")
+def flow_payload_explain(job_id: str, request: Request, body: dict):
+    require_header(request)
+    args = flow_args(str(body.get("ip", "")), str(body.get("peer", "")), str(body.get("proto", "")), body.get("port"))
+    try:
+        return {"answer": ai.explain_payload(flow_payload(job_id, *args), str(body.get("model", "")))}
+    except ai.AIError as exc:
+        raise HTTPException(503, str(exc))
+
+
 def read_payload(job_id: str, reference: str) -> list[dict]:
-    """reference = ID di un problema (P3) oppure uid Zeek."""
+    """reference = ID di un problema (P3, M1) oppure uid Zeek."""
     reference = reference.strip()
     match = next((f for f in get_findings(job_id)["items"] if f["id"] == reference.upper()), None)
+    flt = (match or {}).get("packet_filter") or {}
+    if match and not match["uids"] and flt.get("ip") and flt.get("peer"):  # problemi sui pacchetti (ICMP, manuali)
+        return flow_payload(job_id, flt["ip"], flt["peer"], flt.get("proto", ""), flt.get("port"))
     uids = match["uids"] if match else [reference]
     out = []
     for uid in uids[:3]:
@@ -614,6 +690,83 @@ def dossier_ai(job_id: str, ip: str, request: Request, body: dict | None = None)
         raise HTTPException(503, str(exc))
 
 
+# ---------- problemi segnalati dall'analista ----------
+
+def conversation_stats(job_id: str, flt: dict) -> dict:
+    """Pacchetti, byte e dimensione media dei pacchetti che corrispondono al filtro (indice pronto)."""
+    cond, params = [], []
+    ip, peer = flt.get("ip"), flt.get("peer")
+    if ip and peer:
+        cond.append("((src_ip = ? AND dst_ip = ?) OR (src_ip = ? AND dst_ip = ?))")
+        params += [ip, peer, peer, ip]
+    elif ip:
+        cond.append("(src_ip = ? OR dst_ip = ?)")
+        params += [ip, ip]
+    if flt.get("proto"):
+        cond.append("transport = ?")
+        params.append(flt["proto"])
+    if flt.get("port") is not None:
+        cond.append("(src_port = ? OR dst_port = ?)")
+        params += [flt["port"]] * 2
+    try:
+        with database(job_id, "packets") as db:
+            r = db.execute("SELECT count(*), coalesce(sum(length), 0), coalesce(round(avg(length)), 0), min(ts), max(ts) FROM packets "
+                           + ("WHERE " + " AND ".join(cond) if cond else ""), params).fetchone()
+    except (HTTPException, duckdb.Error):
+        return {}
+    return {"packets": r[0], "bytes": int(r[1]), "avg_len": int(r[2]), "first": r[3], "last": r[4]}
+
+
+@app.post("/api/jobs/{job_id}/problems")
+def problem_create(job_id: str, request: Request, body: dict):
+    """Segnala un problema che le regole non hanno rilevato: compare con id M1, M2… e si valuta come gli altri."""
+    require_header(request)
+    try:
+        flt = fascicolo.clean_problem(body)["filter"]
+        stats = conversation_stats(job_id, flt) if flt else {}
+        with lock:
+            made = fascicolo.add_problem(job_dir(job_id), body, (stats.get("packets") or 1, stats.get("first"), stats.get("last")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    memo.clear()
+    return next(f for f in get_findings(job_id)["items"] if f["id"] == f"M{made['n']}")
+
+
+@app.delete("/api/jobs/{job_id}/problems/{mid}")
+def problem_delete(job_id: str, mid: str, request: Request):
+    require_header(request)
+    with lock:
+        if not fascicolo.delete_problem(job_dir(job_id), mid):
+            raise HTTPException(404, "Problema manuale non trovato")
+    memo.clear()
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/problem-draft")
+def problem_draft(job_id: str, request: Request, body: dict):
+    """Bozza di problema per una conversazione: con regole semplici, oppure con l'IA (ai=true). L'analista rivede e salva."""
+    require_header(request)
+    ip, peer, proto, port = flow_args(str(body.get("ip", "")), str(body.get("peer", "")), str(body.get("proto", "")), body.get("port"))
+    if proto not in fascicolo.PROTOS:
+        raise HTTPException(400, "Protocollo non valido")
+    flt = {"ip": ip, "peer": peer, **({"proto": proto} if proto else {}), **({"port": port} if port is not None else {})}
+    flow = flow_payload(job_id, ip, peer, proto, port)
+    stats = conversation_stats(job_id, flt)
+    result = {"draft": fascicolo.draft(flow, stats, ip, peer, proto), "source": "regole", "stats": stats}
+    result["draft"]["filter"] = {**result["draft"]["filter"], **({"port": port} if port is not None else {})}
+    if body.get("ai"):
+        facts = json.dumps({"statistiche": stats, "payload": ai.compact(flow, 3500)}, default=str)
+        try:
+            proposed = ai.draft_problem(facts, ip, peer, str(body.get("hint") or ""), str(body.get("model", "")))
+            proposed["filter"], proposed["src"], proposed["dst"] = result["draft"]["filter"], ip, peer
+            proposed["origin"] = "ia"
+            fascicolo.clean_problem(proposed)  # se l'IA ha scritto valori non validi si resta sulla bozza a regole
+            result["draft"], result["source"] = proposed, "ia"
+        except (ai.AIError, ValueError) as exc:
+            result["ai_error"] = str(exc)
+    return result
+
+
 @app.get("/api/jobs/{job_id}/host/{ip}")
 def host_timeline(job_id: str, ip: str, types: str = "", offset: int = 0, limit: int = timeline.PAGE, desc: bool = False):
     """Cronologia di un host: log Zeek + problemi in ordine di tempo, con riepilogo di connessioni e pacchetti."""
@@ -779,7 +932,7 @@ def evidence_for(job_id: str, f: dict, deep: bool = False) -> list[dict]:
                 found.insert(0, {"pacchetti_di_esempio": sample})
             if summary:
                 found.insert(0, {"riepilogo_pacchetti": summary})
-    if (f["severity"] in ("critica", "alta") or deep) and f["uids"]:
+    if (f["severity"] in ("critica", "alta") or deep) and (f["uids"] or (f.get("packet_filter") or {}).get("peer")):
         try:
             found.insert(0, {"payload": ai.compact(read_payload(job_id, f["id"]), 2200)})
         except Exception as exc:  # senza payload l'analisi prosegue sui log

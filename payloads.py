@@ -20,7 +20,7 @@ INDICATORS = [
     ("path traversal", r"(\.\./\.\./|%2e%2e%2f)"),
     ("script nella richiesta", r"(<script|%3cscript)"),
     ("lungo blocco base64", r"[A-Za-z0-9+/]{200,}={0,2}"),
-    ("credenziali", r"(authorization:\s*basic|^PASS |[?&\s](password|passwd|pwd)=)"),
+    ("credenziali", r"(authorization:\s*basic|^PASS |[?&\s](password|passwd|pwd)=|password:\s)"),
 ]
 REDACT = [
     (r"(?im)^((?:proxy-)?authorization:\s*\S+\s+)\S+", r"\1[oscurato]"),
@@ -66,6 +66,71 @@ def dissect(mini: Path) -> list[list[str]]:
     if res.returncode:
         raise RuntimeError(res.stderr.decode(errors="replace")[-500:])
     return [line.split("\t") for line in res.stdout.decode(errors="replace").splitlines()]
+
+
+def extract_icmp(db, pcap: Path, ip: str, peer: str) -> dict:
+    """Dati trasportati dagli ICMP tra due host, anche spezzati in frammenti IP (tunnel ICMP).
+    Si leggono le intestazioni IP direttamente dal file: i frammenti si ricompongono per identificativo e offset."""
+    result = {"uid": "-", "client": ip, "server": peer, "proto": "icmp", "streams": [], "industrial": [], "notes": []}
+    rows = db.execute(
+        "SELECT file_offset, caplen, linktype, frame, src_ip FROM packets WHERE transport = 'icmp' AND "
+        "((src_ip = ? AND dst_ip = ?) OR (src_ip = ? AND dst_ip = ?)) ORDER BY frame LIMIT ?",
+        [ip, peer, peer, ip, MAX_PACKETS + 1]).fetchall()
+    if not rows:
+        result["notes"].append("Nessun pacchetto ICMP tra questi due host nell'indice.")
+        return result
+    if len(rows) > MAX_PACKETS:
+        rows = rows[:MAX_PACKETS]
+        result["notes"].append(f"Molti pacchetti: esaminati i primi {MAX_PACKETS}.")
+    datagrams: dict[tuple, dict] = {}
+    types: Counter = Counter()
+    fragments = 0
+    with pcap.open("rb") as f:
+        for offset, caplen, linktype, frame, src in rows:
+            f.seek(offset)
+            parsed = reader.ip_payload(f.read(caplen), linktype)
+            if not parsed or parsed[2] != 1:
+                continue
+            _, _, _, ident, frag_off, more, body = parsed
+            d = datagrams.setdefault((src, ident), {"src": src, "frame": frame, "parts": [], "frames": []})
+            d["parts"].append((frag_off, body))
+            d["frames"].append(frame)
+            fragments += bool(frag_off or more)
+            if frag_off == 0 and body:
+                types[body[0]] += 1
+    streams = {ip: bytearray(), peer: bytearray()}
+    frames = {ip: [], peer: []}
+    gaps = 0
+    sizes = []
+    for d in sorted(datagrams.values(), key=lambda d: d["frame"]):
+        whole, expected = bytearray(), 0
+        for off, body in sorted(d["parts"]):
+            if off != expected:
+                gaps += 1
+            whole += body
+            expected = off + len(body)
+        data = bytes(whole[8:])  # tolta l'intestazione ICMP (tipo, codice, checksum, id, sequenza)
+        sizes.append(len(data))
+        if data and len(streams[d["src"]]) < MAX_BYTES:
+            streams[d["src"]] += data[:MAX_BYTES - len(streams[d["src"]])]
+            frames[d["src"]] += d["frames"][:3]
+    for who, direction in ((ip, "client"), (peer, "server")):
+        raw = bytes(streams[who])
+        if raw:
+            text = redact(readable(raw))
+            result["streams"].append({"direction": direction, "bytes": len(raw), "frames": frames[who][:20],
+                                      "indicators": indicators(raw), "text": text[:MAX_TEXT], "truncated": len(text) > MAX_TEXT})
+    names = {0: "echo reply", 8: "echo request", 3: "irraggiungibile", 11: "TTL scaduto", 5: "redirect"}
+    result["notes"].append(
+        f"{len(rows)} pacchetti ICMP in {len(datagrams)} datagrammi ({fragments} frammenti IP); tipi: "
+        + (", ".join(f"{names.get(t, t)} x{n}" for t, n in types.most_common(4)) or "nessuno leggibile")
+        + (f"; dati per datagramma: da {min(sizes)} a {max(sizes)} byte (un ping normale ne porta circa 32-56)" if sizes else ""))
+    if gaps:
+        result["notes"].append(f"{gaps} frammenti mancanti o fuori ordine: il testo può avere dei buchi.")
+    if not result["streams"]:
+        result["notes"].append("Gli ICMP non contengono dati oltre l'intestazione.")
+    result["notes"].append("«client» = dati inviati da " + ip + ", «server» = dati inviati da " + peer + ".")
+    return result
 
 
 def extract(db, pcap: Path, conn: dict) -> dict:
