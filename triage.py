@@ -60,6 +60,8 @@ def apply(result: dict, triage: dict, is_trusted=None, rule_for=None) -> dict:
         if own or not rule_for:
             return own
         rule = rule_for(f)
+        if rule and not rule.get("src") and f.get("severity") == "critica":
+            rule = None  # una regola «per tipo» scritta su problemi piccoli non nasconde i critici (es. la scansione da 60.000 porte)
         return {"status": rule["status"], "note": rule["note"], "rule": rule["id"], "ts": 0} if rule else None
 
     items = [{**f, "triage": entry(f), "trusted": bool(is_trusted and is_trusted(f.get("src")))}

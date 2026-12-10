@@ -13,9 +13,14 @@ FAILED = "conn_state IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
 PERIM = None  # State di settings.py se l'utente ha definito un perimetro (funzioni SQL is_mine/is_ext registrate dall'app)
 
 
+DEFAULT_SCAN_MIN = 100  # porte (o host) distinti sotto i quali una scansione non viene segnalata; regolabile in Perimetro
+SCAN_MIN = DEFAULT_SCAN_MIN
+
+
 def use_settings(state) -> None:
-    global PERIM
+    global PERIM, SCAN_MIN
     PERIM = state if state is not None and state.custom else None
+    SCAN_MIN = int((state.data.get("scan_min") if state is not None else None) or DEFAULT_SCAN_MIN)
 
 
 def external(col):
@@ -36,31 +41,75 @@ def finding(severity, category, title, meaning, action, row, table):
             "search": " ".join(x for x in (src, dst) if x) or (uids[0] if uids else "")}
 
 
+def uids_of(db, table: str) -> str:
+    """Zeek non scrive `uid` in tutti i log (weird/notice senza connessione, es. cattura Wi-Fi): senza colonna, nessun uid."""
+    has = db.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = ? AND column_name = 'uid'", [table]).fetchone()[0]
+    return "list(DISTINCT uid)[1:5]" if has else "[]::VARCHAR[]"
+
+
 def grouped(db, table, where, src=SRC, dst=DST, having="", count="count(*)"):
     cols = [x for x in (src, dst) if x]
     select = ", ".join((src or "NULL", dst or "NULL"))
     group = f"GROUP BY {', '.join(cols)}" if cols else ""
     return db.execute(
-        f"SELECT {select}, {count}, min(ts), max(ts), list(DISTINCT uid)[1:5] FROM {table} "
+        f"SELECT {select}, {count}, min(ts), max(ts), {uids_of(db, table)} FROM {table} "
         f"WHERE {where} {group} {'HAVING ' + having if having else ''} ORDER BY 3 DESC LIMIT 50").fetchall()
 
 
-def port_scan(db):
-    for r in grouped(db, "zeek_conn", FAILED, having=f"count(DISTINCT {PORT}) >= 20",
-                     count=f"count(DISTINCT {PORT})"):
-        yield finding("alta", "Ricognizione", f"Scansione di porte: {r[2]} porte provate",
-                      "Un host ha tentato molte porte diverse dello stesso bersaglio senza riuscire a connettersi.",
-                      "Verifica se è uno scanner autorizzato; in caso contrario isola la sorgente.", r, "zeek_conn")
+SEVERITIES = ["bassa", "media", "alta", "critica"]
 
 
-def host_scan(db):
-    rows = db.execute(f"SELECT {SRC}, NULL, count(DISTINCT {DST}), min(ts), max(ts), "
-                      f"list(DISTINCT uid)[1:5], {PORT} FROM zeek_conn WHERE {FAILED} AND proto <> 'icmp' "
-                      f"GROUP BY {SRC}, {PORT} HAVING count(DISTINCT {DST}) >= 20 ORDER BY 3 DESC LIMIT 50").fetchall()
-    for r in rows:
-        yield finding("alta", "Ricognizione", f"Scansione di rete sulla porta {r[6]}: {r[2]} host",
-                      "Un host ha cercato lo stesso servizio su molti indirizzi.",
-                      "Identifica la sorgente e controlla quali bersagli hanno risposto.", r[:6], "zeek_conn")
+def tier(value: float, cuts: tuple) -> int:
+    """0..3: quante soglie (crescenti) il valore raggiunge."""
+    return sum(value >= c for c in cuts)
+
+
+def scan_severity(ports: int, hosts: int, tries: int) -> str:
+    """Gravità di una scansione dalla più alta delle tre dimensioni: porte provate, host toccati, tentativi falliti.
+    Poche centinaia di porte su un solo host sono una scansione veloce; un centinaio di host o decine di migliaia di
+    tentativi sono già una ricognizione estesa."""
+    return SEVERITIES[max(tier(ports, (500, 1000, 10000)), tier(hosts, (50, 100, 1000)), tier(tries, (1000, 10000, 50000)))]
+
+
+def flood_severity(sources: int, packets: int, floor: int = 0) -> str:
+    """Raffiche di SYN: pesano sia le sorgenti distinte (da 5 media, da 12 alta, da 50 critica) sia il volume
+    (da 200 media, da 1000 alta, da 10000 critica). `floor` è la gravità minima (indice) per i casi già certi."""
+    return SEVERITIES[max(floor, tier(sources, (5, 12, 50)), tier(packets, (200, 1000, 10000)))]
+
+
+def scans(db):
+    """Un solo problema per ogni sorgente che scansiona (porte, rete o entrambe), con gravità proporzionale alla dimensione.
+    Si segnala solo da SCAN_MIN porte (o host) distinti in su."""
+    rows = db.execute(f"""
+        WITH f AS (SELECT {SRC} s, {DST} d, {PORT} p, ts, uid FROM zeek_conn WHERE {FAILED} AND proto <> 'icmp'),
+             pair AS (SELECT s, d, count(DISTINCT p) n FROM f GROUP BY 1, 2),
+             port AS (SELECT s, p, count(DISTINCT d) n FROM f GROUP BY 1, 2),
+             agg AS (SELECT s, count(DISTINCT d) hosts, count(DISTINCT p) ports, count(*) tries, min(ts) a, max(ts) b,
+                            list(DISTINCT uid)[1:5] uids FROM f GROUP BY 1)
+        SELECT agg.s, hosts, ports, tries, a, b, uids,
+               (SELECT max(n) FROM pair WHERE pair.s = agg.s) vert, (SELECT arg_max(d, n) FROM pair WHERE pair.s = agg.s) top_host,
+               (SELECT max(n) FROM port WHERE port.s = agg.s) horiz, (SELECT arg_max(p, n) FROM port WHERE port.s = agg.s) top_port
+        FROM agg WHERE (vert >= 20 OR horiz >= 20 OR (hosts >= 20 AND ports >= 50)) AND greatest(ports, hosts) >= ?
+        ORDER BY ports DESC, hosts DESC LIMIT 100""", [SCAN_MIN]).fetchall()
+    for src, hosts, ports, tries, a, b, uids, vert, top_host, horiz, top_port in rows:
+        if (vert >= 20 and horiz >= 20) or (hosts >= 20 and ports >= 50):  # molte porte su molti host: scansione a tappeto
+            title = f"Scansione di porte: {ports} porte su {hosts} host"
+            meaning = (f"Un host ha provato {ports} porte diverse su {hosts} bersagli ({tries} tentativi falliti): "
+                       "una scansione estesa di porte e di rete.")
+            row = (src, None, tries, a, b, uids)
+        elif vert >= 20:
+            title = f"Scansione di porte: {vert} porte provate su {hosts} host"
+            meaning = "Un host ha tentato molte porte diverse dello stesso bersaglio senza riuscire a connettersi."
+            row = (src, top_host, tries, a, b, uids)
+            if hosts > 1:
+                meaning += f" Ha provato anche altri {hosts - 1} host."
+        else:
+            title = f"Scansione di rete sulla porta {top_port}: {horiz} host"
+            meaning = f"Un host ha cercato lo stesso servizio su molti indirizzi ({hosts} host, {ports} porte, {tries} tentativi falliti)."
+            row = (src, None, tries, a, b, uids)
+        yield finding(scan_severity(ports, hosts, tries), "Ricognizione", title, meaning,
+                      "Verifica se è uno scanner autorizzato; in caso contrario isola la sorgente e controlla quali bersagli hanno risposto.",
+                      row, "zeek_conn")
 
 
 def ssh_bruteforce(db):
@@ -184,7 +233,7 @@ def nxdomain(db):
 
 
 def notices(db):
-    rows = db.execute("SELECT note, count(*), min(ts), max(ts), list(DISTINCT uid)[1:5], any_value(msg) "
+    rows = db.execute(f"SELECT note, count(*), min(ts), max(ts), {uids_of(db, 'zeek_notice')}, any_value(msg) "
                       "FROM zeek_notice GROUP BY note").fetchall()
     for note, count, first, last, uids, msg in rows:
         high = any(k in note for k in ("Password_Guessing", "Scan", "SQL_Injection", "Malware", "Intel"))
@@ -196,7 +245,7 @@ def notices(db):
 
 
 def weird(db):
-    rows = db.execute("SELECT name, count(*), min(ts), max(ts), list(DISTINCT uid)[1:5] "
+    rows = db.execute(f"SELECT name, count(*), min(ts), max(ts), {uids_of(db, 'zeek_weird')} "
                       "FROM zeek_weird GROUP BY name ORDER BY 2 DESC").fetchall()
     for name, count, first, last, uids in rows:
         f = finding("bassa", "Anomalie di protocollo", f"{name}: {count}",
@@ -206,7 +255,7 @@ def weird(db):
         yield f
 
 
-RULES = [("zeek_conn", port_scan), ("zeek_conn", host_scan), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
+RULES = [("zeek_conn", scans), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
          ("zeek_conn", large_upload), ("zeek_conn", beaconing), ("zeek_ssh", ssh_bruteforce),
          ("zeek_ftp", ftp_bruteforce), ("zeek_ftp", ftp_clear), ("zeek_http", http_clear),
          ("zeek_modbus", modbus_write), ("zeek_modbus", modbus_errors), ("zeek_dnp3", dnp3_control),
@@ -322,7 +371,7 @@ def syn_flood(db):
             f"FROM {PK} WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 GROUP BY 1, 2, 3 HAVING count(*) >= 100) "
             "SELECT dst_ip, dst_port, sum(c), max(srcs), min(a), max(b) FROM s GROUP BY 1, 2 "
             "HAVING sum(c) >= 1000 ORDER BY 3 DESC LIMIT 20").fetchall():
-        yield pfinding("alta", "Denial of service", f"Possibile SYN flood su {dst}:{port}: {n} SYN da {srcs} sorgenti",
+        yield pfinding(flood_severity(srcs, n, floor=2), "Denial of service", f"Possibile SYN flood su {dst}:{port}: {n} SYN da {srcs} sorgenti",
                        "Moltissime richieste di connessione in poco tempo verso lo stesso servizio.",
                        "Controlla lo stato del servizio e attiva SYN cookies o limiti sul firewall.",
                        (None, dst, n, a, b, []), ip=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
@@ -370,8 +419,7 @@ def syn_only(db):
                 WHERE n >= 0.9 * total ORDER BY n DESC LIMIT 20""").fetchall():
         if n >= 1000 and n / max(b - a, 1) >= 100:
             continue  # già coperto da syn_flood
-        sev = "alta" if srcs >= 10 else "media"
-        yield pfinding(sev, "Denial of service", f"Raffica di SYN senza handshake su {dst}:{port}: {n} SYN da {srcs} sorgenti",
+        yield pfinding(flood_severity(srcs, n), "Denial of service", f"Raffica di SYN senza handshake su {dst}:{port}: {n} SYN da {srcs} sorgenti",
                        f"{n} richieste di connessione su {total} pacchetti TCP verso lo stesso servizio, quasi nessuna risposta o "
                        "completamento: è lo schema di un SYN flood o di una scansione ripetuta.",
                        "Controlla il servizio e le sorgenti; valuta SYN cookies o limiti di frequenza sul firewall.",
@@ -418,6 +466,112 @@ def pick(items, n: int) -> list[dict]:
         level += 1
     return out
 
+# ---------- Wi-Fi (802.11): tabella `wifi` dell'indice dei pacchetti ----------
+WIFI = "pk.wifi"
+NETWORK = "kind IN ('beacon', 'probe_resp')"
+
+
+def wfinding(severity, category, title, meaning, action, n, a, b, search, **flt):
+    f = pfinding(severity, category, title, meaning, action, (None, None, n, a, b, []), **flt)
+    f["search"] = search
+    return f
+
+
+def wifi_security(db):
+    """Reti annunciate (beacon/probe response) con cifratura debole o assente."""
+    for bssid, ssid, sec, ciphers, group, wps, n, a, b in db.execute(
+            f"SELECT bssid, any_value(ssid), any_value(security), any_value(ciphers), any_value(group_cipher), max(wps), "
+            f"count(*), min(ts), max(ts) FROM {WIFI} WHERE {NETWORK} GROUP BY bssid ORDER BY 7 DESC LIMIT 100").fetchall():
+        name = f"«{ssid}»" if ssid else "(SSID nascosto)"
+        where = f"Rete Wi-Fi {name} ({bssid})"
+        kw = dict(mac=bssid)
+        if sec == "aperta":
+            yield wfinding("media", "Wi-Fi", f"{where}: rete aperta, senza cifratura",
+                           "L'access point non richiede cifratura: chiunque nel raggio può leggere il traffico non protetto e collegarsi.",
+                           "Verifica se la rete è autorizzata (ospiti?) e abilita WPA2/WPA3; in caso contrario può essere un access point abusivo.",
+                           n, a, b, f"{ssid} {bssid}", **kw)
+        elif sec and sec.startswith("WEP"):
+            yield wfinding("alta", "Wi-Fi", f"{where}: cifratura WEP",
+                           "WEP è rotto da anni: la chiave si ricava in pochi minuti dai pacchetti catturati.",
+                           "Sostituisci con WPA2/WPA3 e considera compromessa la chiave in uso.", n, a, b, f"{ssid} {bssid}", **kw)
+        elif sec == "WPA":
+            yield wfinding("media", "Wi-Fi", f"{where}: solo WPA di prima generazione",
+                           "La rete annuncia solo WPA (non WPA2), che usa TKIP, un cifrario deprecato e attaccabile.",
+                           "Passa a WPA2-AES o WPA3.", n, a, b, f"{ssid} {bssid}", **kw)
+        elif "TKIP" in (ciphers or "") or group == "TKIP":
+            only = ciphers == "TKIP"
+            yield wfinding("alta" if only else "media", "Wi-Fi", f"{where}: cifratura TKIP ({'solo TKIP' if only else 'modalità mista'})",
+                           "TKIP è deprecato e ha vulnerabilità note (attacchi di tipo Beck-Tews, iniezione di pacchetti)."
+                           + (" Il cifrario di gruppo è TKIP: i client AES-only dovrebbero comunque ricadere su TKIP per il traffico broadcast." if group == "TKIP" else "")
+                           + f" Cifrari: {ciphers or '-'}, gruppo: {group or '-'}.",
+                           "Imposta WPA2 con solo AES (CCMP) o WPA3 e disattiva TKIP sull'access point.", n, a, b, f"{ssid} {bssid} TKIP", **kw)
+        if wps:
+            yield wfinding("bassa", "Wi-Fi", f"{where}: WPS attivo",
+                           "WPS con PIN è attaccabile con forza bruta (Reaver/Pixie Dust) e rivela la chiave della rete.",
+                           "Disattiva WPS sull'access point.", n, a, b, f"{ssid} {bssid} WPS", **kw)
+
+
+def wifi_deauth(db):
+    """Raffiche di deautenticazione/disassociazione: espulsione dei client, tipica di attacchi per catturare l'handshake."""
+    for sa, da, bssid, n, a, b, reasons in db.execute(
+            f"SELECT sa, da, bssid, count(*), min(ts), max(ts), list(DISTINCT reason) FROM {WIFI} "
+            "WHERE kind IN ('deauth', 'disassoc') GROUP BY sa, da, bssid HAVING count(*) >= 15 ORDER BY 4 DESC LIMIT 50").fetchall():
+        broadcast = da == "ff:ff:ff:ff:ff:ff"
+        yield wfinding("alta", "Denial of service", f"Possibile attacco di deautenticazione Wi-Fi: {n} frame ({bssid})",
+                       f"{sa} ha mandato {n} frame di deautenticazione/disassociazione a {'tutti i client' if broadcast else da}. "
+                       "Sono frame non protetti: chi li falsifica espelle i client dalla rete (disservizio) o li costringe a riconnettersi "
+                       f"per catturare l'handshake WPA. Codici motivo: {', '.join(str(r) for r in reasons if r is not None) or '-'}.",
+                       "Controlla se dopo la raffica compaiono frame EAPOL (handshake) e abilita PMF (802.11w) sull'access point.",
+                       n, a, b, f"{sa} {da} {bssid} deauth", mac=sa, mac_peer=da)
+
+
+def wifi_eviltwin(db):
+    """Stesso SSID annunciato con sicurezza diversa da BSSID diversi: access point clonato (evil twin)."""
+    for ssid, n, a, b, macs, secs in db.execute(
+            f"SELECT ssid, count(*), min(ts), max(ts), list(DISTINCT bssid), list(DISTINCT security) FROM {WIFI} "
+            f"WHERE {NETWORK} AND ssid <> '' GROUP BY ssid HAVING count(DISTINCT security) > 1 AND count(DISTINCT bssid) > 1 "
+            "ORDER BY 2 DESC LIMIT 30").fetchall():
+        yield wfinding("media", "Wi-Fi", f"SSID «{ssid}» annunciato con sicurezza diversa da più access point",
+                       f"Lo stesso nome di rete compare con {len(macs)} BSSID e configurazioni diverse ({', '.join(secs)}): "
+                       "può essere un access point clonato (evil twin) che attira i client.",
+                       "Confronta i BSSID con quelli autorizzati e individua fisicamente l'access point sospetto.",
+                       n, a, b, f"{ssid} " + " ".join(macs), mac=macs[0])
+
+
+def wifi_karma(db):
+    """Un access point che risponde a molti SSID diversi (Karma/MANA)."""
+    for bssid, ssids, n, a, b in db.execute(
+            f"SELECT bssid, count(DISTINCT ssid), count(*), min(ts), max(ts) FROM {WIFI} WHERE kind = 'probe_resp' AND ssid <> '' "
+            "GROUP BY bssid HAVING count(DISTINCT ssid) >= 5 ORDER BY 2 DESC LIMIT 30").fetchall():
+        yield wfinding("media", "Wi-Fi", f"Un access point risponde a {ssids} SSID diversi ({bssid})",
+                       "Un access point normale annuncia pochi nomi di rete: rispondere a molti SSID diversi è il comportamento di un attacco "
+                       "Karma/MANA, che si finge qualsiasi rete cercata dai client.",
+                       "Verifica il dispositivo con quel BSSID e se i client vi si sono associati.", n, a, b, f"{bssid} karma", mac=bssid)
+
+
+def wifi_handshake(db):
+    """Scambi EAPOL: l'handshake WPA a 4 vie permette un attacco a dizionario offline sulla chiave PSK."""
+    for bssid, n, a, b in db.execute(
+            f"SELECT bssid, count(*), min(ts), max(ts) FROM {WIFI} WHERE kind = 'eapol' GROUP BY bssid HAVING count(*) >= 4 "
+            "ORDER BY 2 DESC LIMIT 30").fetchall():
+        yield wfinding("media", "Wi-Fi", f"Handshake WPA catturato: {n} frame EAPOL ({bssid})",
+                       "Il pcap contiene lo scambio di chiavi WPA: con un dizionario (aircrack-ng, hashcat) si può provare a ricavare la password "
+                       "della rete (PSK) offline, senza altri contatti con l'access point.",
+                       "Se la cattura non è tua, trattala come sensibile; usa una passphrase lunga e casuale o WPA3.",
+                       n, a, b, f"{bssid} eapol handshake", mac=bssid)
+
+
+def wifi_wep_auth(db):
+    for bssid, n, a, b in db.execute(f"SELECT bssid, count(*), min(ts), max(ts) FROM {WIFI} WHERE kind = 'auth' "
+                                     "AND security LIKE 'WEP%' GROUP BY bssid ORDER BY 2 DESC LIMIT 30").fetchall():
+        yield wfinding("alta", "Wi-Fi", f"Autenticazione WEP a chiave condivisa ({bssid})",
+                       "L'autenticazione a chiave condivisa espone un flusso di chiave in chiaro e accelera la rottura di WEP.",
+                       "Sostituisci con WPA2/WPA3.", n, a, b, f"{bssid} wep", mac=bssid)
+
+
+WIFI_RULES = [wifi_security, wifi_deauth, wifi_eviltwin, wifi_karma, wifi_handshake, wifi_wep_auth]
+
+
 # Zeek in JSON omette i campi vuoti: se la colonna manca, nessuna riga ha quel valore.
 OPTIONAL = ("exception", "username", "user", "auth_success", "orig_bytes", "orig_ip_bytes", "mime_type",
             "rcode_name", "query", "reply_code", "fc_request", "func")
@@ -433,7 +587,8 @@ def detect(db, packets_path=None) -> dict:
             if "icmp_type" not in {r[0] for r in db.execute("DESCRIBE pk.packets").fetchall()}:
                 skipped.append("regole sui pacchetti: indice creato da una versione precedente, ricarica il PCAP")
             else:
-                for rule in PACKET_RULES:
+                has_wifi = db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'wifi'").fetchone()[0]
+                for rule in PACKET_RULES + (WIFI_RULES if has_wifi else []):
                     try:
                         items += list(rule(db))
                     except Exception as exc:

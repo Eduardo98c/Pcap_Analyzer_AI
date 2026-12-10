@@ -121,14 +121,22 @@ Per l'IA installa [LM Studio](https://lmstudio.ai/), carica un modello e avvia i
 
     ![Fascicolo](docs/img/11-fascicolo.png)
 
-    **Problemi non rilevati.** Se le regole non segnalano nulla (per esempio un tunnel ICMP), nella scheda Fascicolo trovi sempre il modulo *Segnala un problema non rilevato*: indichi i due host (e facoltativamente protocollo e porta), premi *Bozza automatica* (conteggi di pacchetti e byte, senza IA) o *Bozza con IA* (legge anche il payload), correggi il testo e salvi. Il problema compare come `M1`, `M2`… tra i Problemi, si valuta come gli altri ed entra nel fascicolo e nel report. Il payload si legge anche per le conversazioni **ICMP** (frammenti ricomposti) da *Leggi il payload*, o dai Pacchetti con *Payload della conversazione*.
+    **Problemi non rilevati.** Se le regole non segnalano nulla (per esempio un tunnel ICMP), nella scheda **Problemi** trovi in cima il riquadro *Segnala un problema non rilevato*: indichi i due host (e facoltativamente protocollo e porta), premi *Bozza automatica* (conteggi di pacchetti e byte, senza IA) o *Bozza con IA* (legge anche il payload), correggi il testo e salvi. Il problema compare come `M1`, `M2`… tra i Problemi, si valuta come gli altri ed entra nel fascicolo e nel report. Il payload si legge anche per le conversazioni **ICMP** (frammenti ricomposti) da *Leggi il payload*, o dai Pacchetti con *Payload della conversazione*.
+
+    Puoi segnalare anche traffico **senza indirizzi IP**: basta indicare uno o due **MAC** (interfacce di rete); la bozza usa i conteggi dei pacchetti, e dai Pacchetti puoi filtrare per MAC A/MAC B.
 
     ![Segnala un problema](docs/img/13-segnala-problema.png)
+
+12. **Wi-Fi (802.11):** le catture Wi-Fi (anche con radiotap) hanno una scheda **Wi-Fi** con le reti viste (SSID, BSSID, canale, sicurezza, cifrari, PMF, WPS) e nei Problemi, categoria Wi-Fi: reti aperte o WEP, cifratura **TKIP**, WPS attivo, access point che rispondono a molti SSID (Karma), SSID duplicati con sicurezza diversa (evil twin), raffiche di **deautenticazione** e **handshake WPA** catturati. I MAC sono usabili ovunque (filtri Pacchetti, problemi manuali). Zeek non analizza 802.11: queste regole usano l'indice dei pacchetti.
+
+    ![Wi-Fi](docs/img/14-wifi.png)
+
+13. **Comodità:** ciò che scrivi (modulo del problema, note, note di valutazione) resta anche se cambi scheda o ricarichi la pagina; tema chiaro/scuro automatico.
     ![Dossier host](docs/img/12-dossier-host.png)
 
     **Regole di valutazione di gruppo:** in un problema, «Salva come regola» applica stato e nota a tutti i problemi dello stesso tipo (o solo a una sorgente, o alla sua rete /24), anche nelle analisi future. Si gestiscono in *Perimetro*; la valutazione manuale su un singolo problema prevale. Il fascicolo (`caso.json`) è per analisi; le regole (`valutazioni.json`) sono globali e restano fuori dal repository.
 
-12. **Report:** PDF tecnico, oppure con IA dopo l'analisi IA. Include la tabella delle valutazioni, note dell'analista, il fascicolo (attori, ruoli, prove salvate) e l'elenco dei falsi positivi scartati.
+14. **Report:** PDF tecnico, oppure con IA dopo l'analisi IA. Include la tabella delle valutazioni, note dell'analista, il fascicolo (attori, ruoli, prove salvate) e l'elenco dei falsi positivi scartati.
 
 Le analisi restano salvate nella barra a sinistra; la ✕ elimina l'analisi e la copia del PCAP.
 

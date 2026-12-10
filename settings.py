@@ -159,11 +159,26 @@ def ext_sql(col: str) -> str:
     return f"coalesce({col} IN (SELECT ip FROM ipclass WHERE ext), false)"
 
 
+def _scan_min(value, strict=True) -> dict:
+    """Soglia minima (porte o host distinti) per segnalare una scansione; assente = valore predefinito dell'app."""
+    if value in (None, ""):
+        return {}
+    try:
+        n = int(value)
+        if not 20 <= n <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("La soglia delle scansioni deve essere un numero tra 20 e 65535")
+        return {}
+    return {"scan_min": n}
+
+
 def _read() -> dict:
     try:
         raw = json.loads(PATH.read_text(encoding="utf-8"))
         return {"perimeter": clean_entries(raw.get("perimeter", []), "name", "Perimetro"),
-                "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati")}
+                "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati"), **_scan_min(raw.get("scan_min"), strict=False)}
     except (OSError, ValueError, AttributeError):
         return {"perimeter": [], "trusted": []}
 
@@ -181,9 +196,10 @@ def state() -> State:
         return _cache["state"]
 
 
-def save(perimeter, trusted) -> State:
+def save(perimeter, trusted, scan_min="keep") -> State:
     data = {"perimeter": clean_entries(perimeter, "name", "Perimetro"),
-            "trusted": clean_entries(trusted, "note", "Host fidati")}
+            "trusted": clean_entries(trusted, "note", "Host fidati"),
+            **(_scan_min(scan_min) if scan_min != "keep" else _scan_min(state().data.get("scan_min"), strict=False))}
     fd, tmp = tempfile.mkstemp(dir=PATH.parent, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)

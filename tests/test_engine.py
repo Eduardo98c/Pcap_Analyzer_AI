@@ -33,8 +33,12 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
+        self.scan_default = findings.DEFAULT_SCAN_MIN
+        findings.DEFAULT_SCAN_MIN = findings.SCAN_MIN = 20  # i dati di prova hanno scansioni da 25 porte
 
     def tearDown(self):
+        findings.DEFAULT_SCAN_MIN = self.scan_default
+        findings.use_settings(None)
         self.tmp.cleanup()
 
     def tshark(self, path):
@@ -311,7 +315,7 @@ class Tests(unittest.TestCase):
             engine.load_zeek_logs(db, self.dir)
             found = findings.detect(db)
         self.assertEqual(found["skipped"], [])
-        self.assertEqual(found["counts"], {"critica": 1, "alta": 3, "media": 2, "bassa": 1}, found["items"])
+        self.assertEqual(found["counts"], {"critica": 1, "alta": 2, "media": 2, "bassa": 2}, found["items"])
         self.assertNotIn("segreto", str(ai.safe_rows(logs["ftp"])))
         return found
 
@@ -426,14 +430,14 @@ class Tests(unittest.TestCase):
             # fascicolo: ruoli calcolati, poi corretti a mano
             case = client.get(url + "/case").json()
             roles = {a["ip"]: a["role"] for a in case["actors"]}
-            self.assertEqual((roles["10.0.0.1"], roles["10.0.0.2"]), ("attaccante", "bersaglio"))
+            self.assertEqual((roles["10.0.0.1"], roles["10.0.0.2"]), ("sospetto", "bersaglio"))
             actor = next(a for a in case["actors"] if a["ip"] == "10.0.0.1")
             self.assertIn("Ricognizione", actor["phases"])
             self.assertTrue(any(s["key"] == "cronologia" for s in actor["steps"]))
             self.assertEqual(client.put(url + "/case/role", json={"ip": "10.0.0.1", "role": "boh"}, headers=head).status_code, 400)
             self.assertEqual(client.put(url + "/case/role", json={"ip": "10.0.0.1", "role": "sospetto", "note": "da capire"}, headers=head).status_code, 200)
             actor = next(a for a in client.get(url + "/case").json()["actors"] if a["ip"] == "10.0.0.1")
-            self.assertEqual((actor["role"], actor["auto_role"], actor["manual"], actor["note"]), ("sospetto", "attaccante", True, "da capire"))
+            self.assertEqual((actor["role"], actor["auto_role"], actor["manual"], actor["note"]), ("sospetto", "sospetto", True, "da capire"))
             # prove e passi
             ev = client.post(url + "/case/evidence", json={"kind": "ia", "title": "Scanner", "text": "10.0.0.1 scandisce 10.0.0.2", "ref": scan["id"]}, headers=head).json()
             self.assertEqual(set(ev["ips"]), {"10.0.0.1", "10.0.0.2"})
@@ -472,11 +476,11 @@ class Tests(unittest.TestCase):
             self.assertEqual(client.delete(url + f"/case/evidence/{ev['id']}", headers=head).status_code, 404)
             # regola di gruppo: tutta la rete 10.0.0.0/24 per le scansioni
             self.assertEqual(client.get("/api/rules").json()["rules"], [])
-            before = client.get(url + "/findings").json()["counts"]["alta"]
+            before = client.get(url + "/findings").json()["counts"]["bassa"]
             r = client.post(url + "/rule", json={"key": scan["key"], "scope": "rete", "status": "falso_positivo", "note": "scanner del reparto"}, headers=head).json()
             self.assertEqual(r["src"], "10.0.0.0/24")
             after = client.get(url + "/findings").json()
-            self.assertLess(after["counts"]["alta"], before)
+            self.assertLess(after["counts"]["bassa"], before)
             hit = next(f for f in after["items"] if f["key"] == scan["key"])
             self.assertEqual((hit["triage"]["status"], hit["triage"]["note"]), ("falso_positivo", "scanner del reparto"))
             self.assertTrue(hit["triage"]["rule"])
@@ -539,7 +543,7 @@ class Tests(unittest.TestCase):
         for i in range(12):
             for frag in fragment(IP(src="192.168.10.5", dst="192.168.10.1", id=100 + i) / ICMP(type=8, id=1, seq=i)
                                  / Raw(b"root; Password: hunter2 " + b"A" * 3000), fragsize=1480):
-                p = Ether() / frag
+                p = Ether(src="02:00:00:00:00:05", dst="02:00:00:00:00:01") / frag
                 p.time = 1700000000 + i
                 pkts.append(p)
         path = self.dir / "t.pcap"
@@ -610,10 +614,126 @@ class Tests(unittest.TestCase):
             self.assertEqual(client.delete(url + "/problems/M1", headers=head).status_code, 200)
             self.assertEqual(client.delete(url + "/problems/M1", headers=head).status_code, 404)
             self.assertEqual(client.get(url + "/findings").json()["counts"], before)
+            # traffico visto solo a livello 2 (interfacce/MAC, senza IP): pacchetti, bozza, problema manuale
+            macs = "?mac=02:00:00:00:00:05&mac_peer=02:00:00:00:00:01"
+            self.assertGreater(client.get(url + "/packets" + macs).json()["total"], 10)
+            self.assertEqual(client.get(url + "/packets?mac=zz").status_code, 400)
+            body = {"mac": "02:00:00:00:00:05", "mac_peer": "02:00:00:00:00:01"}
+            d2 = client.post(url + "/problem-draft", json=body, headers=head).json()
+            self.assertEqual((d2["source"], d2["draft"]["category"], d2["draft"]["src"]), ("regole", "Livello 2", ""))
+            self.assertGreater(d2["stats"]["packets"], 10)
+            self.assertEqual(client.post(url + "/problems", json={**d2["draft"], "filter": {"mac": "nope"}}, headers=head).status_code, 400)
+            m2 = client.post(url + "/problems", json=d2["draft"], headers=head).json()
+            self.assertEqual((m2["manual"], m2["src"], m2["packet_filter"]["mac"]), (True, None, "02:00:00:00:00:05"))
+            self.assertGreater(m2["count"], 10)
+            self.assertEqual(client.delete(url + f"/problems/{m2['id']}", headers=head).status_code, 200)
         finally:
             ai.call = real_call
             engine.run_zeek, app.DATA, settings.PATH = real_zeek, real_data, real_path
             settings._cache.clear()
+
+    def test_wifi_80211_networks_deauth_and_mac_only_decode(self):
+        """Cattura 802.11 con radiotap: reti, TKIP/aperta, deautenticazioni, EAPOL, MAC e IP dei dati non cifrati."""
+        import struct
+        import duckdb
+        import findings
+        import reader
+        import wifi
+        from scapy.all import RadioTap, Dot11, Dot11Beacon, Dot11Elt, Dot11Deauth, LLC, SNAP, IP, ICMP, Raw
+        ap, sta = "f8:14:fe:4d:e6:f1", "c4:1c:ff:4f:3d:54"
+        rsn = struct.pack("<H", 1) + b"\x00\x0f\xac\x02" + struct.pack("<H", 2) + b"\x00\x0f\xac\x02\x00\x0f\xac\x04" \
+            + struct.pack("<H", 1) + b"\x00\x0f\xac\x02" + struct.pack("<H", 0)
+        pkts = [RadioTap() / Dot11(type=0, subtype=5, addr1=sta, addr2=ap, addr3=ap) / Dot11Beacon(cap=0x1c31)
+                / Dot11Elt(ID=0, info=b"HTB-Wireless") / Dot11Elt(ID=3, info=b"\x04") / Dot11Elt(ID=48, info=rsn),
+                RadioTap() / Dot11(type=0, subtype=8, addr1="ff:ff:ff:ff:ff:ff", addr2="de:ad:be:ef:00:01", addr3="de:ad:be:ef:00:01")
+                / Dot11Beacon(cap=0x0401) / Dot11Elt(ID=0, info=b"Open")]
+        pkts += [RadioTap() / Dot11(type=0, subtype=12, addr1=sta, addr2=ap, addr3=ap) / Dot11Deauth(reason=7) for _ in range(20)]
+        pkts += [RadioTap() / Dot11(type=2, subtype=0, FCfield=2, addr1=sta, addr2=ap, addr3=ap) / LLC() / SNAP(code=0x888e) / Raw(bytes(22))
+                 for _ in range(4)]
+        pkts.append(RadioTap() / Dot11(type=2, subtype=0, FCfield=2, addr1=sta, addr2=ap, addr3="aa:bb:cc:00:00:01")
+                    / LLC() / SNAP() / IP(src="10.0.0.1", dst="10.0.0.2") / ICMP())
+        for i, p in enumerate(pkts):
+            p.time = 1700000000 + i
+        path = self.dir / "w.pcap"
+        wrpcap(str(path), pkts, linktype=127)
+        rec = wifi.record(bytes(pkts[0]), 127)
+        self.assertEqual((rec["ssid"], rec["channel"], rec["security"], rec["ciphers"], rec["group_cipher"]),
+                         ("HTB-Wireless", 4, "WPA2-PSK", "CCMP,TKIP", "TKIP"))
+        self.assertEqual(reader.decode(bytes(pkts[2]), 127)[-2:], (ap, sta))          # solo livello 2: MAC, senza IP
+        self.assertEqual(reader.decode(bytes(pkts[-1]), 127)[:2], ("10.0.0.1", "10.0.0.2"))  # IP nei dati non cifrati
+        work = self.dir / "w"
+        work.mkdir()
+        info = {}
+        engine.build_index(path, work, info=info)
+        self.assertEqual(info["wifi_frames"], 26)
+        found = findings.detect(duckdb.connect(":memory:"), work / "packets.duckdb")
+        titles = [f["title"] for f in found["items"]]
+        self.assertEqual(found["skipped"], [])
+        self.assertTrue(any("TKIP" in x and "HTB-Wireless" in x for x in titles), titles)
+        self.assertTrue(any("rete aperta" in x for x in titles), titles)
+        self.assertTrue(any("deautenticazione" in x for x in titles), titles)
+        self.assertTrue(any("Handshake WPA" in x for x in titles), titles)
+        import ai as _ai
+        text = "Frame 1: Packet\n    IEEE 802.11\n        SSID: HTB\n" + "            x\n                bit\n0000  50 00 00\n"
+        digest = _ai.packet_digest(text)
+        self.assertIn("SSID: HTB", digest)
+        self.assertNotIn("0000  50", digest)
+        deauth = next(f for f in found["items"] if "deautenticazione" in f["title"])
+        self.assertEqual(deauth["packet_filter"], {"mac": ap, "mac_peer": sta})
+
+    def test_scans_are_grouped_per_source_with_scaled_severity(self):
+        import duckdb
+        import findings
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, conn_state VARCHAR)')
+        rows = [(i, f"A{h}{p}", "10.9.9.9", f"10.0.0.{h}", 1000 + p, "tcp", "S0") for h in range(1, 4) for p in range(1200) for i in [p]]
+        rows += [(i, f"B{i}", "10.8.8.8", "10.0.0.50", 2000 + i, "tcp", "REJ") for i in range(25)]
+        rows += [(i, f"C{i}", "10.7.7.7", f"10.0.1.{i}", 445, "tcp", "S0") for i in range(30)]
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        findings.use_settings(None)
+        findings.SCAN_MIN = 100
+        out = {f["src"]: f for f in findings.scans(db)}
+        self.assertNotIn("10.8.8.8", out)  # 25 porte: sotto la soglia di 100
+        self.assertNotIn("10.7.7.7", out)
+        findings.SCAN_MIN = 20
+        out = {f["src"]: f for f in findings.scans(db)}
+        self.assertEqual(sorted(out), ["10.7.7.7", "10.8.8.8", "10.9.9.9"])  # una voce per sorgente, non per bersaglio o porta
+        self.assertEqual((out["10.9.9.9"]["severity"], out["10.9.9.9"]["title"]), ("alta", "Scansione di porte: 1200 porte provate su 3 host"))
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?)",  # un host, una porta diversa per ogni bersaglio: 60.000 porte
+                       [(i, f"D{i}", "10.6.6.6", f"10.1.{i // 250}.{i % 250}", 1024 + i, "tcp", "S0") for i in range(3000)])
+        big = {f["src"]: f for f in findings.scans(db)}["10.6.6.6"]
+        self.assertEqual((big["severity"], big["title"]), ("critica", "Scansione di porte: 3000 porte su 3000 host"))
+        # dimensioni diverse, stessa scala: pochi host ma tante porte, tanti host con una sola porta, tentativi ripetuti
+        self.assertEqual([findings.scan_severity(*x) for x in [(25, 1, 25), (300, 1, 300), (600, 1, 600), (1, 101, 101), (1, 30, 30), (1, 101, 60000), (65535, 1, 65535)]],
+                         ["bassa", "bassa", "media", "alta", "bassa", "critica", "critica"])
+        self.assertEqual([findings.flood_severity(s, n) for s, n in [(2, 60), (5, 60), (11, 60), (12, 60), (60, 60), (1, 20000)]],
+                         ["bassa", "media", "media", "alta", "critica", "critica"])
+        self.assertEqual(findings.flood_severity(1, 1500, floor=2), "alta")
+        self.assertEqual((out["10.8.8.8"]["severity"], out["10.8.8.8"]["dst"]), ("bassa", "10.0.0.50"))
+        self.assertEqual((out["10.7.7.7"]["severity"], out["10.7.7.7"]["title"]), ("bassa", "Scansione di rete sulla porta 445: 30 host"))
+
+    def test_type_rule_does_not_hide_critical(self):
+        import triage
+        res = {"items": [{"key": "a", "severity": "bassa", "src": "1.1.1.1", "title": "Scansione di porte: 30 porte provate"},
+                         {"key": "b", "severity": "critica", "src": "1.1.1.1", "title": "Scansione di porte: 60000 porte provate"}],
+               "counts": {"critica": 1, "alta": 0, "media": 0, "bassa": 1}}
+        rule = {"id": "r", "status": "falso_positivo", "note": "", "src": ""}
+        out = triage.apply(res, {}, None, lambda f: rule)
+        by = {f["key"]: f for f in out["items"]}
+        self.assertEqual((by["a"]["triage"] or {}).get("status"), "falso_positivo")
+        self.assertIsNone(by["b"]["triage"])
+        self.assertEqual(out["counts"]["critica"], 1)
+
+    def test_weird_and_notice_without_uid_column(self):
+        import duckdb
+        import findings
+        db = duckdb.connect(":memory:")
+        db.execute("CREATE TABLE zeek_weird (ts DOUBLE, name VARCHAR)")
+        db.execute("INSERT INTO zeek_weird VALUES (1, 'dns_unmatched_msg'), (2, 'dns_unmatched_msg')")
+        db.execute("CREATE TABLE zeek_notice (ts DOUBLE, note VARCHAR, msg VARCHAR)")
+        db.execute("INSERT INTO zeek_notice VALUES (1, 'Scan::Port_Scan', 'x')")
+        self.assertEqual([f["title"] for f in findings.weird(db)], ["dns_unmatched_msg: 2"])
+        self.assertEqual(len(list(findings.notices(db))), 1)
 
     def test_charts_with_bytes(self):
         import json
@@ -781,7 +901,7 @@ class Tests(unittest.TestCase):
             found = client.get(url + "/findings").json()
             scan = next(f for f in found["items"] if f["title"].startswith("Scansione di porte"))
             self.assertEqual(len(scan["key"]), 12)
-            self.assertEqual(found["counts"]["alta"], 1)
+            self.assertEqual(found["counts"]["bassa"], 1)
             # senza header: rifiutato; stato non valido: 400; problema inesistente: 404
             body = {"status": "falso_positivo", "note": "Scanner interno autorizzato"}
             self.assertEqual(client.put(f"{url}/triage/{scan['key']}", json=body).status_code, 403)
@@ -799,7 +919,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(pdf.content[:4], b"%PDF")
             # cancellare la valutazione la ripristina
             client.put(f"{url}/triage/{scan['key']}", json={"status": "", "note": ""}, headers=head)
-            self.assertEqual(client.get(url + "/findings").json()["counts"]["alta"], 1)
+            self.assertEqual(client.get(url + "/findings").json()["counts"]["bassa"], 1)
             self.assertEqual(app.triage.load(app.DATA / job["id"]), {})
 
             # cronologia host: ordinata, filtri per tipo, paginazione, riepiloghi

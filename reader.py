@@ -1,7 +1,10 @@
 """Lettore pcap/pcapng: legge solo le intestazioni e ricorda dove sta ogni pacchetto."""
 import ipaddress
+import os
 import struct
 from functools import lru_cache
+
+import wifi
 
 COLUMNS = {"frame": "BIGINT", "ts": "DOUBLE", "length": "INTEGER", "src_ip": "VARCHAR",
            "dst_ip": "VARCHAR", "src_port": "INTEGER", "dst_port": "INTEGER",
@@ -34,16 +37,20 @@ def decode(data: bytes, linktype: int):
     arp_op, arp_sha, arp_spa, arp_tpa, eth_src, eth_dst); None dove non c'è. Per ARP src/dst sono
     mittente e destinatario. I MAC Ethernet ci sono solo con link-type Ethernet."""
     macs = (mac_text(data[6:12]), mac_text(data[0:6])) if linktype == 1 and len(data) >= 14 else (None, None)
-    empty = (None,) * 12 + macs
     try:
-        if linktype == 1:                      # Ethernet
+        if linktype in wifi.LINKTYPES:         # Wi-Fi 802.11 (anche con radiotap): MAC sempre, IP nei dati non cifrati
+            data, etype, pos, macs = wifi.l2(data, linktype)
+            if etype is None:
+                return (None,) * 12 + macs
+        elif linktype == 1:                    # Ethernet
             etype, pos = data[12] << 8 | data[13], 14
         elif linktype == 113:                  # Linux cooked
             etype, pos = data[14] << 8 | data[15], 16
         elif linktype in (12, 101, 228, 229):  # IP senza livello 2
             etype, pos = (0x86DD if data[0] >> 4 == 6 else 0x0800), 0
         else:
-            return empty
+            return (None,) * 12 + macs
+        empty = (None,) * 12 + macs
         while etype in (0x8100, 0x88A8, 0x9100):  # VLAN
             etype, pos = data[pos + 2] << 8 | data[pos + 3], pos + 4
         first_fragment = True
@@ -84,7 +91,7 @@ def decode(data: bytes, linktype: int):
                 flags = data[pos + 13]
         return src, dst, sport, dport, name, flags, itype, icode, None, None, None, None, *macs
     except IndexError:  # pacchetto troncato
-        return empty
+        return (None,) * 12 + macs
 
 
 def ip_payload(data: bytes, linktype: int):
@@ -188,13 +195,18 @@ def records(f):
     raise CaptureError("il file non è un pcap o pcapng")
 
 
-def write_index(pcap, tsv, progress=lambda fraction: None):
-    """Scrive l'indice in TSV. Ritorna (pacchetti, avviso)."""
+def write_index(pcap, tsv, progress=lambda fraction: None, wifi_tsv=None):
+    """Scrive l'indice in TSV (e, se richiesto, le righe Wi-Fi in wifi_tsv). Ritorna (pacchetti, avviso)."""
     size, count, warning = max(pcap.stat().st_size, 1), 0, ""
-    with pcap.open("rb", buffering=1 << 20) as f, tsv.open("w", newline="\n") as out:
+    with pcap.open("rb", buffering=1 << 20) as f, tsv.open("w", newline="\n") as out, \
+            (wifi_tsv.open("w", newline="\n") if wifi_tsv else open(os.devnull, "w")) as wout:
         try:
             for ts, length, offset, linktype, data in records(f):
                 count += 1
+                if wifi_tsv and linktype in wifi.LINKTYPES:
+                    rec = wifi.record(data, linktype)
+                    if rec:
+                        wout.write(wifi.tsv_line(count, ts, rec))
                 fields = decode(data, linktype)
                 out.write("\t".join("" if v is None else str(v) for v in (
                     count, f"{ts:.9f}", length, *fields, offset, len(data), linktype)) + "\n")

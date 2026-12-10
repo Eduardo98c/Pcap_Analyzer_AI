@@ -212,7 +212,7 @@ def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", de
 @app.get("/api/jobs/{job_id}/packets")
 def packets(job_id: str, ip: str = "", port: int | None = None, peer: str = "",
             sport: int | None = None, proto: str = "", start: float | None = None,
-            end: float | None = None, mac: str = "", page: int = 0):
+            end: float | None = None, mac: str = "", mac_peer: str = "", page: int = 0):
     """Con ip+peer filtra una conversazione nei due sensi; altrimenti filtri liberi."""
     try:
         ip, peer = (str(ipaddress.ip_address(v)) if v else "" for v in (ip.strip(), peer.strip()))
@@ -236,37 +236,61 @@ def packets(job_id: str, ip: str = "", port: int | None = None, peer: str = "",
         if port is not None:
             cond.append("(src_port = ? OR dst_port = ?)")
             params += [port, port]
-    if mac:
-        if not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", mac):
-            raise HTTPException(400, "MAC non valido")
-        cond.append("(eth_src = ? OR eth_dst = ?)")
-        params += [mac.lower()] * 2
+    if mac or mac_peer:
+        mac, mac_peer = valid_mac(mac), valid_mac(mac_peer)
+        if mac and mac_peer:  # conversazione tra due interfacce, nei due sensi
+            cond.append("((eth_src = ? AND eth_dst = ?) OR (eth_src = ? AND eth_dst = ?))")
+            params += [mac, mac_peer, mac_peer, mac]
+        else:
+            cond.append("(eth_src = ? OR eth_dst = ?)")
+            params += [mac or mac_peer] * 2
     for clause, value in (("transport = ?", proto), ("ts >= ?", start), ("ts <= ?", end)):
         if value not in (None, ""):
             cond.append(clause)
             params.append(value)
     where = "WHERE " + " AND ".join(cond) if cond else ""
     with database(job_id, "packets") as db:
-        if mac and "eth_src" not in {r[0] for r in db.execute("DESCRIBE packets").fetchall()}:
+        has_eth = "eth_src" in {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        if (mac or mac_peer) and not has_eth:
             raise HTTPException(409, "Indice creato da una versione precedente: ricarica il PCAP")
         total = db.execute(f"SELECT count(*) FROM packets {where}", params).fetchone()[0]
         data = rows(db.execute(
-            "SELECT frame, ts, length, src_ip, src_port, dst_ip, dst_port, transport, tcp_flags, icmp_type, arp_op "
+            "SELECT frame, ts, length, src_ip, src_port, dst_ip, dst_port, transport, tcp_flags, icmp_type, arp_op"
+            + (", eth_src, eth_dst " if has_eth else " ") +
             f"FROM packets {where} ORDER BY frame LIMIT {PAGE} OFFSET ?", params + [max(page, 0) * PAGE]))
     return {"rows": data, "total": total, "page_size": PAGE, "limit": FLOW_LIMIT}
 
 
-@app.get("/api/jobs/{job_id}/packets/{frame}")
-def packet_detail(job_id: str, frame: int):
-    """Estrae il singolo pacchetto per posizione e lo fa dissezionare a tshark."""
+@app.get("/api/jobs/{job_id}/wifi")
+def wifi_summary(job_id: str):
+    """Reti Wi-Fi viste nella cattura (beacon/probe response), eventi di deautenticazione/EAPOL e SSID cercati dai client."""
     with database(job_id, "packets") as db:
-        row = db.execute("SELECT ts, length, file_offset, caplen, linktype FROM packets "
-                         "WHERE frame = ?", [frame]).fetchone()
+        if not db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'wifi'").fetchone()[0]:
+            return {"networks": [], "events": {}, "probes": []}
+        nets = rows(db.execute(
+            "SELECT bssid, any_value(ssid) ssid, any_value(channel) channel, any_value(security) security, any_value(ciphers) ciphers, "
+            "any_value(group_cipher) group_cipher, any_value(akm) akm, max(pmf) pmf, max(wps) wps, count(*) frames, min(ts) first, max(ts) last "
+            "FROM wifi WHERE kind IN ('beacon', 'probe_resp') GROUP BY bssid ORDER BY frames DESC LIMIT 200"))
+        events = {k: n for k, n in db.execute("SELECT kind, count(*) FROM wifi GROUP BY kind").fetchall()}
+        probes = rows(db.execute("SELECT sa, list(DISTINCT ssid)[1:10] ssids, count(*) frames FROM wifi WHERE kind = 'probe_req' AND ssid <> '' "
+                                 "GROUP BY sa ORDER BY frames DESC LIMIT 30"))
+    return {"networks": nets, "events": events, "probes": probes}
+
+
+def packet_text(job_id: str, frame: int) -> tuple[str, dict]:
+    """Dissezione tshark di un singolo pacchetto e i suoi campi principali (indirizzi, protocollo, porte)."""
+    with database(job_id, "packets") as db:
+        cols = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        extra = ", eth_src, eth_dst" if "eth_src" in cols else ""
+        row = db.execute("SELECT ts, length, file_offset, caplen, linktype, src_ip, dst_ip, src_port, dst_port, transport"
+                         f"{extra} FROM packets WHERE frame = ?", [frame]).fetchone()
+        info_cols = ["ts", "length", "file_offset", "caplen", "linktype", "src_ip", "dst_ip", "src_port", "dst_port", "transport"] + (["eth_src", "eth_dst"] if extra else [])
     if not row:
         raise HTTPException(404, "Pacchetto non trovato")
+    info = dict(zip(info_cols, row))
     with tempfile.TemporaryDirectory() as tmp:
         mini = Path(tmp) / "one.pcap"
-        reader.write_subset(job_dir(job_id) / "capture.pcap", [row], mini)
+        reader.write_subset(job_dir(job_id) / "capture.pcap", [row[:5]], mini)
         try:
             res = subprocess.run([engine.find_tshark(), "-n", "-r", str(mini), "-V", "-x"],
                                  capture_output=True, timeout=30)
@@ -274,7 +298,25 @@ def packet_detail(job_id: str, frame: int):
             raise HTTPException(500, str(exc))
     if res.returncode:
         raise HTTPException(500, res.stderr.decode(errors="replace")[-500:])
-    return {"text": res.stdout.decode(errors="replace")}
+    return res.stdout.decode(errors="replace"), {k: info.get(k) for k in ("src_ip", "dst_ip", "src_port", "dst_port", "transport", "eth_src", "eth_dst")}
+
+
+@app.get("/api/jobs/{job_id}/packets/{frame}")
+def packet_detail(job_id: str, frame: int):
+    """Estrae il singolo pacchetto per posizione e lo fa dissezionare a tshark."""
+    text, info = packet_text(job_id, frame)
+    return {"text": text, "info": info}
+
+
+@app.post("/api/jobs/{job_id}/packets/{frame}/explain")
+def packet_explain(job_id: str, frame: int, request: Request, body: dict):
+    """Spiegazione con l'IA di un singolo pacchetto (anche Wi-Fi o senza IP), a partire dalla dissezione di tshark."""
+    require_header(request)
+    text, info = packet_text(job_id, frame)
+    try:
+        return {"answer": ai.explain_packet(frame, text, str(body.get("model", "")))}
+    except ai.AIError as exc:
+        raise HTTPException(503, str(exc))
 
 
 cache: dict[str, dict] = {}
@@ -495,7 +537,7 @@ def set_triage(job_id: str, key: str, request: Request, body: dict):
 @app.get("/api/settings")
 def get_settings():
     st = current_settings()
-    return {**st.data, "version": st.version, "custom": st.custom}
+    return {**st.data, "scan_min": findings.SCAN_MIN, "version": st.version, "custom": st.custom}
 
 
 @app.put("/api/settings")
@@ -504,13 +546,13 @@ def put_settings(request: Request, body: dict):
     require_header(request)
     try:
         with db_lock:
-            st = settings.save(body.get("perimeter", []), body.get("trusted", []))
+            st = settings.save(body.get("perimeter", []), body.get("trusted", []), body["scan_min"] if "scan_min" in body else "keep")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     findings.use_settings(st)
     cache.clear()
     memo.clear()
-    return {**st.data, "version": st.version, "custom": st.custom}
+    return {**st.data, "scan_min": findings.SCAN_MIN, "version": st.version, "custom": st.custom}
 
 
 @app.get("/api/jobs/{job_id}/directions")
@@ -666,6 +708,13 @@ def host_dossier(job_id: str, ip: str, with_payload: bool = False) -> dict:
                              (lambda ref: ai.compact(read_payload(job_id, ref), 700)) if with_payload else None)
 
 
+def valid_mac(text: str) -> str:
+    text = (text or "").strip().lower().replace("-", ":")
+    if text and not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", text):
+        raise HTTPException(400, "MAC non valido")
+    return text
+
+
 def valid_host(ip: str) -> str:
     try:
         return str(ipaddress.ip_address(ip.strip()))
@@ -702,6 +751,13 @@ def conversation_stats(job_id: str, flt: dict) -> dict:
     elif ip:
         cond.append("(src_ip = ? OR dst_ip = ?)")
         params += [ip, ip]
+    mac, mac2 = flt.get("mac"), flt.get("mac_peer")
+    if mac and mac2:
+        cond.append("((eth_src = ? AND eth_dst = ?) OR (eth_src = ? AND eth_dst = ?))")
+        params += [mac, mac2, mac2, mac]
+    elif mac or mac2:
+        cond.append("(eth_src = ? OR eth_dst = ?)")
+        params += [mac or mac2] * 2
     if flt.get("proto"):
         cond.append("transport = ?")
         params.append(flt["proto"])
@@ -746,6 +802,26 @@ def problem_delete(job_id: str, mid: str, request: Request):
 def problem_draft(job_id: str, request: Request, body: dict):
     """Bozza di problema per una conversazione: con regole semplici, oppure con l'IA (ai=true). L'analista rivede e salva."""
     require_header(request)
+    mac, mac2 = valid_mac(str(body.get("mac", ""))), valid_mac(str(body.get("mac_peer", "")))
+    if (mac or mac2) and not (body.get("ip") or body.get("peer")):  # solo livello 2: interfacce, senza indirizzi IP
+        proto = str(body.get("proto") or "").lower()
+        if proto not in fascicolo.PROTOS:
+            raise HTTPException(400, "Protocollo non valido")
+        flt = {"mac": mac, "mac_peer": mac2, **({"proto": proto} if proto else {})}
+        flt = {k: v for k, v in flt.items() if v}
+        stats = conversation_stats(job_id, flt)
+        d = fascicolo.draft_l2(stats, mac, mac2, proto)
+        result = {"draft": d, "source": "regole", "stats": stats}
+        if body.get("ai"):
+            facts = json.dumps({"statistiche": stats, "mac_a": mac, "mac_b": mac2, "protocollo": proto or "qualsiasi"})
+            try:
+                proposed = ai.draft_problem(facts, mac or mac2, mac2 if mac else "", str(body.get("hint") or ""), str(body.get("model", "")))
+                proposed["filter"], proposed["src"], proposed["dst"], proposed["origin"] = d["filter"], "", "", "ia"
+                fascicolo.clean_problem(proposed)
+                result["draft"], result["source"] = proposed, "ia"
+            except (ai.AIError, ValueError) as exc:
+                result["ai_error"] = str(exc)
+        return result
     ip, peer, proto, port = flow_args(str(body.get("ip", "")), str(body.get("peer", "")), str(body.get("proto", "")), body.get("port"))
     if proto not in fascicolo.PROTOS:
         raise HTTPException(400, "Protocollo non valido")
@@ -1229,6 +1305,15 @@ def layer2(job_id: str, limit: int = 120):
 @app.get("/")
 def index():
     return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.middleware("http")
+async def no_cache_static(request: Request, call_next):
+    """JS e CSS si rivalidano a ogni caricamento: dopo un aggiornamento il browser non usa la versione vecchia."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")

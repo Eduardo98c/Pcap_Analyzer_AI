@@ -15,6 +15,7 @@ from pathlib import Path
 import duckdb
 
 import reader
+import wifi
 
 ZEEK_IMAGE = os.getenv("ZEEK_IMAGE", "zeek/zeek:latest")
 
@@ -166,12 +167,20 @@ def build_index(pcap: Path, work: Path, progress=lambda f: None, info: dict | No
     tmp.unlink(missing_ok=True)
     final.unlink(missing_ok=True)
     t0 = time.perf_counter()
-    count, warning = reader.write_index(pcap, tsv, progress)
+    wtsv = work / "wifi.tsv"
+    count, warning = reader.write_index(pcap, tsv, progress, wtsv)
     t1 = time.perf_counter()
     columns = ", ".join(f"'{n}': '{t}'" for n, t in reader.COLUMNS.items())
     with duckdb.connect(str(tmp)) as db:
         db.execute(f"CREATE TABLE packets AS SELECT * FROM read_csv(?, delim='\\t', header=false, "
                    f"quote='', escape='', auto_detect=false, columns={{{columns}}})", [str(tsv)])
+        if wtsv.stat().st_size:  # catture Wi-Fi: reti, deautenticazioni, EAPOL
+            wcols = ", ".join(f"'{n}': '{t}'" for n, t in wifi.COLUMNS.items())
+            db.execute(f"CREATE TABLE wifi AS SELECT * FROM read_csv(?, delim='\\t', header=false, "
+                       f"quote='', escape='', auto_detect=false, columns={{{wcols}}})", [str(wtsv)])
+            if info is not None:
+                info["wifi_frames"] = db.execute("SELECT count(*) FROM wifi").fetchone()[0]
+    wtsv.unlink(missing_ok=True)
     tmp.replace(final)
     tsv.unlink()
     if info is not None:

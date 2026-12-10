@@ -17,7 +17,7 @@ import findings as rules
 PHASES = ["Ricognizione", "Accesso", "Controllo e dati", "Impatto", "Altro"]
 CATEGORY_PHASE = {
     "Ricognizione": "Ricognizione", "Livello 2": "Ricognizione",
-    "Accessi": "Accesso", "Credenziali": "Accesso", "Protocolli insicuri": "Accesso",
+    "Accessi": "Accesso", "Wi-Fi": "Accesso", "Credenziali": "Accesso", "Protocolli insicuri": "Accesso",
     "Possibile C2": "Controllo e dati", "Esfiltrazione": "Controllo e dati", "DNS": "Controllo e dati", "File": "Controllo e dati",
     "Denial of service": "Impatto", "Industriale (OT)": "Impatto",
 }
@@ -42,6 +42,7 @@ NEXT_STEPS = {
     "File": [("file-hash", "Estrai il file e controllane l'hash prima di eseguirlo")],
     "Denial of service": [("dos-sorgente", "Verifica se la sorgente è reale o falsificata e se il servizio ha avuto disservizi")],
     "Industriale (OT)": [("ot-autorizzato", "Conferma con chi gestisce l'impianto se i comandi di scrittura sono autorizzati")],
+    "Wi-Fi": [("wifi-ap", "Controlla l'access point (cifratura, WPS, PMF) e se la rete è autorizzata; cerca client espulsi o handshake")],
     "Livello 2": [("l2-mac", "Confronta i MAC con l'inventario degli apparati")],
     "Anomalie": [("anom-ctx", "Valuta se l'anomalia si ripete o è un caso isolato")],
 }
@@ -153,7 +154,7 @@ def remember_qa(folder: Path, question: str, answer: str) -> None:
 
 # ---------- problemi segnalati dall'analista (a mano, con bozza automatica o con IA) ----------
 SEVERITIES = ("critica", "alta", "media", "bassa")
-CATEGORIES = ["Ricognizione", "Accessi", "Credenziali", "Protocolli insicuri", "Possibile C2", "Esfiltrazione", "DNS", "File",
+CATEGORIES = ["Ricognizione", "Accessi", "Wi-Fi", "Credenziali", "Protocolli insicuri", "Possibile C2", "Esfiltrazione", "DNS", "File",
               "Denial of service", "Industriale (OT)", "Livello 2", "Anomalie"]
 PROTOS = ("", "icmp", "tcp", "udp", "icmpv6", "arp")
 MAX_MANUAL = 100
@@ -186,6 +187,12 @@ def clean_problem(body: dict) -> dict:
             if not valid_ip(val):
                 raise ValueError("Filtro pacchetti: indirizzo non valido")
             pf[key] = valid_ip(val)
+    for key in ("mac", "mac_peer"):
+        val = str(flt.get(key) or "").strip().lower().replace("-", ":")
+        if val:
+            if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", val):
+                raise ValueError("Filtro pacchetti: MAC non valido (formato aa:bb:cc:dd:ee:ff)")
+            pf[key] = val
     proto = str(flt.get("proto") or "").lower()
     if proto not in PROTOS:
         raise ValueError("Filtro pacchetti: protocollo non valido")
@@ -241,7 +248,7 @@ def manual_items(folder: Path) -> list[dict]:
                     "action": m["action"] or "Verifica le prove collegate e decidi se confermarlo.",
                     "src": m["src"] or None, "dst": m["dst"] or None, "count": m.get("count") or 1,
                     "first": m.get("first"), "last": m.get("last"), "uids": [], "table": "packets" if flt else "zeek_conn",
-                    "search": " ".join(x for x in (m["src"], m["dst"]) if x), "key": key, "manual": True,
+                    "search": " ".join(x for x in (m["src"], m["dst"], flt.get("mac"), flt.get("mac_peer")) if x), "key": key, "manual": True,
                     "origin": m.get("origin", "analista"), "packet_filter": flt})
     return out
 
@@ -273,6 +280,16 @@ def draft(flow: list[dict], stats: dict, ip: str, peer: str, proto: str) -> dict
     action = "Esamina il contenuto della conversazione e confrontalo con il traffico atteso; conferma o scarta il problema dopo la verifica."
     return {"severity": severity, "category": category, "title": title, "meaning": meaning, "action": action,
             "src": ip, "dst": peer, "filter": {"ip": ip, "peer": peer, **({"proto": proto} if proto else {})}}
+
+
+def draft_l2(stats: dict, mac: str, mac2: str, proto: str) -> dict:
+    """Bozza per traffico visto solo a livello 2 (interfacce/MAC, senza indirizzi IP)."""
+    who = f"{mac} e {mac2}" if mac and mac2 else (mac or mac2)
+    sizes = f"{stats.get('packets', 0)} pacchetti, {stats.get('bytes', 0)} byte" if stats.get("packets") else "nessun pacchetto nell'indice"
+    return {"severity": "bassa", "category": "Livello 2", "title": f"Traffico da verificare per {'le interfacce' if mac and mac2 else 'l’interfaccia'} {who}",
+            "meaning": f"Traffico di {who} ({sizes}) segnalato dall'analista: non ha indirizzi IP, quindi lo si legge dai pacchetti.",
+            "action": "Apri i pacchetti, controlla protocollo e frequenza e verifica se i MAC sono attesi nella rete; conferma o scarta il problema.",
+            "src": "", "dst": "", "filter": {k: v for k, v in {"mac": mac, "mac_peer": mac2, "proto": proto}.items() if v}}
 
 
 def auto_role(att: float, sus: float, tgt: float) -> str:
