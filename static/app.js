@@ -78,6 +78,7 @@ async function sendChat(text, focus = "") {
 }
 
 const go = tab => { state.tab = tab; draw(); };
+const put = (url, body) => api(url, {method: "PUT", headers: {"x-pcap-analyzer": "1", "Content-Type": "application/json"}, body: JSON.stringify(body || {})});
 const post = (url, body) => api(url, {method: "POST", headers: {"x-pcap-analyzer": "1", "Content-Type": "application/json"}, body: JSON.stringify(body || {})});
 
 async function refreshList() {
@@ -375,7 +376,11 @@ function unknownCard() {
     + "Puoi copiare il rapporto e incollarlo in una chat."}), el("div", {className: "toolbar"}, run, copy, msg), result, table);
 }
 
-function industrialCard(rows, tables) {
+function industrialCard(all, tables) {
+  const rows = all.filter(r => r.detected + r.inferred > 0), tries = all.filter(r => r.detected + r.inferred === 0);
+  const scans = tries.length ? el("p", {className: "note", textContent: "Solo tentativi, senza dati scambiati (probabili scansioni, non protocolli in uso): "
+    + tries.map(r => `${r.name} ${num(r.attempts)} su porta ${r.port}`).join(" · ")}) : "";
+  if (!rows.length) return el("div", {className: "card"}, el("p", {textContent: "Nessun protocollo industriale riconosciuto o con dati scambiati in questa cattura."}), scans);
   const head = ["Protocollo", "Azioni", "Connessioni", "Byte", "Client", "Server", "Da Zeek", "Dedotte (con dati)", "Solo tentativi", "Visto dal / al (UTC)"];
   const body = rows.map(r => {
     const log = tables.find(t => r.key && t.startsWith("zeek_" + r.key));
@@ -391,7 +396,7 @@ function industrialCard(rows, tables) {
   return el("div", {className: "card"}, el("p", {className: "note", textContent: "Zeek riconosce il protocollo solo se vede un traffico valido. «Da Zeek»: connessioni classificate da Zeek. "
     + "«Dedotte»: connessioni con dati su una porta industriale che Zeek non ha classificato (un indizio, da controllare nei pacchetti). «Solo tentativi»: nessun dato scambiato "
     + "(scansioni, porte chiuse): non prova che il protocollo sia in uso."}),
-    el("div", {className: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...body))));
+    el("div", {className: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...body))), scans);
 }
 
 // ---------- Timeline interattiva (SVG, senza librerie): zoom a trascinamento, tooltip, serie a strati, problemi ----------
@@ -780,10 +785,15 @@ function savedModel() {
 
 async function assistant() {
   const id = state.job.id;
-  const [status, analysis] = await Promise.all([api("/api/ai" + savedModel()), api(`/api/jobs/${id}/ai`)]);
+  const [status, analysis, mode] = await Promise.all([api("/api/ai" + savedModel()), api(`/api/jobs/${id}/ai`), api("/api/ai/mode")]);
   const out = [el("div", {className: "card"},
     el("b", {className: status.online ? "pronto" : "errore", textContent: status.online ? `IA collegata: ${status.model}` : "IA non collegata (opzionale)"}),
     el("small", {textContent: status.online ? status.endpoint : `Avvia il server di LM Studio su ${status.endpoint} e riapri questa sezione.`}))];
+  const light = el("input", {type: "checkbox", id: "light", checked: mode.light});
+  light.onchange = async () => { try { await put("/api/ai/mode", {light: light.checked}); } catch (e) { alert(e.message); } draw(); };
+  out[0].append(el("div", {}, el("label", {htmlFor: "light", title: "Per PC senza scheda video o con modelli lenti"}, light, " Modalità leggera (PC senza GPU)"),
+    el("small", {textContent: mode.light ? ` attiva: prompt più corti, risposte brevi, meno passaggi, attesa fino a ${Math.round(mode.timeout / 60)} minuti per risposta. Usa un modello piccolo (es. granite-4.0-h-tiny o un 1-3B).`
+      : " prompt più corti, risposte brevi e attesa lunga: da attivare se l'IA va in errore o è troppo lenta."})));
   let picked = "";
   try { picked = localStorage.getItem("model") || ""; } catch {}
   const names = (status.models || []).map(m => m.id);

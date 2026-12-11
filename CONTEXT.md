@@ -412,3 +412,9 @@ Scelta: logica deterministica (niente IA per i fatti: i modelli da 4B ragionano 
 - Endpoint: `GET /api/ports/{proto}/{port}`, `POST /api/ports/update` (header `x-pcap-analyzer`), `POST /api/jobs/{id}/port-explain` {proto, port, model} → `ai.explain_port` con `diagnose.port_stats` (connessioni, con/senza dati, stati, sorgenti: nessun payload né IP verso l'IA, solo i principali IP sorgente). Scelta voluta: niente scraping di siti; registro ufficiale + link + IA locale.
 - UI: `portPanel`/`portButton` («Cosa è?» nelle righe della scheda industriale e nella tabella «Porte con dati senza servizio» della diagnostica).
 - (43b) Scheda industriale: colonna «Azioni» (Cosa è?, Connessioni, Log) subito dopo il protocollo, pulsanti impilati; intestazioni accorciate.
+
+### 44. Modalità leggera dell'IA (PC senza GPU)
+- `ai.LIGHT` (file `ai_mode.json` accanto all'app, oppure env `AI_LIGHT=1`; `ai.set_light()`), endpoint `GET/PUT /api/ai/mode` (PUT con header `x-pcap-analyzer`). UI: casella «Modalità leggera» nella scheda Assistente IA.
+- Effetti: timeout delle chiamate 1800 s invece di 300 (`call`), `max_tokens` ≤ 450 (`complete`), regola di sistema «massimo 120 parole» (`system()`), limiti di testo ridotti con `lite()` (`compact`, `packet_digest`, dossier, report con ~4 problemi invece di 12), chat con `scale` iniziale 0.4, al massimo 2 giri e 1 strumento per giro.
+- Per usare l'IA di un altro PC in rete: variabile `AI_ENDPOINT=http://IP:1234`.
+- (41f) Scheda «Protocolli industriali»: la tabella elenca solo i protocolli con connessioni riconosciute da Zeek o dedotte con dati; quelli con soli tentativi compaiono in una riga di nota («probabili scansioni»). Se non c'è nulla, messaggio esplicito.

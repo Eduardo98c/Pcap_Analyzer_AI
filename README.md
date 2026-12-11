@@ -256,3 +256,6 @@ Nel Riepilogo, «Traffico non riconosciuto → Esegui la diagnostica» mostra qu
 
 ## Cosa è questa porta?
 Nella scheda dei protocolli industriali e nella diagnostica del traffico non riconosciuto il pulsante **Cosa è?** mostra nome e descrizione della porta (elenco integrato, o registro IANA se lo scarichi con un clic), link di ricerca da aprire nel browser e una spiegazione dell'IA locale basata sui numeri della cattura. L'app non fa ricerche su internet da sola.
+
+## Modalità leggera dell'IA
+Su un PC senza scheda video: Assistente IA → «Modalità leggera». Prompt più corti, risposte brevi, meno passaggi e attesa fino a 30 minuti per risposta. Consigliati modelli piccoli (granite-4.0-h-tiny, 1-3B). In alternativa, usa l'IA di un altro PC con `AI_ENDPOINT=http://IP-DEL-PC:1234`.

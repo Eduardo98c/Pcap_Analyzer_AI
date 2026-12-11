@@ -576,6 +576,18 @@ def set_triage(job_id: str, key: str, request: Request, body: dict):
     return {"key": key, "triage": entry, "counts": get_findings(job_id)["counts"]}
 
 
+@app.get("/api/ai/mode")
+def ai_mode():
+    return {"light": ai.LIGHT, "timeout": ai.TIMEOUT_LIGHT if ai.LIGHT else ai.TIMEOUT}
+
+
+@app.put("/api/ai/mode")
+def ai_mode_set(request: Request, body: dict):
+    require_header(request)
+    ai.set_light(bool(body.get("light")))
+    return ai_mode()
+
+
 @app.get("/api/settings")
 def get_settings():
     st = current_settings()
