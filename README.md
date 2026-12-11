@@ -237,3 +237,22 @@ docs/img/     screenshot             CONTEXT.md   contesto tecnico completo
 ## Licenza
 
 Questo progetto è distribuito sotto la licenza Apache License 2.0.  Consulta il file [LICENSE](https://github.com/Eduardo98c/Pcap_Analyzer_AI/blob/main/LICENSE) per i dettagli completi.
+
+## Dossier per MAC e Wi-Fi
+Oltre agli IP, il dossier si apre anche per un indirizzo MAC o BSSID (dal Fascicolo, dai pacchetti o dall'assistente IA): traffico di livello 2, IP visti con quel MAC, MAC vicini, reti Wi-Fi annunciate, client, deautenticazioni/EAPOL e problemi collegati.
+
+## Altre novità recenti
+Liste e soglie del Perimetro salvate nel browser mentre si scrive; soglia minima delle scansioni configurabile con severità che tiene conto di porte, host e tentativi; analisi IA e aggiunta al fascicolo dal dettaglio del pacchetto; pulsante «Chiudi» sempre visibile e chiusura con clic esterno; file statici sempre ricaricati (niente cache vecchia).
+
+## Protocolli industriali e timeline interattiva
+- Il Riepilogo ha una scheda **Protocolli industriali** (Modbus, S7, EtherNet/IP, DNP3, BACnet, OPC UA, IEC 104 e altri): connessioni, byte, client/server e quante connessioni sono state riconosciute da Zeek o solo dedotte dalla porta. I grafici dei servizi mostrano numeri assoluti anche per le fette minuscole.
+- La **timeline** è interattiva: trascina per ingrandire, doppio clic per tornare, passa il mouse per i valori, dividi per servizio/protocollo/stato, scala logaritmica, filtro per host, e vedi i problemi sull'asse del tempo. Dall'intervallo scelto puoi aprire problemi, log Zeek e pacchetti dello stesso periodo.
+
+## Navigazione
+In alto compare il pulsante **← Indietro** (anche Alt+← o il tasto indietro del mouse/browser): torna alla schermata precedente con filtri, dossier aperto e posizione di scorrimento, senza dover riselezionare la sezione.
+
+## Diagnostica del traffico non riconosciuto
+Nel Riepilogo, «Traffico non riconosciuto → Esegui la diagnostica» mostra quanto del traffico senza servizio Zeek è solo scansione/tentativi e quanto ha dati veri, con porte, sorgenti e log di protocollo prodotti da Zeek. Il rapporto si copia con un clic.
+
+## Cosa è questa porta?
+Nella scheda dei protocolli industriali e nella diagnostica del traffico non riconosciuto il pulsante **Cosa è?** mostra nome e descrizione della porta (elenco integrato, o registro IANA se lo scarichi con un clic), link di ricerca da aprire nel browser e una spiegazione dell'IA locale basata sui numeri della cattura. L'app non fa ricerche su internet da sola.

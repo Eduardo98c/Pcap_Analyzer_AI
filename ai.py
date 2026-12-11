@@ -150,6 +150,18 @@ def explain_packet(frame: int, text: str, preferred: str = "") -> str:
         max_tokens=1500).get("content")) or "(nessuna risposta dal modello)"
 
 
+def explain_port(info: dict, stats: dict, preferred: str = "") -> str:
+    """Che cosa può essere il traffico su una porta: conoscenza locale + statistiche della cattura, senza payload."""
+    data = {"porta": f"{info['proto']}/{info['port']}", "nome_noto": info.get("name") or "nessuno", "descrizione": info.get("description") or "nessuna",
+            "fonte": info.get("source") or "nessuna", "cattura": stats}
+    return clean(complete(model(preferred), [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "Questa porta compare nella cattura. Dì in massimo 150 parole: a cosa serve di solito, quali software o dispositivi la usano, "
+         "se i numeri della cattura (stati, dati, sorgenti) sembrano uso normale, scansione o altro, e cosa controllare nei pacchetti. "
+         "Se la porta non ha un uso standard dillo chiaramente invece di indovinare.\n" + json.dumps(data, default=str)}],
+        max_tokens=1200).get("content")) or "(nessuna risposta dal modello)"
+
+
 def report(findings, evidence, progress=lambda done, total: None, preferred: str = "") -> dict:
     """Un problema per chiamata, poi la sintesi: adatto a modelli con contesto piccolo."""
     name = model(preferred)
@@ -201,9 +213,10 @@ TOOLS = [{"type": "function", "function": {
         "nome: " + ", ".join({**questions.INDEX, **questions.PK_INDEX}),
         "parameters": {"type": "object", "properties": {"nome": {"type": "string"}}, "required": ["nome"]}}},
     {"type": "function", "function": {
-        "name": "dossier_host", "description": "Dossier di un host: ruolo, problemi in ordine di tempo, chi ha "
-        "contattato, esito delle connessioni, payload e prove salvate. Usalo per 'cosa ha fatto l'host X'.",
-        "parameters": {"type": "object", "properties": {"ip": {"type": "string"}}, "required": ["ip"]}}},
+        "name": "dossier_host", "description": "Dossier di un host o di un dispositivo: ruolo, problemi in ordine di tempo, chi ha "
+        "contattato, esito delle connessioni, payload e prove salvate. Accetta un indirizzo IP oppure un MAC/BSSID "
+        "(aa:bb:cc:dd:ee:ff; per i MAC: traffico, IP visti, vicini, dati Wi-Fi). Usalo per 'cosa ha fatto X'.",
+        "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "IP o indirizzo MAC"}}, "required": ["ip"]}}},
     {"type": "function", "function": {
         "name": "leggi_payload", "description": "Contenuto dei pacchetti (payload) di un problema o di una sessione. "
         "I log Zeek non contengono payload: usa questo strumento.",
@@ -312,7 +325,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                "\n".join(f"{f['id']} [{f['severity']}] {f['title']} {f['src'] or ''} -> {f['dst'] or ''}"
                          for f in shown) +
                (("\n" + case_text[:int(len(case_text) * scale)]) if case_text else "") +
-               ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip): riassume ruolo, problemi in ordine di "
+               ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip o MAC): riassume ruolo, problemi in ordine di "
                 "tempo, contatti ed esito delle connessioni." if dossier else ""))
     messages = [{"role": "system", "content": context}, *history[-max(2, int(8 * scale)):]]
     # Se la domanda parla di payload e cita un ID, si allega subito: vale anche senza tool calling.
@@ -361,8 +374,9 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                     result = json.dumps(packets(args) or {"nessun_risultato": "nessun pacchetto con questi filtri"},
                                         default=str)[:int(4000 * scale)]
                 elif c["function"]["name"] == "dossier_host" and dossier:
-                    queries.append(f"dossier: {args.get('ip')}")
-                    result = dossier(str(args.get("ip", "")))[:int(3000 * scale)]
+                    ident = str(args.get("ip") or args.get("mac") or args.get("host") or "")
+                    queries.append(f"dossier: {ident}")
+                    result = dossier(ident)[:int(3000 * scale)]
                 elif c["function"]["name"] == "leggi_payload":
                     queries.append(f"payload: {args['riferimento']}")
                     result = compact(payload(args["riferimento"]), int(4000 * scale))

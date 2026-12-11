@@ -123,12 +123,58 @@ function menu() {
   const wifi = state.job?.index_info?.wifi_frames;
   $("#menu").replaceChildren(...MENU.flatMap(([group, tabs]) => [el("h4", {textContent: group}),
     ...tabs.filter(t => t !== "Wi-Fi" || wifi).map(t => el("button", {className: t === state.tab ? "active" : "",
-      onclick: () => { if (t === "Flussi") state.log = freshLog(); go(t); }},
+      onclick: () => { if (t === "Flussi") state.log = freshLog(); if (t === "Problemi") { state.only = ""; state.range = null; } go(t); }},
       el("span", {textContent: t}), el("span", {className: "count", textContent: t === "Problemi" && total != null ? total : t === "Wi-Fi" ? num(wifi) : ""})))]));
 }
 
+// ---------- Cronologia di navigazione: «Indietro» (pulsante, Alt+←, tasto indietro del mouse o del browser) ----------
+const nav = {stack: [], cur: null, job: null, restoring: false};
+const NAV_KEYS = ["tab", "log", "pk", "filter", "status", "caseIp", "host", "net", "only", "range"];
+function navSig() {
+  const t = state.tab, base = [t, state.caseIp, state.only, state.range];
+  if (t === "Problemi") base.push(state.filter, state.status);
+  if (t === "Flussi" || t === "Log Zeek") { const l = state.log; base.push(l.table, l.q, l.start, l.end, l.dir); }
+  if (t === "Pacchetti") { const {page, ...rest} = state.pk; base.push(rest); }
+  if (t === "Host") base.push(state.host.ip);
+  if (t === "Rete") base.push(state.net.host, state.net.problems);
+  return JSON.stringify(base);
+}
+const navSnap = () => ({...JSON.parse(JSON.stringify(Object.fromEntries(NAV_KEYS.map(k => [k, state[k]])))), scroll: $("main")?.scrollTop || 0});
+function navTrack() {
+  if (nav.job !== state.job?.id) { Object.assign(nav, {stack: [], cur: null, job: state.job?.id}); }
+  if (!nav.restoring) {
+    const sig = navSig();
+    if (nav.cur && nav.cur.sig !== sig) {
+      nav.stack.push(nav.cur.snap);
+      if (nav.stack.length > 60) nav.stack.shift();
+      try { history.pushState({nav: nav.stack.length}, ""); } catch {}
+    }
+    if (!nav.cur || nav.cur.sig !== sig) nav.cur = {sig, snap: navSnap()};
+    else nav.cur.snap = navSnap();
+  }
+  const back = $("#back");
+  if (back) back.hidden = !nav.stack.length;
+}
+async function navBack() {
+  const snap = nav.stack.pop();
+  if (!snap) return;
+  nav.restoring = true;
+  const {scroll, ...fields} = snap;
+  Object.assign(state, fields);
+  nav.cur = {sig: navSig(), snap};
+  try { await draw(); } finally { nav.restoring = false; }
+  $("main").scrollTop = scroll || 0;
+  $("#back").hidden = !nav.stack.length;
+}
+$("#back").onclick = () => (history.state?.nav ? history.back() : navBack());
+window.addEventListener("popstate", () => { if (nav.stack.length) navBack(); });
+window.addEventListener("keydown", ev => {
+  if (ev.altKey && ev.key === "ArrowLeft" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")) { ev.preventDefault(); history.back(); }
+});
+
 async function draw() {
   const ticket = ++state.render;
+  if (state.job) navTrack();
   menu();
   const need = state.tab === "Perimetro" ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi"].includes(state.tab) ? state.job.index : state.job.zeek;
   if (need !== "pronto") return $("#view").replaceChildren(el("p", {textContent: need === "errore" ? "Questa fase è fallita: vedi gli avvisi." : "Analisi in corso: la sezione compare appena pronta."}));
@@ -251,7 +297,9 @@ function donut(items, fmt = num) {
   return el("div", {className: "donutbox"}, ring, el("div", {style: "flex:1;min-width:150px"}, ...items.map((i, k) => {
     const dot = el("i", {className: "dot"});
     dot.style.background = COLORS[k % 8];
-    return el("div", {className: "legend"}, dot, el("span", {textContent: i.label}), el("span", {textContent: `${(100 * i.value / total).toFixed(1)}%`}));
+    const pct = 100 * i.value / total;
+    return el("div", {className: "legend", title: `${i.label}: ${fmt(i.value)}`}, dot, el("span", {textContent: i.label}),
+      el("span", {textContent: `${fmt(i.value)} · ${pct >= 0.1 ? pct.toFixed(1) : i.value > 0 ? "<0.1" : "0"}%`}));
   })));
 }
 
@@ -264,38 +312,234 @@ function columns(items) {
   }));
 }
 
-function timelineCard(tl, items) {
-  const card = el("div", {className: "card"}), view = el("div");
-  const step = Math.max((tl.end - tl.start) / 60, 1);
-  const marks = Array.from({length: 60}, () => ({sev: 4, titles: []}));
-  for (const f of items) {
-    const first = f.first, last = f.last ?? f.first;
-    if (first == null || last < tl.start || first > tl.end + step) continue;
-    for (let i = clamp(Math.floor((first - tl.start) / step), 0, 59); i <= clamp(Math.floor((last - tl.start) / step), 0, 59); i++) {
-      marks[i].sev = Math.min(marks[i].sev, SEV.indexOf(f.severity));
-      if (marks[i].titles.length < 3) marks[i].titles.push(`${f.id} ${f.title}`);
-    }
-  }
-  let mode = tl.bytes ? "bytes" : "values";
-  const paint = () => {
-    const values = tl[mode], max = Math.max(...values, 1);
-    const bars = el("div", {className: "timeline"}, ...values.map((v, i) => {
-      const b = el("i", {title: `${when(tl.start + i * step)} · ${mode === "bytes" ? human(v) : num(v)}`});
-      b.style.height = `${100 * v / max}%`;
-      return b;
-    }));
-    const strip = el("div", {className: "markers"}, ...marks.map(m => {
-      const c = el("i", {title: m.titles.join("\n")});
-      if (m.sev < 4) c.style.background = SEVCOL[SEV[m.sev]];
-      return c;
-    }));
-    const toggle = tl.bytes ? el("div", {className: "toolbar"}, btn("Connessioni", () => { mode = "values"; paint(); }, mode === "values" ? "primary" : ""),
-      btn("Byte", () => { mode = "bytes"; paint(); }, mode === "bytes" ? "primary" : "")) : "";
-    view.replaceChildren(toggle, bars, strip, el("small", {textContent: `${when(tl.start)} → ${when(tl.end)} UTC · sotto le barre: periodi con problemi (colore = gravità peggiore)`}));
+// «Cosa è questa porta?»: nome e descrizione (elenco integrato/IANA), link di ricerca e spiegazione dell'IA locale con i dati della cattura.
+function portPanel(proto, port) {
+  const box = el("div", {className: "portpanel"}, el("small", {textContent: "Cerco…"}));
+  const answer = el("div", {className: "pre", hidden: true}), msg = el("small", {});
+  api(`/api/ports/${proto}/${port}`).then(info => {
+    const ask = btn("Spiega con l'IA (usa i dati di questa cattura)", async () => {
+      ask.disabled = true; answer.hidden = false; answer.textContent = "L'IA sta ragionando…";
+      try { answer.textContent = (await post(`/api/jobs/${state.job.id}/port-explain`, {proto, port, model: savedModelName()})).answer; }
+      catch (e) { answer.textContent = e.message; }
+      ask.disabled = false;
+    }, "primary");
+    const upd = btn("Scarica l'elenco ufficiale IANA", async () => {
+      upd.disabled = true; msg.textContent = "Scarico da iana.org…";
+      try { const r = await post("/api/ports/update", {}); msg.textContent = `Caricate ${num(r.ports)} porte: riapri questo pannello.`; }
+      catch (e) { msg.textContent = e.message; }
+      upd.disabled = false;
+    });
+    box.replaceChildren(
+      el("p", {}, el("b", {textContent: `${proto}/${port}`}), info.name ? ` · ${info.name}` : " · nessun nome noto", el("br"),
+        el("span", {textContent: info.description || "Non è nell'elenco integrato."}), info.source ? el("small", {textContent: ` (fonte: ${info.source})`}) : ""),
+      el("div", {className: "toolbar"}, ask, ...info.links.map(l => el("a", {className: "btn", href: l.url, target: "_blank", rel: "noopener noreferrer", textContent: l.label + " ↗"})),
+        ...(info.iana_loaded ? [] : [upd]), msg), answer,
+      el("small", {textContent: "I link si aprono nel browser: l'app non invia nulla a internet da sola. L'IA usa solo il modello locale."}));
+  }).catch(e => { box.textContent = e.message; });
+  return box;
+}
+
+// Pulsante che apre/chiude sotto una riga di tabella il pannello della porta.
+function portButton(proto, port, columns) {
+  const b = btn("Cosa è?", () => {
+    const row = b.closest("tr"), next = row.nextElementSibling;
+    if (next?.classList.contains("portrow")) { next.remove(); return; }
+    row.after(el("tr", {className: "portrow"}, el("td", {colSpan: columns}, portPanel(proto, port))));
+  });
+  return b;
+}
+
+function unknownCard() {
+  const result = el("pre", {className: "pre", hidden: true}), msg = el("small", {}), table = el("div", {});
+  const run = btn("Esegui la diagnostica", async () => {
+    run.disabled = true; msg.textContent = "Analizzo le connessioni…";
+    try {
+      const r = await api(`/api/jobs/${state.job.id}/unknown`);
+      result.textContent = r.text; result.hidden = false; msg.textContent = "";
+      copy.hidden = false;
+      const rows = r.data.ports_data.filter(x => x.proto === "tcp" || x.proto === "udp");
+      table.replaceChildren(...(rows.length ? [el("h4", {textContent: "Porte con dati senza servizio: clicca «Cosa è?»"}), el("div", {className: "scroll"}, el("table", {},
+        el("thead", {}, el("tr", {}, ...["Porta", "Nome noto", "Connessioni", "Byte", "Sorgenti", ""].map(t => el("th", {textContent: t})))),
+        el("tbody", {}, ...rows.map(x => el("tr", {}, el("td", {textContent: `${x.proto}/${x.port}`}), el("td", {textContent: x.name || "—"}), el("td", {textContent: num(x.conns)}),
+          el("td", {textContent: human(x.bytes)}), el("td", {textContent: num(x.sources)}), el("td", {}, portButton(x.proto, x.port, 6)))))))] : []));
+    } catch (e) { msg.textContent = e.message; }
+    run.disabled = false;
+  }, "primary");
+  const copy = btn("Copia il rapporto", async () => {
+    try { await navigator.clipboard.writeText(result.textContent); msg.textContent = "Copiato"; }
+    catch { const range = document.createRange(); range.selectNodeContents(result); getSelection().removeAllRanges(); getSelection().addRange(range); msg.textContent = "Selezionato: premi Ctrl+C"; }
+  });
+  copy.hidden = true;
+  return el("div", {className: "card"}, el("p", {className: "note", textContent: "Mostra di che cosa è fatto il traffico senza servizio riconosciuto da Zeek: "
+    + "quanto sono semplici tentativi/scansioni, quali porte hanno dati, quali sorgenti lo producono e quali log di protocollo Zeek ha creato. "
+    + "Puoi copiare il rapporto e incollarlo in una chat."}), el("div", {className: "toolbar"}, run, copy, msg), result, table);
+}
+
+function industrialCard(rows, tables) {
+  const head = ["Protocollo", "Azioni", "Connessioni", "Byte", "Client", "Server", "Da Zeek", "Dedotte (con dati)", "Solo tentativi", "Visto dal / al (UTC)"];
+  const body = rows.map(r => {
+    const log = tables.find(t => r.key && t.startsWith("zeek_" + r.key));
+    const q = r.detected ? r.key : String(r.port);
+    return el("tr", {}, el("td", {}, el("b", {textContent: r.name})),
+      el("td", {}, el("div", {className: "actions"}, portButton("tcp", r.port, head.length),
+        btn("Connessioni", () => { state.log = Object.assign(freshLog("zeek_conn", q)); go("Flussi"); }),
+        ...(log ? [btn(`Log ${log.slice(5)}`, () => { state.log = freshLog(log); go("Log Zeek"); })] : []))),
+      el("td", {textContent: num(r.conns)}), el("td", {textContent: human(r.bytes)}), el("td", {textContent: num(r.clients)}), el("td", {textContent: num(r.servers)}),
+      el("td", {textContent: num(r.detected)}), el("td", {textContent: num(r.inferred)}), el("td", {textContent: num(r.attempts)}),
+      el("td", {textContent: `${when(r.first)} → ${when(r.last)}`}));
+  });
+  return el("div", {className: "card"}, el("p", {className: "note", textContent: "Zeek riconosce il protocollo solo se vede un traffico valido. «Da Zeek»: connessioni classificate da Zeek. "
+    + "«Dedotte»: connessioni con dati su una porta industriale che Zeek non ha classificato (un indizio, da controllare nei pacchetti). «Solo tentativi»: nessun dato scambiato "
+    + "(scansioni, porte chiuse): non prova che il protocollo sia in uso."}),
+    el("div", {className: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...body))));
+}
+
+// ---------- Timeline interattiva (SVG, senza librerie): zoom a trascinamento, tooltip, serie a strati, problemi ----------
+const TL = {start: null, end: null, metric: "conns", split: "none", log: false, host: "", hidden: new Set()};
+const tlShort = (ts, span) => {
+  const d = new Date(ts * 1000).toISOString();
+  return span > 2 * 86400 ? d.slice(5, 16).replace("T", " ") : span > 3600 ? d.slice(5, 16).replace("T", " ") : d.slice(11, 23);
+};
+const tlNice = v => v >= 1e6 ? `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(v >= 1e4 ? 0 : 1)}k` : String(Math.round(v));
+
+function timelinePanel(items) {
+  if (TL.job !== state.job.id) Object.assign(TL, {job: state.job.id, start: null, end: null, metric: "conns", split: "none", host: "", hidden: new Set()});
+  const box = el("div", {className: "card tl"});
+  let data = null, token = 0;
+  const metrics = [["conns", "Connessioni"], ["bytes", "Byte"], ["packets", "Pacchetti"], ["pkt_bytes", "Byte (pacchetti)"]];
+  const splits = [["none", "Nessuna divisione"], ["service", "Per servizio"], ["proto", "Per protocollo"], ["state", "Per stato"]];
+  const query = () => {
+    const q = new URLSearchParams({metric: TL.metric, split: TL.split, buckets: 90});
+    if (TL.start != null) { q.set("start", TL.start); q.set("end", TL.end); }
+    if (TL.host) q.set("host", TL.host);
+    return q;
   };
-  paint();
-  card.append(view);
-  return card;
+  async function load() {
+    const mine = ++token;
+    box.classList.add("busy");
+    try {
+      const d = await api(`/api/jobs/${state.job.id}/timeline?${query()}`);
+      if (mine !== token) return;
+      if (!d.available && TL.metric === "conns" && state.job.index === "pronto") { TL.metric = "packets"; return load(); }  // es. Wi-Fi: nessun log di connessione
+      data = d; paint();
+    } catch (e) {
+      if (mine !== token) return;
+      box.replaceChildren(el("p", {className: "note", textContent: e.message}), btn("Torna alle connessioni", () => { TL.metric = "conns"; TL.split = "none"; load(); }));
+    }
+    box.classList.remove("busy");
+  }
+  function paint() {
+    box.classList.remove("busy");
+    if (!data?.available) { box.replaceChildren(el("p", {textContent: "Nessun dato nel tempo."})); return; }
+    const W = 940, H = 250, L = 52, R = 10, T = 8, B = 22, LANE = 56, pw = W - L - R, ph = H - T - B;
+    const n = data.buckets, bw = pw / n, span = data.end - data.start;
+    const colors = new Map(data.series.map((s, k) => [s.name, s.name === "altri" ? "#94a3b8" : COLORS[k % 8]]));
+    const live = data.series.filter(s => !TL.hidden.has(s.name));
+    const tot = Array.from({length: n}, (_, i) => live.reduce((a, s) => a + s.values[i], 0));
+    const max = Math.max(...tot, 1);
+    const yOf = v => TL.log ? ph * Math.log10(1 + v) / Math.log10(1 + max) : ph * v / max;
+    const svg = sv("svg", {viewBox: `0 0 ${W} ${H + LANE}`, class: "tlsvg", role: "img", "aria-label": "Traffico nel tempo"});
+    const small = !TL.log && !TL.metric.endsWith("bytes") && max <= 4, ticks = small ? max : 4;  // pochi valori: tacche intere
+    for (let k = 0; k <= ticks; k++) {  // griglia e asse Y
+      const v = TL.log ? Math.pow(10, Math.log10(1 + max) * k / 4) - 1 : max * k / ticks, y = T + ph - yOf(v);
+      svg.append(sv("line", {x1: L, x2: W - R, y1: y, y2: y, class: "grid"}), sv("text", {x: L - 6, y: y + 3, class: "axis", "text-anchor": "end"},
+        document.createTextNode(TL.metric.endsWith("bytes") ? human(v) : tlNice(v))));
+    }
+    for (let k = 0; k <= 5; k++) {  // asse X
+      const x = L + pw * k / 5;
+      svg.append(sv("text", {x, y: H - 6, class: "axis", "text-anchor": k === 0 ? "start" : k === 5 ? "end" : "middle"}, document.createTextNode(tlShort(data.start + span * k / 5, span))));
+    }
+    for (let i = 0; i < n; i++) {  // barre a strati
+      if (!tot[i]) continue;
+      let y = T + ph;
+      const h = yOf(tot[i]);
+      for (const s of live) {
+        const hs = h * s.values[i] / tot[i];
+        if (hs <= 0) continue;
+        y -= hs;
+        svg.append(sv("rect", {x: L + i * bw + 0.5, y, width: Math.max(bw - 1, 1), height: Math.max(hs, 0.6), fill: colors.get(s.name), class: "bar"}));
+      }
+    }
+    // problemi: una riga per gravità, sotto il grafico
+    svg.append(sv("text", {x: L - 6, y: H + 10, class: "axis", "text-anchor": "end"}, document.createTextNode("problemi")));
+    const lane = [];
+    SEV.forEach((sev, row) => {
+      const y = H + 4 + row * 12;
+      svg.append(sv("line", {x1: L, x2: W - R, y1: y + 5, y2: y + 5, class: "grid"}));
+      for (const f of items) {
+        if (f.severity !== sev || f.first == null) continue;
+        const last = f.last ?? f.first;
+        if (last < data.start || f.first > data.end) continue;
+        const x1 = L + pw * clamp((f.first - data.start) / span, 0, 1), x2 = L + pw * clamp((last - data.start) / span, 0, 1);
+        const r = sv("rect", {x: x1, y, width: Math.max(x2 - x1, 4), height: 9, rx: 2, fill: SEVCOL[sev], class: "mk"});
+        r.append(sv("title", {}, document.createTextNode(`${f.id} [${sev}] ${f.title}`)));
+        r.onclick = ev => { ev.stopPropagation(); state.only = f.id; state.filter = ""; state.status = "attivi"; go("Problemi"); };
+        r.onpointerdown = ev => ev.stopPropagation();
+        svg.append(r); lane.push(f);
+      }
+    });
+    // selezione per lo zoom e cursore con tooltip
+    const sel = sv("rect", {y: T, height: ph, class: "sel", visibility: "hidden"}), cur = sv("line", {y1: T, y2: T + ph, class: "cursor", visibility: "hidden"});
+    const hit = sv("rect", {x: L, y: T, width: pw, height: ph, fill: "transparent", style: "cursor:crosshair"});
+    svg.append(sel, cur, hit);
+    const tip = el("div", {className: "tltip", hidden: true});
+    const px = ev => { const r = svg.getBoundingClientRect(); return clamp((ev.clientX - r.left) * W / r.width - L, 0, pw); };
+    let drag = null;
+    hit.onpointerdown = ev => { drag = px(ev); hit.setPointerCapture(ev.pointerId); sel.setAttribute("visibility", "visible"); sel.setAttribute("x", L + drag); sel.setAttribute("width", 0); };
+    hit.onpointermove = ev => {
+      const x = px(ev), i = clamp(Math.floor(x / bw), 0, n - 1);
+      cur.setAttribute("x1", L + x); cur.setAttribute("x2", L + x); cur.setAttribute("visibility", "visible");
+      if (drag != null) { sel.setAttribute("x", L + Math.min(drag, x)); sel.setAttribute("width", Math.abs(x - drag)); }
+      const t0 = data.start + i * data.step;
+      const lines = [el("b", {textContent: `${when(t0)} → ${when(t0 + data.step)}`}), ...live.filter(s => s.values[i]).map(s => {
+        const dot = el("i", {className: "dot"}); dot.style.background = colors.get(s.name);
+        return el("div", {}, dot, ` ${s.name === "tutto" ? "totale" : s.name}: `, TL.metric.endsWith("bytes") ? human(s.values[i]) : num(s.values[i]));
+      })];
+      if (live.length > 1 && tot[i]) lines.push(el("div", {textContent: `Totale: ${TL.metric.endsWith("bytes") ? human(tot[i]) : num(tot[i])}`}));
+      const here = lane.filter(f => f.first <= t0 + data.step && (f.last ?? f.first) >= t0);
+      if (here.length) lines.push(el("div", {className: "note", textContent: `${here.length} problemi in questo periodo (es. ${here[0].id} ${here[0].title.slice(0, 50)})`}));
+      tip.replaceChildren(...lines); tip.hidden = false;
+      const r = svg.getBoundingClientRect(), left = (L + x) * r.width / W;
+      tip.style.left = `${Math.min(left + 14, r.width - 250)}px`; tip.style.top = "10px";
+    };
+    hit.onpointerleave = () => { if (drag == null) { cur.setAttribute("visibility", "hidden"); tip.hidden = true; } };
+    hit.onpointerup = ev => {
+      const x = px(ev), a = Math.min(drag ?? x, x), b = Math.max(drag ?? x, x);
+      drag = null; sel.setAttribute("visibility", "hidden");
+      if (b - a < 6) return;  // un clic semplice non fa zoom
+      TL.start = data.start + span * a / pw; TL.end = data.start + span * b / pw; load();
+    };
+    hit.ondblclick = () => { TL.start = TL.end = null; load(); };
+    // barra degli strumenti
+    const pick = (opts, key, after) => el("select", {onchange: ev => { TL[key] = ev.target.value; if (after) after(); load(); }},
+      ...opts.map(([v, t]) => el("option", {value: v, textContent: t, selected: TL[key] === v})));
+    const zoomBy = f => { const mid = (data.start + data.end) / 2, half = span / 2 * f; TL.start = Math.max(data.full_start, mid - half); TL.end = Math.min(data.full_end, mid + half); load(); };
+    const pan = dir => { const d = span * 0.5 * dir; TL.start = clamp(data.start + d, data.full_start, data.full_end - span); TL.end = TL.start + span; load(); };
+    const host = el("input", {value: TL.host, placeholder: "IP (opz.)", size: 12, title: "Mostra solo il traffico di questo host",
+      onkeydown: ev => { if (ev.key === "Enter") { TL.host = host.value.trim(); load(); } }});
+    const zoomed = data.start > data.full_start + 1 || data.end < data.full_end - 1;
+    const bar = el("div", {className: "toolbar tlbar"},
+      pick(metrics.filter(([k]) => data.has_packets || !k.includes("p")), "metric", () => { if (TL.metric.includes("p") && ["service", "state"].includes(TL.split)) TL.split = "proto"; }),
+      pick(splits, "split"), host,
+      el("label", {className: "inline"}, el("input", {type: "checkbox", checked: TL.log, onchange: ev => { TL.log = ev.target.checked; paint(); }}), " scala log"),
+      btn("−", () => zoomBy(2)), btn("+", () => zoomBy(0.5)), btn("◀", () => pan(-1)), btn("▶", () => pan(1)),
+      ...(zoomed ? [btn("Tutto il periodo", () => { TL.start = TL.end = null; load(); }, "primary")] : []));
+    const legend = el("div", {className: "legend2"}, ...data.series.filter(s => data.series.length > 1 || s.name !== "tutto").map(s => {
+      const dot = el("i", {className: "dot"}); dot.style.background = colors.get(s.name);
+      const on = !TL.hidden.has(s.name);
+      return el("button", {className: "chipbtn" + (on ? "" : " off"), title: "Clic per mostrare o nascondere", onclick: () => { on ? TL.hidden.add(s.name) : TL.hidden.delete(s.name); paint(); }}, dot, s.name);
+    }));
+    const a = Math.floor(data.start), b = Math.ceil(data.end);
+    const go2 = (tab, fn) => btn(tab.label, () => { fn(); go(tab.go); });
+    const actions = el("div", {className: "toolbar"}, el("small", {textContent: `${when(data.start)} → ${when(data.end)} UTC${zoomed ? " (zoom)" : ""} · ogni barra ${data.step >= 1 ? data.step.toFixed(data.step < 10 ? 1 : 0) : data.step.toFixed(3)} s · trascina sul grafico per ingrandire, doppio clic per tornare indietro`}),
+      go2({label: "Problemi in questo intervallo", go: "Problemi"}, () => { state.range = {start: a, end: b}; state.filter = ""; state.only = ""; state.status = "attivi"; }),
+      ...(state.job.zeek_tables?.zeek_conn ? [go2({label: "Log di questo intervallo", go: "Log Zeek"}, () => { state.log = Object.assign(freshLog("zeek_conn"), {start: a, end: b}); })] : []),
+      ...(state.job.index === "pronto" ? [go2({label: "Pacchetti di questo intervallo", go: "Pacchetti"}, () => { state.pk = {page: 0, start: data.start, end: data.end, ...(TL.host ? {ip: TL.host} : {})}; })] : []));
+    const wrap = el("div", {className: "tlwrap"}, svg, tip);
+    box.replaceChildren(bar, wrap, legend, actions);
+  }
+  load();
+  return box;
 }
 
 async function summary() {
@@ -305,10 +549,11 @@ async function summary() {
     onclick: () => { state.filter = s; go("Problemi"); }}, el("b", {textContent: f.counts[s]}), `Gravità ${s}`)));
   const list = key => el("div", {className: "card"}, el("h3", {textContent: {sources: "Sorgenti più attive", destinations: "Destinazioni", ports: "Porte di destinazione"}[key]}),
     ...hbars((o[key] || []).map(r => ({label: String(r.value), value: r.n}))));
+  const live = f.items.filter(x => !excluded(x));  // niente falsi positivi o host fidati tra i primi
   const out = [kpis, el("h2", {textContent: "Da guardare per primi"}),
-    ...(f.items.length ? f.items.slice(0, 5).map(problemCard) : [el("p", {textContent: "Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."})])];
-  if (f.items.length > 5) out.push(btn(`Tutti i ${f.items.length} problemi`, () => { state.filter = ""; go("Problemi"); }));
-  if (o.timeline) out.push(el("h2", {textContent: "Traffico nel tempo"}), timelineCard(o.timeline, f.items));
+    ...(live.length ? live.slice(0, 5).map(problemCard) : [el("p", {textContent: "Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."})])];
+  if (live.length > 5) out.push(btn(`Tutti i ${live.length} problemi`, () => { state.filter = ""; go("Problemi"); }));
+  if (o.timeline || state.job.index === "pronto") out.push(el("h2", {textContent: "Traffico nel tempo"}), timelinePanel(f.items));
   const cards = [];
   if (c.hosts.length) {
     const max = Math.max(...c.hosts.map(h => Number(h.sent) + Number(h.received)), 1);
@@ -321,13 +566,18 @@ async function summary() {
         return el("div", {className: "hostbar"}, el("div", {}, el("span", {textContent: h.host}), el("span", {textContent: human(sent + recv)})), el("div", {className: "track"}, a, b));
       }), el("small", {textContent: "blu = inviati dall'host, arancione = ricevuti"})));
   }
-  if (c.services.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Servizi (connessioni)"}), donut(c.services.map(r => ({label: r.label, value: r.conns})))));
+  const unk = r => r.label === "(non riconosciuto)";
+  const hide = !!state.hideUnknown, svc = c.services.filter(r => !(hide && unk(r)));
+  const toggle = () => el("label", {className: "inline"}, el("input", {type: "checkbox", checked: hide, onchange: ev => { state.hideUnknown = ev.target.checked; draw(); }}), " nascondi «non riconosciuto»");
+  if (c.services.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Servizi (connessioni)"}), donut(svc.map(r => ({label: r.label, value: r.conns}))), toggle()));
   if (c.services.length && c.bytes) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Servizi (byte)"}),
-    donut(c.services.map(r => ({label: r.label, value: Number(r.bytes)})).filter(r => r.value > 0).sort((x, y) => y.value - x.value), human)));
+    donut(svc.map(r => ({label: r.label, value: Number(r.bytes)})).filter(r => r.value > 0).sort((x, y) => y.value - x.value), human), toggle()));
   if (c.protocols.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Protocolli di trasporto"}), donut(c.protocols.map(r => ({label: r.label, value: r.conns})))));
   if (c.durations.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Durata delle connessioni"}), columns(c.durations)));
   if (c.sizes.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Byte per connessione"}), columns(c.sizes)));
   if (o.states) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Stati delle connessioni"}), ...hbars(o.states.map(r => ({label: String(r.value), value: r.n})))));
+  out.push(el("h2", {textContent: "Traffico non riconosciuto"}), unknownCard());
+  if (c.industrial?.length) out.push(el("h2", {textContent: "Protocolli industriali"}), industrialCard(c.industrial, o.tables));
   out.push(el("h2", {textContent: "Statistiche"}), el("div", {className: "cards"}, ...cards, list("sources"), list("destinations"), list("ports"),
     el("div", {className: "card"}, el("h3", {textContent: "Log disponibili"}), ...o.tables.map(t => {
       const n = (state.job.zeek_tables || {})[t];
@@ -509,13 +759,17 @@ async function problems() {
   const status = x => (x.triage || {}).status || "";
   const show = x => ({attivi: !excluded(x), da_valutare: !status(x) && !x.trusted, fidato: !status(x) && !!x.trusted, confermato: status(x) === "confermato",
     da_verificare: status(x) === "da_verificare", falso_positivo: status(x) === "falso_positivo"})[state.status];
-  const list = f.items.filter(x => (!state.filter || x.severity === state.filter) && show(x));
+  const inRange = x => !state.range || (x.first != null && (x.last ?? x.first) >= state.range.start && x.first <= state.range.end);
+  const list = f.items.filter(x => state.only ? x.id === state.only : (!state.filter || x.severity === state.filter) && show(x) && inRange(x));
+  const chips = [...(state.only ? [[`Solo ${state.only}`, () => { state.only = ""; }]] : []),
+    ...(state.range ? [[`Intervallo ${when(state.range.start)} → ${when(state.range.end)}`, () => { state.range = null; }]] : [])]
+    .map(([t, fn]) => btn(`${t} ✕`, () => { fn(); draw(); }, "primary"));
   const prefill = state.problemDraft, notice = state.notice; state.problemDraft = null; state.notice = "";
   const form = problemForm(prefill);
   const report = el("details", {className: "card report", open: !!(prefill || notice || inputs()["problema.open"])}, el("summary", {textContent: "Segnala un problema non rilevato (a mano o con l'IA)"}), form);
   report.addEventListener("toggle", () => { inputs()["problema.open"] = report.open; persistInputs(); });
   if (prefill) setTimeout(() => form.querySelector("button")?.click(), 0);  // da una conversazione: si prepara subito la bozza
-  return [...(notice ? [el("p", {className: "note", textContent: notice})] : []), report, el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
+  return [...(notice ? [el("p", {className: "note", textContent: notice})] : []), ...(chips.length ? [el("div", {className: "toolbar"}, ...chips)] : []), report, el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
     ...(list.length ? list.slice(0, 300).map(problemCard) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
     ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`}))];
 }
@@ -742,11 +996,13 @@ async function logs() {
       + "(succede con il solo Wi-Fi 802.11 o con traffico senza IP). Usa le schede Wi-Fi, Livello 2 e Pacchetti, che leggono direttamente i pacchetti."})];
   if (!tables.includes(s.table)) s.table = tables.includes("zeek_conn") ? "zeek_conn" : tables[0];
   const query = new URLSearchParams({q: s.q, page: s.page, sort: s.sort, desc: s.desc, direction: s.table === "zeek_conn" ? s.dir || "" : ""});
+  if (s.start != null) { query.set("start", s.start); query.set("end", s.end); }
   const data = await api(`/api/jobs/${state.job.id}/logs/${s.table}?${query}`);
   const cols = [...FIRST.filter(c => data.columns.includes(c)), ...data.columns.filter(c => !FIRST.includes(c))];
   const search = el("input", {value: s.q, placeholder: "Cerca (es. 10.0.0.1 S0) e premi Invio", size: 36,
     onkeydown: e => { if (e.key === "Enter") { s.q = search.value; s.page = 0; draw(); } }});
-  const bar = el("div", {className: "toolbar"}, search, ...pager(s, data));
+  const bar = el("div", {className: "toolbar"}, search, ...pager(s, data),
+    ...(s.start != null ? [btn(`Intervallo ${when(s.start)} → ${when(s.end)} ✕`, () => { s.start = s.end = null; s.page = 0; draw(); }, "primary")] : []));
   if (s.table === "zeek_conn") {
     const dirs = [["", "tutte le direzioni"], ["inbound", "inbound (da fuori)"], ["outbound", "outbound (dal mio perimetro)"], ["interna", "interne"], ["esterna", "solo esterne"], ["altro", "altro (multicast...)"], ["incerta", "direzione incerta"]];
     bar.prepend(el("select", {title: "Direzione rispetto al perimetro (scheda Perimetro)", onchange: ev => { s.dir = ev.target.value; s.page = 0; draw(); }},
@@ -859,6 +1115,7 @@ async function showPacket(frame) {
     tools.replaceChildren(el("div", {className: "toolbar"}, explain,
       pin("Aggiungi il pacchetto al fascicolo", "nota", `Pacchetto ${frame}`, () => d.text.split("\n").filter(l => !/^[0-9a-f]{4}  /.test(l) && (l.length - l.trimStart().length) <= 8).join("\n").slice(0, 2500), "", ips),
       ...(flow ? [btn("Segnala come problema", () => { $("#detail").close(); openProblemForm(flow); })] : []),
+      ...[i.eth_src, i.eth_dst].filter(Boolean).filter((m, n, a) => a.indexOf(m) === n).map(m => btn("Dossier " + m, () => { $("#detail").close(); openDossier(m); })),
       ...(flow?.mac ? [btn("Pacchetti di questi MAC", () => { $("#detail").close(); state.pk = {page: 0, mac: flow.mac, ...(flow.mac_peer ? {mac_peer: flow.mac_peer} : {})}; go("Pacchetti"); })] : [])),
       answer, pinned);
   } catch (e) { pre.textContent = e.message; }
@@ -917,7 +1174,10 @@ const roleSelect = (a, roles, after) => {
   };
   return sel;
 };
+const macRe = /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i;
 const ipLink = ip => el("a", {href: "#", textContent: ip, onclick: ev => { ev.preventDefault(); openDossier(ip); }});
+
+const macLink = mac => el("a", {href: "#", textContent: mac, onclick: ev => { ev.preventDefault(); openDossier(mac); }});
 
 function openDossier(ip) {
   state.caseIp = ip;
@@ -1029,7 +1289,7 @@ async function wifiView() {
 async function caseView() {
   if (state.caseIp) return dossierView(state.caseIp);
   const id = state.job.id, c = await api(`/api/jobs/${id}/case`);
-  const open = keep("dossier.ip", el("input", {placeholder: "IP di cui aprire il dossier", size: 20}));
+  const open = keep("dossier.ip", el("input", {placeholder: "IP o MAC di cui aprire il dossier", size: 20}));
   const out = [el("h2", {textContent: "Fascicolo dell'indagine"}),
     el("p", {textContent: "Mappa costruita dai problemi attivi, senza IA: chi sembra attaccare, chi è il bersaglio, in quale fase si trova ciascuno e cosa resta da verificare. "
       + "Puoi correggere i ruoli, completare i passi, aggiungere prove (note, risposte dell'IA, payload): la chat dell'IA le conosce e le usa."}),
@@ -1068,8 +1328,52 @@ async function caseView() {
   return out;
 }
 
+async function macDossierView(ip, d) {
+  const id = state.job.id, section = (title, ...kids) => el("div", {className: "card"}, el("h3", {textContent: title}), ...kids);
+  const table = (heads, rows) => el("div", {className: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, ...heads.map(t => el("th", {textContent: t})))),
+    el("tbody", {}, ...rows.map(r => el("tr", {}, ...r.map(c => el("td", {}, c instanceof Node ? c : document.createTextNode(String(c)))))))));
+  const out = [el("div", {className: "toolbar"}, btn("← Fascicolo", () => { state.caseIp = ""; draw(); }),
+    ...(state.job.index === "pronto" ? [btn("Pacchetti di questo MAC", () => { state.pk = {page: 0, mac: ip}; go("Pacchetti"); })] : [])),
+    el("h2", {textContent: `Dossier MAC ${ip}`})];
+  const l2 = d.l2, w = d.wifi;
+  out.push(section("1. Chi è", l2 ? el("p", {textContent: `${num(l2.packets)} pacchetti (${num(l2.sent)} inviati, ${num(l2.received)} ricevuti), ${num(l2.bytes)} byte · visto dal ${when(l2.first)} al ${when(l2.last)} UTC`})
+      : el("p", {textContent: "Nessun pacchetto con questo MAC nell'indice (o l'indice non è pronto)."}),
+    ...(l2?.ips.length ? [el("p", {}, "IP visti con questo MAC: ", ...l2.ips.flatMap(x => [ipLink(x.ip), ` (${num(x.n)}) `]))] : []),
+    ...(l2?.protocols.length ? [el("small", {textContent: "Protocolli: " + l2.protocols.map(x => `${x.name} ${num(x.n)}`).join(" · ")})] : [])));
+  out.push(section("2. Con chi parla", l2?.peers.length ? table(["MAC", "Pacchetti"], l2.peers.map(x => [macLink(x.mac), num(x.n)])) : el("p", {textContent: "Nessun vicino."})));
+  out.push(section("3. Wi-Fi", w ? el("div", {},
+    el("p", {textContent: `${num(w.frames)} frame · ${num(w.deauth)} deauth/disassoc · ${num(w.eapol)} EAPOL · ${num(w.probes)} probe request`}),
+    ...(w.networks.length ? [el("h4", {textContent: "Reti annunciate da questo BSSID"}), table(["SSID", "Sicurezza", "Cifrari", "Canale", "Frame"],
+      w.networks.map(n => [n.ssid, n.security || "", n.ciphers || "", n.channel ?? "", num(n.frames)]))] : []),
+    ...(w.clients.length ? [el("h4", {textContent: "Client / AP in contatto"}), table(["MAC", "Frame"], w.clients.map(x => [macLink(x.mac), num(x.n)]))] : []),
+    ...(w.probed_ssids.length ? [el("p", {textContent: "Reti cercate (probe request): " + w.probed_ssids.join(", ")})] : [])) : el("p", {textContent: "Nessun frame Wi-Fi per questo MAC."})));
+  out.push(section("4. Problemi, in ordine di tempo", d.chronology.length ? table(["Ora (UTC)", "Problema", "Ruolo", "Altro MAC"],
+    d.chronology.map(x => [when(x.ts), `${x.id} · ${x.title} [${x.severity}]`, x.role, x.other ? macLink(x.other) : ""])) : el("p", {textContent: "Nessun problema collegato a questo MAC."})));
+  const payloadBox = el("div", {});
+  out.push(section("5. Payload", payloadBox, btn("Carica i payload", async () => {
+    payloadBox.textContent = "Estraggo i payload…";
+    try {
+      const p = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}?payload=true`);
+      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text})]) : [el("p", {textContent: "Nessun problema con pacchetti da leggere."})]));
+    } catch (e) { payloadBox.textContent = e.message; }
+  })));
+  out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna."})])));
+  const answer = el("div", {className: "pre"}), pinned = el("span", {});
+  const ask = btn("Conclusione dell'IA", async () => {
+    ask.disabled = true; answer.textContent = "L'IA sta leggendo il dossier…";
+    try {
+      answer.textContent = (await post(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}/ai`, {model: savedModelName()})).answer;
+      pinned.replaceChildren(pin("Aggiungi al fascicolo", "dossier", `Conclusione su ${ip}`, answer.textContent));
+    } catch (e) { answer.textContent = e.message; }
+    ask.disabled = false;
+  }, "primary");
+  out.push(section("7. Conclusione", ask, pinned, answer));
+  return out;
+}
+
 async function dossierView(ip) {
   const id = state.job.id, d = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}`);
+  if (d.kind === "mac") return macDossierView(ip, d);
   const c = await api(`/api/jobs/${id}/case`), a = c.actors.find(x => x.ip === ip);
   const back = btn("← Fascicolo", () => { state.caseIp = ""; draw(); });
   const section = (title, ...kids) => el("div", {className: "card"}, el("h3", {textContent: title}), ...kids);

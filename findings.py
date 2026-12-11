@@ -56,7 +56,7 @@ def grouped(db, table, where, src=SRC, dst=DST, having="", count="count(*)"):
         f"WHERE {where} {group} {'HAVING ' + having if having else ''} ORDER BY 3 DESC LIMIT 50").fetchall()
 
 
-SEVERITIES = ["bassa", "media", "alta", "critica"]
+ASCENDING = ["bassa", "media", "alta", "critica"]  # dal meno al più grave (indice = livello)
 
 
 def tier(value: float, cuts: tuple) -> int:
@@ -68,13 +68,13 @@ def scan_severity(ports: int, hosts: int, tries: int) -> str:
     """Gravità di una scansione dalla più alta delle tre dimensioni: porte provate, host toccati, tentativi falliti.
     Poche centinaia di porte su un solo host sono una scansione veloce; un centinaio di host o decine di migliaia di
     tentativi sono già una ricognizione estesa."""
-    return SEVERITIES[max(tier(ports, (500, 1000, 10000)), tier(hosts, (50, 100, 1000)), tier(tries, (1000, 10000, 50000)))]
+    return ASCENDING[max(tier(ports, (500, 1000, 10000)), tier(hosts, (50, 100, 1000)), tier(tries, (1000, 10000, 50000)))]
 
 
 def flood_severity(sources: int, packets: int, floor: int = 0) -> str:
     """Raffiche di SYN: pesano sia le sorgenti distinte (da 5 media, da 12 alta, da 50 critica) sia il volume
     (da 200 media, da 1000 alta, da 10000 critica). `floor` è la gravità minima (indice) per i casi già certi."""
-    return SEVERITIES[max(floor, tier(sources, (5, 12, 50)), tier(packets, (200, 1000, 10000)))]
+    return ASCENDING[max(floor, tier(sources, (5, 12, 50)), tier(packets, (200, 1000, 10000)))]
 
 
 def scans(db):

@@ -22,6 +22,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import ai
 import engine
 import dossier
+import diagnose
+import ics
+import ports
 import fascicolo
 import findings
 import groups
@@ -177,7 +180,8 @@ def overview(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/logs/{table}")
-def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", desc: bool = False, direction: str = ""):
+def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", desc: bool = False, direction: str = "",
+         start: float | None = None, end: float | None = None):
     st = current_settings()
     with database(job_id, "zeek") as db:
         st.install(db)
@@ -196,6 +200,11 @@ def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", de
             if not clause:
                 raise HTTPException(400, "Direzione non valida")
             where = f"{where} AND ({clause})" if where else f"WHERE {clause}"
+        if "ts" in cols and (start is not None or end is not None):
+            for clause, value in (("ts >= ?", start), ("ts <= ?", end)):
+                if value is not None:
+                    where = f"{where} AND {clause}" if where else f"WHERE {clause}"
+                    params.append(value)
         order = f"ORDER BY {quoted[cols.index(sort)]} {'DESC' if desc else 'ASC'} NULLS LAST" if sort in cols else ""
         total = db.execute(f'SELECT count(*) FROM "{table}" {where}', params).fetchone()[0]
         result = db.execute(f'SELECT * FROM "{table}" {where} {order} LIMIT {PAGE} OFFSET ?',
@@ -464,6 +473,37 @@ def flow_payload_explain(job_id: str, request: Request, body: dict):
         raise HTTPException(503, str(exc))
 
 
+def l2_payload(job_id: str, mac: str, peer: str = "") -> list[dict]:
+    """Problemi di livello 2 / Wi-Fi (solo MAC): non hanno sessioni TCP, quindi si leggono tre frame campione
+    (primo, centrale, ultimo) con la dissezione di tshark ridotta."""
+    cond, params = "(eth_src = ? OR eth_dst = ?)", [mac, mac]
+    if peer:
+        cond = "((eth_src = ? AND eth_dst = ?) OR (eth_src = ? AND eth_dst = ?))"
+        params = [mac, peer, peer, mac]
+    try:
+        with database(job_id, "packets") as db:
+            total = db.execute(f"SELECT count(*) FROM packets WHERE {cond}", params).fetchone()[0]
+            frames = [r[0] for r in db.execute(
+                f"SELECT frame FROM (SELECT frame, row_number() OVER (ORDER BY frame) rn FROM packets WHERE {cond}) "
+                f"WHERE rn IN (1, ?, ?) ORDER BY frame", params + [max(1, total // 2), max(1, total)]).fetchall()]
+    except HTTPException:
+        return [{"uid": "-", "notes": ["Indice dei pacchetti non pronto: i frame non sono ancora leggibili."], "streams": [], "industrial": []}]
+    if not frames:
+        return [{"uid": "-", "notes": ["Nessun frame trovato per questi MAC."], "streams": [], "industrial": []}]
+    streams = []
+    for frame in frames:
+        try:
+            raw = ai.relabel(packet_text(job_id, frame)[0], frame)
+            hit = re.search(r"^(Radiotap Header|IEEE 802\.11|Ethernet II)", raw, re.M)
+            body = ai.packet_digest(raw[hit.start():] if hit else raw, 1500)
+            text = f"Frame {frame}\n" + body
+        except HTTPException as exc:
+            text = f"non leggibile: {exc.detail}"
+        streams.append({"direction": f"frame {frame}", "bytes": len(text), "frames": [frame], "indicators": [], "text": text})
+    return [{"uid": f"L2 {mac}", "client": mac, "server": peer or "(tutti)", "proto": "802.11/Ethernet", "streams": streams,
+             "industrial": [], "notes": [f"{total} frame in totale; qui {len(frames)} frame campione (primo, centrale, ultimo)."]}]
+
+
 def read_payload(job_id: str, reference: str) -> list[dict]:
     """reference = ID di un problema (P3, M1) oppure uid Zeek."""
     reference = reference.strip()
@@ -471,6 +511,8 @@ def read_payload(job_id: str, reference: str) -> list[dict]:
     flt = (match or {}).get("packet_filter") or {}
     if match and not match["uids"] and flt.get("ip") and flt.get("peer"):  # problemi sui pacchetti (ICMP, manuali)
         return flow_payload(job_id, flt["ip"], flt["peer"], flt.get("proto", ""), flt.get("port"))
+    if match and not match["uids"] and flt.get("mac"):  # problemi di livello 2 / Wi-Fi
+        return l2_payload(job_id, flt["mac"], flt.get("mac_peer", ""))
     uids = match["uids"] if match else [reference]
     out = []
     for uid in uids[:3]:
@@ -700,6 +742,11 @@ def actor_of(job_id: str, ip: str) -> dict | None:
 def host_dossier(job_id: str, ip: str, with_payload: bool = False) -> dict:
     items = active_items(job_id)
     stored = fascicolo.load(job_dir(job_id))
+    if ":" in ip and not is_ip(ip):  # indirizzo MAC / BSSID
+        ready = jobs[job_id].get("index") == "pronto"
+        with quick_db(job_id) as db:
+            return dossier.build_mac(db, ip, items, stored, ready,
+                                     (lambda ref: ai.compact(read_payload(job_id, ref), 2000)) if with_payload else None)
     actor = next((a for a in fascicolo.build(items, stored)["actors"] if a["ip"] == ip), None)
     tables = list(jobs[job_id].get("zeek_tables", {}))
     with quick_db(job_id) as db:
@@ -715,11 +762,30 @@ def valid_mac(text: str) -> str:
     return text
 
 
-def valid_host(ip: str) -> str:
+def is_ip(text: str) -> bool:
     try:
-        return str(ipaddress.ip_address(ip.strip()))
+        ipaddress.ip_address(text.strip())
+        return True
     except ValueError:
-        raise HTTPException(400, "Indirizzo IP non valido")
+        return False
+
+
+def valid_host(ip: str) -> str:
+    """Identificatore di un dossier: indirizzo IP oppure MAC (aa:bb:cc:dd:ee:ff)."""
+    text = (ip or "").strip()
+    if is_ip(text):
+        return str(ipaddress.ip_address(text))
+    mac = text.lower().replace("-", ":")
+    if re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
+        return mac
+    raise HTTPException(400, "Indirizzo IP o MAC non valido")
+
+
+def chat_dossier(job_id: str, ident: str) -> str:
+    try:
+        return dossier.as_text(host_dossier(job_id, valid_host(ident)), 2500)
+    except HTTPException as exc:
+        return f"Identificatore non valido ({exc.detail}): usa un indirizzo IP o un MAC aa:bb:cc:dd:ee:ff."
 
 
 @app.get("/api/jobs/{job_id}/dossier/{ip}")
@@ -1008,7 +1074,7 @@ def evidence_for(job_id: str, f: dict, deep: bool = False) -> list[dict]:
                 found.insert(0, {"pacchetti_di_esempio": sample})
             if summary:
                 found.insert(0, {"riepilogo_pacchetti": summary})
-    if (f["severity"] in ("critica", "alta") or deep) and (f["uids"] or (f.get("packet_filter") or {}).get("peer")):
+    if (f["severity"] in ("critica", "alta") or deep) and (f["uids"] or (f.get("packet_filter") or {}).get("peer") or (f.get("packet_filter") or {}).get("mac")):
         try:
             found.insert(0, {"payload": ai.compact(read_payload(job_id, f["id"]), 2200)})
         except Exception as exc:  # senza payload l'analisi prosegue sui log
@@ -1085,7 +1151,7 @@ def chat_api(job_id: str, body: dict, request: Request):
                        str(body.get("model", "")),
                        quick=quick_cb(job_id), columns=columns_of(job_id), attach=attach,
                        case_text=fascicolo.memory_text(case),
-                       dossier=lambda ip: dossier.as_text(host_dossier(job_id, valid_host(ip)), 2500),
+                       dossier=lambda ip: chat_dossier(job_id, ip),
                        packets=lambda flt: packet_sample(job_id, {
                            "ip": str(flt.get("ip", "")), "peer": str(flt.get("peer") or ""),
                            "port": int(flt["porta"]) if str(flt.get("porta") or "").isdigit() else None,
@@ -1141,6 +1207,71 @@ def histogram(db, expr: str, steps: list, last: str) -> list[dict]:
     return out
 
 
+def industrial(db, cols: set, size: str) -> list[dict]:
+    """Protocolli industriali: riconosciuti da Zeek, dedotti dalla porta (connessioni con dati) e semplici tentativi
+    sulla porta (nessun dato scambiato: tipico delle scansioni, non prova che il protocollo sia in uso)."""
+    if "id.resp_p" not in cols and "service" not in cols:
+        return []
+    by_service = ics.by_service_sql() if "service" in cols else "NULL"
+    by_port = ics.by_port_sql() if "id.resp_p" in cols else "NULL"
+    port = '"id.resp_p"' if "id.resp_p" in cols else "NULL"
+    data = ics.has_data_sql(cols, size)
+    rel = ics.conn_rel(db, cols)
+    found = db.execute(
+        f"SELECT name, count(*), sum(b), count(DISTINCT o), count(DISTINCT r), min(ts), max(ts), count(*) FILTER (WHERE seen), "
+        f"count(*) FILTER (WHERE NOT seen AND d), count(*) FILTER (WHERE NOT seen AND NOT d), mode(port) "
+        f"FROM (SELECT coalesce({by_service}, {by_port}) AS name, ({by_service} IS NOT NULL) AS seen, {data} AS d, {port} AS port, "
+        f'{size} AS b, "id.orig_h" AS o, "id.resp_h" AS r, ts FROM {rel}) WHERE name IS NOT NULL GROUP BY name ORDER BY 2 DESC').fetchall()
+    return [{"name": n, "conns": c, "bytes": int(b or 0), "clients": o, "servers": r, "first": lo, "last": hi,
+             "detected": d, "inferred": i, "attempts": t, "port": p, "key": ics.KEYS.get(n, "")}
+            for n, c, b, o, r, lo, hi, d, i, t, p in found]
+
+
+@app.get("/api/ports/{proto}/{port}")
+def port_info(proto: str, port: int):
+    """Nome e descrizione di una porta (elenco integrato o registro IANA, se scaricato) e link di ricerca."""
+    if proto.lower() not in ("tcp", "udp", "icmp") or not 0 <= port <= 65535:
+        raise HTTPException(400, "Porta non valida")
+    return ports.lookup(port, proto)
+
+
+@app.post("/api/ports/update")
+def ports_update(request: Request):
+    """Scarica il registro ufficiale IANA delle porte (unica richiesta a internet, solo su richiesta dell'analista)."""
+    require_header(request)
+    try:
+        return {"ports": ports.update_iana()}
+    except Exception as exc:
+        raise HTTPException(502, f"Download non riuscito ({type(exc).__name__}: {str(exc)[:150]}). Controlla la connessione o scarica il file a mano in data/iana_ports.csv.")
+
+
+@app.post("/api/jobs/{job_id}/port-explain")
+def port_explain(job_id: str, request: Request, body: dict):
+    """Spiegazione con l'IA locale di una porta, a partire da ciò che la cattura fa su quella porta."""
+    require_header(request)
+    proto, port = str(body.get("proto", "tcp")).lower(), body.get("port")
+    if proto not in ("tcp", "udp") or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise HTTPException(400, "Porta non valida")
+    with database(job_id, "zeek") as db:
+        cols = conn_columns(db)
+        stats = diagnose.port_stats(db, cols, bytes_sql(cols), proto, port) if cols else {}
+    try:
+        return {"answer": ai.explain_port(ports.lookup(port, proto), stats, str(body.get("model", ""))), "stats": stats}
+    except ai.AIError as exc:
+        raise HTTPException(503, str(exc))
+
+
+@app.get("/api/jobs/{job_id}/unknown")
+def unknown_traffic(job_id: str):
+    """Rapporto sul traffico senza servizio riconosciuto: porte, stati, sorgenti e log di protocollo di Zeek."""
+    with database(job_id, "zeek") as db:
+        cols = conn_columns(db)
+        if cols is None:
+            raise HTTPException(404, "Questa analisi non ha il log delle connessioni di Zeek")
+        report = diagnose.run(db, cols, bytes_sql(cols))
+    return {"data": report, "text": diagnose.as_text(report)}
+
+
 @app.get("/api/jobs/{job_id}/charts")
 def charts(job_id: str):
     key = ("charts", job_id)
@@ -1158,9 +1289,10 @@ def charts(job_id: str):
                         f' SELECT "id.orig_h" AS host, coalesce({o}, 0) AS sent, coalesce({r}, 0) AS received FROM zeek_conn'
                         f' UNION ALL SELECT "id.resp_h", coalesce({r}, 0), coalesce({o}, 0) FROM zeek_conn)'
                         " GROUP BY host ORDER BY sum(sent) + sum(received) DESC LIMIT 10"))
-                label = "coalesce(service, '(non riconosciuto)')" if "service" in cols else "proto"
+                label = ics.service_label_sql(cols, b if b != "0" else "0")
                 out["services"] = rows(db.execute(
-                    f"SELECT {label} AS label, count(*) AS conns, sum({b}) AS bytes FROM zeek_conn GROUP BY 1 ORDER BY 2 DESC LIMIT 10"))
+                    f"SELECT {label} AS label, count(*) AS conns, sum({b}) AS bytes FROM {ics.conn_rel(db, cols)} GROUP BY 1 ORDER BY 2 DESC LIMIT 10"))
+                out["industrial"] = industrial(db, cols, b)
                 if "proto" in cols:
                     out["protocols"] = rows(db.execute(
                         f"SELECT proto AS label, count(*) AS conns, sum({b}) AS bytes FROM zeek_conn GROUP BY 1 ORDER BY 2 DESC"))
@@ -1172,6 +1304,78 @@ def charts(job_id: str):
                                                      (1e6, "< 1 MB"), (1e7, "< 10 MB")], ">= 10 MB")
         memo[key] = out
     return memo[key]
+
+
+TL_SPLITS = {"none": None, "service": "service", "proto": "proto", "state": "conn_state"}
+
+
+@app.get("/api/jobs/{job_id}/timeline")
+def timeline_api(job_id: str, start: float | None = None, end: float | None = None, buckets: int = 80,
+                 metric: str = "conns", split: str = "none", host: str = ""):
+    """Serie temporali per la timeline interattiva: connessioni/byte (log Zeek) o pacchetti/byte (indice pacchetti),
+    nell'intervallo [start, end], divise in al massimo 6 serie più «altri»."""
+    buckets = min(max(buckets, 10), 300)
+    if metric not in ("conns", "bytes", "packets", "pkt_bytes") or split not in TL_SPLITS:
+        raise HTTPException(400, "Parametri non validi")
+    try:
+        host = str(ipaddress.ip_address(host.strip())) if host.strip() else ""
+    except ValueError:
+        raise HTTPException(400, "Indirizzo IP non valido")
+    from_packets = metric in ("packets", "pkt_bytes")
+    with database(job_id, "packets" if from_packets else "zeek") as db:
+        if from_packets:
+            table, cols = "packets", {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+            tcol, ocol, rcol = "ts", "src_ip", "dst_ip"
+            value = "length" if metric == "pkt_bytes" else "1"
+            label = "coalesce(transport, 'altro')" if split != "none" else "'tutto'"
+        else:
+            cols = conn_columns(db)
+            if cols is None:
+                return {"available": False}
+            table, tcol, ocol, rcol = (ics.conn_rel(db, cols) if split == "service" else "zeek_conn"), "ts", '"id.orig_h"', '"id.resp_h"'
+            size = bytes_sql(cols)
+            if metric == "bytes" and size == "0":
+                raise HTTPException(409, "Zeek non ha registrato i byte per queste connessioni")
+            value = size if metric == "bytes" else "1"
+            col = TL_SPLITS[split]
+            if split == "service":
+                label = ics.service_label_sql(cols, size)
+            elif col and col in cols:
+                label = f"coalesce(CAST({col} AS VARCHAR), '-')"
+            else:
+                label = "'tutto'"
+        lo, hi = db.execute(f"SELECT min({tcol}), max({tcol}) FROM {table}").fetchone()
+        if lo is None:
+            return {"available": False}
+        a = lo if start is None else max(start, lo)
+        b = hi if end is None else min(end, hi)
+        if b <= a:
+            b = a + 1
+        step = (b - a) / buckets
+        where, params = [f"{tcol} >= ? AND {tcol} <= ?"], [a, b]
+        if host:
+            where.append(f"({ocol} = ? OR {rcol} = ?)")
+            params += [host, host]
+        data = db.execute(
+            f"SELECT least(floor(({tcol} - ?) / ?), ?)::INT AS bk, {label} AS lab, count(*), sum({value}) FROM {table} "
+            f"WHERE {' AND '.join(where)} GROUP BY 1, 2", [a, step, buckets - 1] + params).fetchall()
+    use = 1 if metric in ("conns", "packets") else 2
+    index = 2 if use == 1 else 3
+    totals: dict[str, float] = {}
+    for bk, lab, n, v in data:
+        totals[lab] = totals.get(lab, 0) + float((n if use == 1 else v) or 0)
+    top = [k for k, _ in sorted(totals.items(), key=lambda kv: -kv[1])[:6]]
+    series = {k: [0] * buckets for k in top}
+    if len(totals) > len(top):
+        series["altri"] = [0] * buckets
+    for row in data:
+        bk, lab = row[0], row[1]
+        series[lab if lab in series else "altri"][bk] += float(row[index] or 0)
+    names = list(series)
+    return {"available": True, "start": a, "end": b, "full_start": lo, "full_end": hi, "step": step, "buckets": buckets,
+            "metric": metric, "split": split, "host": host, "has_packets": jobs[job_id].get("index") == "pronto",
+            "series": [{"name": n, "values": [int(v) for v in series[n]]} for n in names],
+            "total": [int(sum(series[n][i] for n in names)) for i in range(buckets)]}
 
 
 @app.get("/api/jobs/{job_id}/network")

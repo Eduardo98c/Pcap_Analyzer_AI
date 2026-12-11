@@ -680,6 +680,112 @@ class Tests(unittest.TestCase):
         self.assertNotIn("0000  50", digest)
         deauth = next(f for f in found["items"] if "deautenticazione" in f["title"])
         self.assertEqual(deauth["packet_filter"], {"mac": ap, "mac_peer": sta})
+        import dossier
+        db = duckdb.connect(":memory:")
+        db.execute(f"ATTACH '{work / 'packets.duckdb'}' AS pk (READ_ONLY)")
+        d = dossier.build_mac(db, ap, found["items"], {}, True)
+        self.assertEqual(d["kind"], "mac")
+        self.assertEqual(d["l2"]["packets"], 25)
+        self.assertEqual([x["mac"] for x in d["l2"]["peers"]], [sta])
+        self.assertEqual(d["wifi"]["networks"][0]["ssid"], "HTB-Wireless")
+        self.assertEqual(d["wifi"]["deauth"], 20)
+        self.assertTrue(any("deautenticazione" in x["title"] for x in d["chronology"]))
+        self.assertIn("HTB-Wireless", dossier.as_text(d))
+        self.assertEqual(dossier.build_mac(db, "00:00:00:00:00:09", [], {}, True)["l2"], None)
+
+    def test_industrial_protocols_detected_and_inferred_from_port(self):
+        import duckdb
+        import app
+        import ics
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, service VARCHAR, orig_bytes BIGINT, resp_bytes BIGINT)')
+        rows = [(1, "a", "10.0.0.1", "10.0.0.9", 502, "tcp", "modbus", 10, 20),
+                (2, "b", "10.0.0.2", "10.0.0.9", 502, "tcp", None, 5, 5),
+                (3, "c", "10.0.0.3", "10.0.0.8", 102, "tcp", "", 1, 1),
+                (4, "d", "10.0.0.3", "10.0.0.7", 80, "tcp", "http", 1, 1),
+                (5, "e", "10.0.0.66", "10.0.0.9", 502, "tcp", None, 0, 0),
+                (6, "f", "10.0.0.66", "10.0.0.8", 9999, "tcp", None, 0, 0)]
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+        out = {r["name"]: r for r in app.industrial(db, cols, app.bytes_sql(cols))}
+        self.assertEqual(out["Modbus"]["conns"], 3)
+        self.assertEqual((out["Modbus"]["detected"], out["Modbus"]["inferred"], out["Modbus"]["attempts"]), (1, 1, 1))
+        self.assertEqual(out["S7comm (Siemens)"]["inferred"], 1)
+        self.assertNotIn("HTTP", out)
+        labels = dict(db.execute(f"SELECT uid, {ics.service_label_sql(cols, app.bytes_sql(cols))} FROM zeek_conn").fetchall())
+        self.assertEqual((labels["a"], labels["b"], labels["d"]), ("modbus", "Modbus (da porta)", "http"))
+        self.assertEqual((labels["e"], labels["f"]), (ics.NO_DATA_LABEL, ics.NO_DATA_LABEL))  # scansione su 502 e porta qualunque senza dati
+
+    def test_port_lookup_builtin_and_iana_cache(self):
+        import io
+        import tempfile
+        import ports
+        self.assertEqual(ports.lookup(502, "tcp")["name"], "modbus")
+        self.assertEqual(ports.lookup(55555, "tcp")["name"], "porta dinamica")
+        self.assertEqual(ports.lookup(12345, "tcp")["name"], "")  # sconosciuta: nessun nome inventato
+        csv_data = b"Service Name,Port Number,Transport Protocol,Description\nexample-svc,12345,tcp,Servizio di prova\n"
+
+        class Res(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with tempfile.TemporaryDirectory() as tmp:
+            old = ports.IANA_FILE
+            ports.IANA_FILE = Path(tmp) / "iana.csv"
+            try:
+                self.assertEqual(ports.update_iana(lambda req, timeout: Res(csv_data)), 1)
+                found = ports.lookup(12345, "tcp")
+                self.assertEqual((found["name"], found["source"]), ("example-svc", "registro IANA"))
+                with self.assertRaises(ValueError):
+                    ports.update_iana(lambda req, timeout: Res(b"<html>no</html>"))
+            finally:
+                ports.IANA_FILE = old
+                ports._iana = None
+        self.assertTrue(all(l["url"].startswith("https://") for l in ports.lookup(4001, "tcp")["links"]))
+
+    def test_port_stats_for_ai(self):
+        import duckdb
+        import app
+        import diagnose
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, service VARCHAR, conn_state VARCHAR, orig_bytes BIGINT, resp_bytes BIGINT)')
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (1, "a", "1.1.1.1", "10.0.0.1", 4001, "tcp", None, "SF", 100, 100), (2, "b", "1.1.1.1", "10.0.0.2", 4001, "tcp", None, "S0", 60, 0)])
+        cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+        st = diagnose.port_stats(db, cols, app.bytes_sql(cols), "tcp", 4001)
+        self.assertEqual((st["connessioni"], st["con_dati"], st["senza_dati"], st["destinazioni"]), (2, 1, 1, 2))
+        self.assertEqual(st["stati"], {"SF": 1, "S0": 1})
+
+    def test_severity_orders_are_not_mixed(self):
+        self.assertEqual(findings.SEVERITIES[0], "critica")  # l'elenco dei problemi parte dai più gravi
+        self.assertEqual(findings.scan_severity(20000, 1, 0), "critica")
+        self.assertEqual(findings.scan_severity(10, 1, 0), "bassa")
+        self.assertEqual(findings.flood_severity(12, 0), "alta")
+
+    def test_unknown_traffic_report(self):
+        import duckdb
+        import app
+        import diagnose
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, service VARCHAR, conn_state VARCHAR, orig_bytes BIGINT, resp_bytes BIGINT)')
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (1, "a", "1.1.1.1", "10.0.0.1", 445, "tcp", None, "SF", 100, 100),
+            (2, "b", "1.1.1.1", "10.0.0.2", 445, "tcp", None, "SF", 100, 100),
+            (3, "c", "9.9.9.9", "10.0.0.1", 502, "tcp", None, "S0", 60, 0),
+            (4, "d", "9.9.9.9", "10.0.0.2", 502, "tcp", None, "REJ", 60, 40),
+            (6, "g", "7.7.7.7", "10.0.0.5", 502, "tcp", None, "SF", 50, 50),
+            (5, "e", "1.1.1.1", "10.0.0.3", 80, "tcp", "http", "SF", 10, 10)])
+        db.execute("CREATE TABLE zeek_http (ts DOUBLE, uid VARCHAR)"); db.execute("INSERT INTO zeek_http VALUES (1, 'e')")
+        db.execute("CREATE TABLE zeek_modbus (ts DOUBLE, uid VARCHAR)"); db.execute("INSERT INTO zeek_modbus VALUES (1, 'g')")
+        cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+        d = diagnose.run(db, cols, app.bytes_sql(cols))
+        # g è classificata dal log modbus anche se conn.log ha il servizio vuoto; c e d (S0/REJ con byte di intestazione) sono senza dati
+        self.assertEqual((d["total"], d["unknown"], d["unknown_data"], d["unknown_nodata"]), (6, 4, 2, 2))
+        self.assertEqual(d["ports_data"][0]["name"], "smb")
+        self.assertEqual(d["ports_nodata"][0]["name"], "modbus")
+        self.assertEqual(sorted(d["zeek_logs"]), [("http", 1), ("modbus", 1)])
+        self.assertIn("senza dati", diagnose.as_text(d))
+        ind = {r["name"]: r for r in app.industrial(db, cols, app.bytes_sql(cols))}
+        self.assertEqual((ind["Modbus"]["detected"], ind["Modbus"]["attempts"]), (1, 2))
 
     def test_scans_are_grouped_per_source_with_scaled_severity(self):
         import duckdb
