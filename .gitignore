@@ -6,3 +6,5 @@ analisi/
 *.pcapng
 settings.json
 selftest_report/
+data/
+ai_mode.json
