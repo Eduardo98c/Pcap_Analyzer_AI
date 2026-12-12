@@ -955,23 +955,48 @@ const linesOf = text => text.split("\n").map(l => l.trim()).filter(l => l && !l.
   return i < 0 ? {net: l, name: ""} : {net: l.slice(0, i), name: l.slice(i).trim()};
 });
 const toText = entries => entries.map(e => `${e.net}${(e.name || e.note) ? "  " + (e.name || e.note) : ""}`).join("\n");
+// Server esposti: «IP o rete  [porte]  nome»; le porte sono facoltative («80,443» o «8000-8100»), senza porte vale per tutte.
+const PORTS_RE = /^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$/;
+const exposedOf = text => linesOf(text).map(e => {
+  const [first, ...rest] = e.name.split(/\s+/);
+  return PORTS_RE.test(first || "") ? {net: e.net, ports: first, note: rest.join(" ")} : {net: e.net, ports: "", note: e.name};
+});
+const exposedText = entries => entries.map(e => [e.net, e.ports, e.note].filter(Boolean).join("  ")).join("\n");
 
 async function perimeter() {
   const cfg = await api("/api/settings");
-  const mine = keep("perimetro.mio", el("textarea", {rows: 8, value: toText(cfg.perimeter), spellcheck: false,
-    placeholder: "192.168.1.0/24  uffici\n10.20.0.0/16  server\n203.0.113.7  sito web"}));
-  const trusted = keep("perimetro.fidati", el("textarea", {rows: 5, value: toText(cfg.trusted.map(e => ({net: e.net, name: e.note}))), spellcheck: false,
-    placeholder: "192.168.1.5  scanner di vulnerabilità"}));
+  const area = (key, value, rows, placeholder) => keep(key, el("textarea", {rows, value, spellcheck: false, placeholder}));
+  const mine = area("perimetro.mio", toText(cfg.perimeter), 5, "192.168.1.0/24  uffici\n10.20.0.0/16  server\n203.0.113.7  sito web");
+  const exposed = area("perimetro.esposti", exposedText(cfg.exposed || []), 4, "203.0.113.7  80,443  sito web\n10.20.0.5  22  bastion SSH\n10.20.0.9  sistema SCADA (tutte le porte)");
+  const outbound = area("perimetro.uscita", toText((cfg.outbound || []).map(e => ({net: e.net, name: e.note}))), 4, "192.168.1.0/24  postazioni degli uffici\n10.20.0.30  server aggiornamenti");
+  const trusted = area("perimetro.fidati", toText(cfg.trusted.map(e => ({net: e.net, name: e.note}))), 4, "198.51.100.20  scanner di vulnerabilità del fornitore\n192.168.1.5  scanner interno");
   const msg = el("p", {});
   const scanMin = keep("perimetro.scan", el("input", {type: "number", min: 20, max: 65535, value: cfg.scan_min, style: "width:110px"}));
-  const save = btn("Salva e rianalizza", async () => {
+  const scanOut = keep("perimetro.scanout", el("select", {}, ...[["normal", "Come le altre scansioni"], ["lower", "Gravità ridotta di un livello"], ["ignore", "Non segnalarle"]]
+    .map(([v, t]) => el("option", {value: v, textContent: t, selected: (cfg.scan_out || "lower") === v}))));
+  const save = label => btn(label, async () => {
     try {
       await api("/api/settings", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
-        body: JSON.stringify({perimeter: linesOf(mine.value), trusted: linesOf(trusted.value).map(e => ({net: e.net, note: e.name})), scan_min: scanMin.value})});
+        body: JSON.stringify({perimeter: linesOf(mine.value), trusted: linesOf(trusted.value).map(e => ({net: e.net, note: e.name})), scan_min: scanMin.value,
+          scan_out: scanOut.value, exposed: exposedOf(exposed.value), outbound: linesOf(outbound.value).map(e => ({net: e.net, note: e.name}))})});
       forget("perimetro."); state.findings = null; msg.textContent = "Salvato: problemi e mappe ricalcolati sui dati già caricati.";
       await draw();
     } catch (e) { msg.textContent = e.message; msg.className = "warn"; }
   }, "primary");
+  const sug = state.job?.zeek === "pronto" ? await api(`/api/jobs/${state.job.id}/perimeter-suggestions`).catch(() => null) : null;
+  // «Suggeriti da questa analisi»: un clic aggiunge la riga alla lista (se non c'è già).
+  const chips = (rows, box, text, label) => {
+    const fresh = (rows || []).filter(r => !r.listed);
+    if (!fresh.length) return [];
+    return [el("div", {className: "sugg"}, el("small", {textContent: "Da questa analisi (clic per aggiungere): "}),
+      ...fresh.map(r => el("button", {type: "button", className: "chipbtn", title: label(r), onclick: ev => {
+        const line = text(r);
+        if (!box.value.split("\n").some(l => l.trim() === line)) box.value = (box.value.trim() ? box.value.trim() + "\n" : "") + line;
+        box.dispatchEvent(new Event("input", {bubbles: true})); ev.target.disabled = true;
+      }}, `+ ${text(r)}`)))];
+  };
+  const section = (n, title, what, effect, example, box, extra = []) => el("div", {className: "card perim"},
+    el("h3", {}, el("span", {className: "step", textContent: n}), title), el("p", {textContent: what}), el("small", {textContent: effect}), box, ...extra);
   let effect = [];
   if (state.job && state.job.zeek === "pronto") {
     const d = await api(`/api/jobs/${state.job.id}/directions`).catch(() => null);
@@ -980,20 +1005,35 @@ async function perimeter() {
         ` · direzione incerta ${num(d.uncertain)}`}),
       el("small", {textContent: "Il verso è quello del primo pacchetto visto (originatore Zeek). Le connessioni TCP che non iniziano con un SYN (cattura partita a metà) sono marcate «incerte»: il verso potrebbe essere invertito."})];
   }
-  return [el("h2", {textContent: "Perimetro e host fidati"}),
-    el("p", {textContent: cfg.custom ? "Perimetro personalizzato attivo: «mio» è solo ciò che è in lista; «esterno» è tutto il resto (esclusi loopback, link-local, multicast, broadcast)."
-      : "Nessun perimetro impostato: si usano le reti private standard (10.x, 172.16-31.x, 192.168.x) come «mie»."}),
-    el("h3", {textContent: "I miei IP e reti"}),
-    el("small", {textContent: "Uno per riga: IP o rete CIDR, poi un nome facoltativo. Righe che iniziano con # ignorate. Inbound = parte da fuori verso di te, outbound = parte da un tuo IP."}),
-    mine,
-    el("h3", {textContent: "Host fidati"}),
-    el("small", {textContent: "I problemi che hanno come sorgente questi IP (es. il tuo scanner) sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu."}),
-    trusted,
-    el("h3", {textContent: "Soglia delle scansioni"}),
-    el("small", {textContent: "Una sorgente viene segnalata come scansione solo se prova almeno questo numero di porte (o host) diversi senza riuscire a connettersi. "
-      + "Consigliato 100–200: sotto, di solito sono scanner di vulnerabilità o controlli veloci. La gravità cresce con la dimensione: sotto 500 bassa, da 500 media, da 1000 alta, da 10000 critica."}),
-    el("div", {className: "toolbar"}, el("label", {}, "Soglia minima ", scanMin)),
-    el("div", {className: "toolbar"}, save), msg, ...effect, ...(await rulesCard()),
+  return [el("h2", {textContent: "Perimetro, server esposti, host in uscita e scanner"}),
+    el("div", {className: "card"}, el("p", {textContent: "Qui dici all'app com'è fatta la tua rete, così capisce cosa è normale. Quattro elenchi, tutti facoltativi, uno per riga: «IP o rete  nome». "
+      + "Le righe che iniziano con # sono ignorate. Dopo aver salvato, i problemi si ricalcolano da soli (Zeek non si rifà)."}),
+      el("pre", {className: "pre", textContent: "   INTERNET  ──(inbound)──▶  [ server esposti ]  ┐\n"
+        + "   scanner noti ─(inbound)─▶                     ├─ il TUO perimetro\n"
+        + "   INTERNET  ◀─(outbound)──  [ host in uscita ]  ┘"}),
+      el("small", {textContent: cfg.custom ? "Perimetro personalizzato attivo: «mio» è solo ciò che è nel primo elenco; «esterno» è tutto il resto (esclusi loopback, link-local, multicast, broadcast)."
+        : "Nessun perimetro impostato: si usano le reti private standard (10.x, 172.16-31.x, 192.168.x) come «mie»."}),
+      el("div", {className: "toolbar"}, save("Salva e rianalizza"), msg)),
+    section("1", "I miei IP e reti", "Tutto ciò che è tuo: reti interne e IP pubblici che ti appartengono.",
+      "Serve a distinguere inbound (da fuori verso di te), outbound (da te verso fuori) e traffico interno.", "", mine),
+    section("2", "Server raggiungibili da fuori (inbound attesi)", "I tuoi IP che devono ricevere sessioni da internet, con le porte se vuoi limitarle: «IP  80,443  nome». "
+      + "Senza porte vale per tutte.",
+      "Se compili questo elenco, ogni sessione dall'esterno verso un IP o una porta che NON c'è diventa un problema («Esposizione»). Vuoto = nessun controllo.", "", exposed,
+      chips(sug?.exposed, exposed, r => `${r.ip}  ${r.port}`, r => `${r.proto}/${r.port}: ${num(r.n)} sessioni da ${num(r.sources)} IP esterni`)),
+    section("3", "Host che escono verso internet (outbound normali)", "I tuoi IP che è normale vedere connettersi all'esterno (postazioni, server di aggiornamento…).",
+      "Se uno di questi prova molti bersagli esterni non viene segnalato come scanner. Le scansioni verso la rete interna restano segnalate.", "", outbound,
+      chips(sug?.outbound, outbound, r => r.ip, r => `${num(r.n)} sessioni verso ${num(r.targets)} host esterni`)),
+    section("4", "Scanner autorizzati e host fidati", "IP che possono scansionare o fare cose che sembrano attacchi perché è il loro lavoro (scanner di vulnerabilità, monitoraggio). "
+      + "Di solito sono esterni e arrivano come inbound.",
+      "I problemi che hanno questi IP come sorgente sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu.", "", trusted,
+      chips(sug?.scanners, trusted, r => r.ip, r => `prova ${num(r.ports)} porte su ${num(r.hosts)} host (${num(r.n)} tentativi falliti): aggiungilo solo se è uno scanner tuo`)),
+    el("div", {className: "card perim"}, el("h3", {}, el("span", {className: "step", textContent: "5"}), "Quando segnalare una scansione"),
+      el("small", {textContent: "Soglia: una sorgente è una scansione solo se prova almeno questo numero di porte (o host) diversi senza riuscire a connettersi. "
+        + "Consigliato 100–200. La gravità cresce con la dimensione: sotto 500 bassa, da 500 media, da 1000 alta, da 10000 critica; conta anche il numero di host e di tentativi."}),
+      el("div", {className: "toolbar"}, el("label", {}, "Soglia minima ", scanMin)),
+      el("small", {textContent: "Un tuo IP che prova solo bersagli esterni di solito non è uno scanner. Per gli host non elencati al punto 3:"}),
+      el("div", {className: "toolbar"}, scanOut)),
+    el("div", {className: "toolbar"}, save("Salva e rianalizza"), msg), ...effect, ...(await rulesCard()),
     el("small", {textContent: "Le liste sono globali (file settings.json accanto all'app) e valgono per tutte le analisi. L'analisi IA già eseguita non viene rifatta."})];
 }
 
@@ -1437,6 +1477,7 @@ async function dossierView(ip) {
   out.push(section("8. Conclusione", el("p", {textContent: "L'IA scrive la conclusione partendo da questi dati già raccolti; senza IA le sezioni qui sopra bastano."}), ask, pinned, answer));
   return out;
 }
+
 
 async function rulesCard() {
   const data = await api("/api/rules").catch(() => ({rules: []}));

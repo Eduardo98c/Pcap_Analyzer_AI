@@ -198,3 +198,6 @@ label.inline{display:inline-flex;gap:4px;align-items:center;font-size:12px;color
 .legend span:last-child{white-space:nowrap}
 .portrow>td{background:var(--panel2,var(--bg));padding:12px 16px}.portpanel p{margin:0 0 8px}a.btn{text-decoration:none;display:inline-flex;align-items:center}
 .actions{display:flex;flex-direction:column;gap:4px;align-items:stretch}.actions .btn{padding:3px 10px;font-size:12px;white-space:nowrap}
+.perim h3{display:flex;align-items:center;gap:10px;margin:0 0 6px}.perim p{margin:0 0 4px}.perim textarea{margin-top:8px}
+.step{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px}
+.sugg{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}

@@ -346,6 +346,11 @@ def get_findings(job_id: str) -> dict:
         entry = cache.get(job_id)
         if entry is None or entry[0] != ready or entry[1] != st.version:  # i pacchetti e il perimetro cambiano i risultati
             path = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16] / "packets.duckdb" if ready else None
+            if path:
+                try:  # analisi vecchie: aggiunge i riscontri sugli attacchi web
+                    engine.ensure_web_hits(job_dir(job_id) / "capture.pcap", path)
+                except Exception:
+                    pass
             with database(job_id, "zeek") as db:
                 st.install(db)
                 try:
@@ -506,8 +511,19 @@ def l2_payload(job_id: str, mac: str, peer: str = "") -> list[dict]:
 
 def read_payload(job_id: str, reference: str) -> list[dict]:
     """reference = ID di un problema (P3, M1) oppure uid Zeek."""
+    if isinstance(reference, dict):  # l'IA indica una conversazione: ip + peer (+ porta, protocollo)
+        port = reference.get("porta")
+        return flow_payload(job_id, reference["ip"], reference["peer"], str(reference.get("protocollo") or "").lower(),
+                            int(port) if str(port or "").isdigit() else None)
     reference = reference.strip()
-    match = next((f for f in get_findings(job_id)["items"] if f["id"] == reference.upper()), None)
+    items = get_findings(job_id)["items"]
+    match = next((f for f in items if f["id"] == reference.upper()), None)
+    if not match and (not reference or not re.fullmatch(r"[CF][A-Za-z0-9]{16,17}", reference)):
+        # non è un ID né un uid: una parola del problema («xss») o niente = il problema più grave che combacia
+        words = [w for w in re.split(r"\W+", reference.lower()) if len(w) > 1]
+        pool = [f for f in items if not triage.excluded(f)] or items
+        hits = [f for f in pool if all(w in " ".join(str(f.get(k) or "") for k in ("title", "category", "meaning")).lower() for w in words)]
+        match = (hits or pool or [None])[0]
     flt = (match or {}).get("packet_filter") or {}
     if match and not match["uids"] and flt.get("ip") and flt.get("peer"):  # problemi sui pacchetti (ICMP, manuali)
         return flow_payload(job_id, flt["ip"], flt["peer"], flt.get("proto", ""), flt.get("port"))
@@ -591,7 +607,7 @@ def ai_mode_set(request: Request, body: dict):
 @app.get("/api/settings")
 def get_settings():
     st = current_settings()
-    return {**st.data, "scan_min": findings.SCAN_MIN, "version": st.version, "custom": st.custom}
+    return {**st.data, "scan_min": findings.SCAN_MIN, "scan_out": findings.SCAN_OUT, "version": st.version, "custom": st.custom}
 
 
 @app.put("/api/settings")
@@ -600,13 +616,15 @@ def put_settings(request: Request, body: dict):
     require_header(request)
     try:
         with db_lock:
-            st = settings.save(body.get("perimeter", []), body.get("trusted", []), body["scan_min"] if "scan_min" in body else "keep")
+            st = settings.save(body.get("perimeter", []), body.get("trusted", []), body["scan_min"] if "scan_min" in body else "keep",
+                               body["scan_out"] if "scan_out" in body else "keep",
+                               body["exposed"] if "exposed" in body else "keep", body["outbound"] if "outbound" in body else "keep")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     findings.use_settings(st)
     cache.clear()
     memo.clear()
-    return {**st.data, "scan_min": findings.SCAN_MIN, "version": st.version, "custom": st.custom}
+    return {**st.data, "scan_min": findings.SCAN_MIN, "scan_out": findings.SCAN_OUT, "version": st.version, "custom": st.custom}
 
 
 @app.get("/api/jobs/{job_id}/directions")
@@ -623,6 +641,29 @@ def directions(job_id: str):
         unsure = db.execute(f"SELECT count(*) FROM zeek_conn WHERE {st.direction_where('incerta', cols)}").fetchone()[0]
         total = db.execute("SELECT count(*) FROM zeek_conn").fetchone()[0]
     return {"total": total, "counts": counts, "uncertain": unsure, "custom": st.custom}
+
+
+@app.get("/api/jobs/{job_id}/perimeter-suggestions")
+def perimeter_suggestions(job_id: str):
+    """Da questa analisi: chi riceve sessioni dall'esterno (server esposti), chi esce verso internet e chi sembra scansionare dall'esterno."""
+    st = current_settings()
+    with database(job_id, "zeek") as db:
+        if "zeek_conn" not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+            return {"exposed": [], "outbound": [], "scanners": []}
+        st.install(db)
+        ok = "conn_state NOT IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
+        failed = "conn_state IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
+        inbound, outbound = st.direction_where("inbound"), st.direction_where("outbound")
+        exposed = db.execute(f'SELECT "id.resp_h", "id.resp_p", proto, count(*), count(DISTINCT "id.orig_h") FROM zeek_conn WHERE {inbound} AND {ok} '
+                             'AND proto IN (\'tcp\', \'udp\') GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 15').fetchall()
+        going_out = db.execute(f'SELECT "id.orig_h", count(*), count(DISTINCT "id.resp_h") FROM zeek_conn WHERE {outbound} AND {ok} '
+                               "GROUP BY 1 ORDER BY 2 DESC LIMIT 15").fetchall()
+        scanners = db.execute(f'SELECT "id.orig_h", count(DISTINCT "id.resp_p"), count(DISTINCT "id.resp_h"), count(*) FROM zeek_conn '
+                              f"WHERE {inbound} AND {failed} GROUP BY 1 HAVING count(DISTINCT \"id.resp_p\") >= 20 OR count(DISTINCT \"id.resp_h\") >= 20 "
+                              "ORDER BY 4 DESC LIMIT 10").fetchall()
+    return {"exposed": [{"ip": ip, "port": p, "proto": pr, "n": n, "sources": s, "listed": st.is_exposed(ip, p)} for ip, p, pr, n, s in exposed],
+            "outbound": [{"ip": ip, "n": n, "targets": t, "listed": st.outbound.contains(ip)} for ip, n, t in going_out],
+            "scanners": [{"ip": ip, "ports": p, "hosts": h, "n": n, "listed": st.is_trusted(ip)} for ip, p, h, n in scanners]}
 
 
 @app.post("/api/jobs/{job_id}/triage-similar")

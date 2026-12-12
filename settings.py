@@ -53,6 +53,42 @@ def clean_entries(raw, key: str, label: str) -> list[dict]:
     return out
 
 
+def parse_ports(text) -> list[tuple[int, int]]:
+    """«80,443,8000-8100» -> [(80, 80), (443, 443), (8000, 8100)]; vuoto = tutte le porte."""
+    out = []
+    for part in str(text or "").replace(" ", "").split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?", part)
+        if not m or not (0 <= int(m[1]) <= int(m[2] or m[1]) <= 65535):
+            raise ValueError(f"porte non valide: '{str(text)[:40]}' (esempio: 80,443,8000-8100)")
+        out.append((int(m[1]), int(m[2] or m[1])))
+    return out
+
+
+def clean_exposed(raw) -> list[dict]:
+    """Server raggiungibili da fuori: {net, ports: "80,443" (vuoto = tutte), note}."""
+    if not isinstance(raw, list):
+        raise ValueError("Server esposti: formato non valido")
+    if len(raw) > MAX_ENTRIES:
+        raise ValueError(f"Server esposti: al massimo {MAX_ENTRIES} voci")
+    out, seen = [], set()
+    for i, item in enumerate(raw, 1):
+        item = item if isinstance(item, dict) else {"net": item}
+        try:
+            net = parse_net(item.get("net", ""))
+            ports = parse_ports(item.get("ports", ""))
+        except ValueError as exc:
+            raise ValueError(f"Server esposti, voce {i}: {exc}")
+        text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ports)
+        if (str(net), text) in seen:
+            continue
+        seen.add((str(net), text))
+        note = "".join(c for c in str(item.get("note", item.get("name", "")) or "") if ord(c) >= 32).strip()[:80]
+        out.append({"net": str(net), "ports": text, "note": note})
+    return out
+
+
 class Nets:
     def __init__(self, entries: list[dict]):
         self.nets = [ipaddress.ip_network(e["net"]) for e in entries]
@@ -82,6 +118,8 @@ class State:
         self.data = data
         self.perimeter = Nets(data["perimeter"])
         self.trusted = Nets(data["trusted"])
+        self.outbound = Nets(data.get("outbound", []))
+        self.exposed = [(ipaddress.ip_network(e["net"]), parse_ports(e["ports"]), e["note"]) for e in data.get("exposed", [])]
         self.version = hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:10]
 
     @property
@@ -106,6 +144,15 @@ class State:
                 return False
             return not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or ip == "255.255.255.255")
         return not DEFAULT_MINE.match(ip)
+
+    def is_exposed(self, ip, port) -> bool:
+        """L'IP (e la porta, se indicata) è dichiarato come raggiungibile da fuori."""
+        try:
+            addr = ipaddress.ip_address(str(ip))
+        except ValueError:
+            return False
+        return any(addr.version == n.version and addr in n and (not ranges or any(a <= int(port or -1) <= b for a, b in ranges))
+                   for n, ranges, _ in self.exposed)
 
     def is_trusted(self, ip) -> bool:
         return bool(ip) and bool(self.trusted) and self.trusted.contains(str(ip))
@@ -174,11 +221,27 @@ def _scan_min(value, strict=True) -> dict:
     return {"scan_min": n}
 
 
+SCAN_OUT = ("normal", "lower", "ignore")
+
+
+def _scan_out(value, strict=True) -> dict:
+    """Come trattare le scansioni che partono da un IP del perimetro verso bersagli solo esterni."""
+    if value in (None, ""):
+        return {}
+    if value not in SCAN_OUT:
+        if strict:
+            raise ValueError("Scansioni in uscita: scegli normal, lower o ignore")
+        return {}
+    return {"scan_out": value}
+
+
 def _read() -> dict:
     try:
         raw = json.loads(PATH.read_text(encoding="utf-8"))
         return {"perimeter": clean_entries(raw.get("perimeter", []), "name", "Perimetro"),
-                "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati"), **_scan_min(raw.get("scan_min"), strict=False)}
+                "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati"), **_scan_min(raw.get("scan_min"), strict=False),
+                **_scan_out(raw.get("scan_out"), strict=False),
+                "exposed": clean_exposed(raw.get("exposed", [])), "outbound": clean_entries(raw.get("outbound", []), "note", "Host in uscita")}
     except (OSError, ValueError, AttributeError):
         return {"perimeter": [], "trusted": []}
 
@@ -196,10 +259,13 @@ def state() -> State:
         return _cache["state"]
 
 
-def save(perimeter, trusted, scan_min="keep") -> State:
+def save(perimeter, trusted, scan_min="keep", scan_out="keep", exposed="keep", outbound="keep") -> State:
     data = {"perimeter": clean_entries(perimeter, "name", "Perimetro"),
             "trusted": clean_entries(trusted, "note", "Host fidati"),
-            **(_scan_min(scan_min) if scan_min != "keep" else _scan_min(state().data.get("scan_min"), strict=False))}
+            **(_scan_min(scan_min) if scan_min != "keep" else _scan_min(state().data.get("scan_min"), strict=False)),
+            **(_scan_out(scan_out) if scan_out != "keep" else _scan_out(state().data.get("scan_out"), strict=False)),
+            "exposed": clean_exposed(state().data.get("exposed", []) if exposed == "keep" else exposed),
+            "outbound": clean_entries(state().data.get("outbound", []) if outbound == "keep" else outbound, "note", "Host in uscita")}
     fd, tmp = tempfile.mkstemp(dir=PATH.parent, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)

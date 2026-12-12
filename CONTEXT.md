@@ -418,3 +418,26 @@ Scelta: logica deterministica (niente IA per i fatti: i modelli da 4B ragionano 
 - Effetti: timeout delle chiamate 1800 s invece di 300 (`call`), `max_tokens` ≤ 450 (`complete`), regola di sistema «massimo 120 parole» (`system()`), limiti di testo ridotti con `lite()` (`compact`, `packet_digest`, dossier, report con ~4 problemi invece di 12), chat con `scale` iniziale 0.4, al massimo 2 giri e 1 strumento per giro.
 - Per usare l'IA di un altro PC in rete: variabile `AI_ENDPOINT=http://IP:1234`.
 - (41f) Scheda «Protocolli industriali»: la tabella elenca solo i protocolli con connessioni riconosciute da Zeek o dedotte con dati; quelli con soli tentativi compaiono in una riga di nota («probabili scansioni»). Se non c'è nulla, messaggio esplicito.
+
+### 45. Scansioni in uscita dal perimetro
+- `settings.json` ha anche `scan_out` (`normal|lower|ignore`, predefinito `lower`); `findings.SCAN_OUT` (impostato da `use_settings`). In `findings.scans`: se la sorgente è un IP «mio» (`internal()`, perimetro o reti private) e **tutti** i bersagli sono esterni (`external()`), la scansione è «in uscita»: `ignore` la salta, `lower` scende di un livello (`ASCENDING`) e il significato aggiunge una nota. Le scansioni verso l'interno o dall'esterno non cambiano. Per escludere del tutto un IP restano gli «Host fidati».
+- «Salva e rianalizza» in Perimetro invalida cache e memo (`settings.version`): problemi e mappe si ricalcolano sui dati già caricati, Zeek non viene rifatto. UI: selettore «Scansioni in uscita dai miei IP». Test `test_outbound_scans_from_my_hosts_are_softened`.
+
+## 46. Perimetro in quattro elenchi (UX chiara)
+- `settings.json` ora ha: `perimeter` (i miei IP/reti), `exposed` (server raggiungibili da fuori: `{net, ports:"80,443,8000-8100", note}`, porte facoltative), `outbound` (host che escono: `{net, note}`), `trusted` (scanner autorizzati / host fidati), più `scan_min`, `scan_out`.
+- `settings.py`: `parse_ports`, `clean_exposed`, `State.exposed/outbound`, `State.is_exposed(ip, port)`; `save(..., exposed, outbound)`.
+- `findings.py`: `STATE` globale; `scans()` salta le scansioni di host in `outbound` verso soli esterni; nuova regola `unlisted_inbound` (categoria «Esposizione»): solo se `exposed` è non vuoto, segnala sessioni stabilite esterno→interno verso IP/porta non elencati (alta se porta sensibile, altrimenti media). Richiede `st.install(db)` (tabella TEMP `ipclass`).
+- `GET /api/jobs/{id}/perimeter-suggestions`: candidati (server più contattati da fuori con porta, host che escono, probabili scanner esterni) con flag `listed`.
+- UI `perimeter()` (static/app.js): schema, 4 schede numerate con spiegazione, chip «clic per aggiungere», soglia scansione e policy `scan_out`; riga server: `IP  porte  nome`.
+- Test: `test_exposed_servers_and_outbound_list` (39 test totali).
+
+## 47. Attacchi web (XSS, SQLi, traversal, injection...)
+- `webattacks.py`: firme (`SIGNATURES`: xss, sqli, traversal, cmdi, log4shell, shellshock, ssrf, webshell, ssti, xxe, tool) applicate ai payload TCP **diretti verso porte web** (`WEB_PORTS`, senza 443/8443) o che iniziano con un metodo HTTP. Le risposte (`HTTP/`) e i payload binari/TLS sono ignorati. Testo decodificato (%xx fino a 2 volte) e in minuscolo; segreti oscurati negli estratti.
+- Prefiltri per le prestazioni (`candidate`, `GATES`): sovrapprezzo misurato ~+1 s ogni 60k pacchetti di testo su porte web.
+- `reader.write_index(..., web_tsv)` scrive i riscontri; `engine.build_index` crea sempre la tabella `webhits` in packets.duckdb (vuota se nessun riscontro; assente = indice vecchio → nota in `skipped`, serve ricaricare il PCAP).
+- `findings.web_attacks` (prima in `PACKET_RULES`, categoria «Attacchi web»): un problema per (src, dst, porta, tipo); gravità base per tipo (+1 se ≥20 richieste, tetto «alta»). Indica il tentativo, non l'esito.
+- Limiti: firme spezzate fra segmenti TCP non viste; niente HTTPS cifrato; falsi positivi possibili su editor di codice/JS legittimi in POST (gravità media).
+- Test: `test_web_attacks` (40 test totali).
+- 47b. Analisi create prima del rilevatore: `get_findings` chiama `engine.ensure_web_hits(capture.pcap, packets.duckdb)` che rilegge il PCAP (`reader.write_web`) e crea `webhits` senza rifare indice/Zeek; poi i problemi si ricalcolano. Test incluso in `test_web_attacks`.
+- 47c. Chat IA, strumento `leggi_payload`: non richiede più un uid. Accetta `riferimento` (ID problema, uid Zeek, o parola del titolo come «xss» → problema non scartato più grave che combacia; vuoto = il più grave), oppure `ip`+`peer` (+`porta`, `protocollo`) → `app.read_payload` riceve un dict e usa `flow_payload`. Un uid Zeek è riconosciuto da `^[CF][A-Za-z0-9]{16,17}$`.
+- 47d. `webattacks.exfil`: segnale «cookie nell'URL» (esfiltrazione dopo un XSS eseguito nel browser): parametro `cookie/cookies/...=valore(≥8)` sempre; `c/session/sid/token/auth=` solo se Origin/Referer ha un host diverso dall'header Host. Tipo `cookieexfil`, gravità alta; valori oscurati negli estratti (SECRET include cookie/sid/session).

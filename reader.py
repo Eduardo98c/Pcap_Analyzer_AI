@@ -4,6 +4,7 @@ import os
 import struct
 from functools import lru_cache
 
+import webattacks
 import wifi
 
 COLUMNS = {"frame": "BIGINT", "ts": "DOUBLE", "length": "INTEGER", "src_ip": "VARCHAR",
@@ -195,11 +196,13 @@ def records(f):
     raise CaptureError("il file non è un pcap o pcapng")
 
 
-def write_index(pcap, tsv, progress=lambda fraction: None, wifi_tsv=None):
-    """Scrive l'indice in TSV (e, se richiesto, le righe Wi-Fi in wifi_tsv). Ritorna (pacchetti, avviso)."""
-    size, count, warning = max(pcap.stat().st_size, 1), 0, ""
+def write_index(pcap, tsv, progress=lambda fraction: None, wifi_tsv=None, web_tsv=None):
+    """Scrive l'indice in TSV (e, se richiesto, le righe Wi-Fi in wifi_tsv e gli attacchi web trovati nei payload in web_tsv).
+    Ritorna (pacchetti, avviso)."""
+    size, count, warning, web_hits = max(pcap.stat().st_size, 1), 0, "", 0
     with pcap.open("rb", buffering=1 << 20) as f, tsv.open("w", newline="\n") as out, \
-            (wifi_tsv.open("w", newline="\n") if wifi_tsv else open(os.devnull, "w")) as wout:
+            (wifi_tsv.open("w", newline="\n") if wifi_tsv else open(os.devnull, "w")) as wout, \
+            (web_tsv.open("w", newline="\n") if web_tsv else open(os.devnull, "w")) as webout:
         try:
             for ts, length, offset, linktype, data in records(f):
                 count += 1
@@ -210,6 +213,14 @@ def write_index(pcap, tsv, progress=lambda fraction: None, wifi_tsv=None):
                 fields = decode(data, linktype)
                 out.write("\t".join("" if v is None else str(v) for v in (
                     count, f"{ts:.9f}", length, *fields, offset, len(data), linktype)) + "\n")
+                if web_tsv and fields[4] == "tcp" and web_hits < webattacks.MAX_HITS:
+                    ip = ip_payload(data, linktype)
+                    if ip and ip[2] == 6 and not ip[4] and len(ip[6]) > 20:
+                        tcp = ip[6]
+                        body = tcp[(tcp[12] >> 4) * 4:] if len(tcp) > 12 else b""
+                        for ident, sample in webattacks.scan(body, fields[3]):
+                            webout.write(webattacks.tsv_line(count, ts, fields[0], fields[1], fields[3], ident, sample))
+                            web_hits += 1
                 if count % 100_000 == 0:
                     progress(offset / size)
         except (CaptureError, struct.error) as exc:
@@ -217,6 +228,27 @@ def write_index(pcap, tsv, progress=lambda fraction: None, wifi_tsv=None):
                 raise CaptureError(str(exc)) from exc
             warning = f"lettura interrotta dopo {count} pacchetti: {exc}"
     return count, warning
+
+
+def write_web(pcap, tsv):
+    """Solo gli attacchi web (per analisi create prima del rilevatore): rilegge il PCAP senza rifare l'indice."""
+    hits = 0
+    with pcap.open("rb", buffering=1 << 20) as f, tsv.open("w", newline="\n") as out:
+        try:
+            for count, (ts, _length, _offset, linktype, data) in enumerate(records(f), 1):
+                fields = decode(data, linktype)
+                if fields[4] != "tcp" or hits >= webattacks.MAX_HITS:
+                    continue
+                ip = ip_payload(data, linktype)
+                if ip and ip[2] == 6 and not ip[4] and len(ip[6]) > 20:
+                    tcp = ip[6]
+                    body = tcp[(tcp[12] >> 4) * 4:] if len(tcp) > 12 else b""
+                    for ident, sample in webattacks.scan(body, fields[3]):
+                        out.write(webattacks.tsv_line(count, ts, fields[0], fields[1], fields[3], ident, sample))
+                        hits += 1
+        except (CaptureError, struct.error):
+            pass
+    return hits
 
 
 def write_subset(pcap, rows, dest):

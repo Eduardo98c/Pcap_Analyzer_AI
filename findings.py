@@ -15,12 +15,16 @@ PERIM = None  # State di settings.py se l'utente ha definito un perimetro (funzi
 
 DEFAULT_SCAN_MIN = 100  # porte (o host) distinti sotto i quali una scansione non viene segnalata; regolabile in Perimetro
 SCAN_MIN = DEFAULT_SCAN_MIN
+STATE = None  # settings.State corrente (server esposti, host in uscita)
+SCAN_OUT = "lower"  # scansioni dai MIEI IP verso l'esterno: normal (come le altre) | lower (un livello in meno) | ignore (non segnalare)
 
 
 def use_settings(state) -> None:
-    global PERIM, SCAN_MIN
+    global PERIM, SCAN_MIN, SCAN_OUT, STATE
+    STATE = state
     PERIM = state if state is not None and state.custom else None
     SCAN_MIN = int((state.data.get("scan_min") if state is not None else None) or DEFAULT_SCAN_MIN)
+    SCAN_OUT = (state.data.get("scan_out") if state is not None else None) or "lower"
 
 
 def external(col):
@@ -81,17 +85,21 @@ def scans(db):
     """Un solo problema per ogni sorgente che scansiona (porte, rete o entrambe), con gravità proporzionale alla dimensione.
     Si segnala solo da SCAN_MIN porte (o host) distinti in su."""
     rows = db.execute(f"""
-        WITH f AS (SELECT {SRC} s, {DST} d, {PORT} p, ts, uid FROM zeek_conn WHERE {FAILED} AND proto <> 'icmp'),
+        WITH f AS (SELECT {SRC} s, {DST} d, {PORT} p, ts, uid, {internal(SRC)} ms, {external(DST)} ed FROM zeek_conn WHERE {FAILED} AND proto <> 'icmp'),
              pair AS (SELECT s, d, count(DISTINCT p) n FROM f GROUP BY 1, 2),
              port AS (SELECT s, p, count(DISTINCT d) n FROM f GROUP BY 1, 2),
              agg AS (SELECT s, count(DISTINCT d) hosts, count(DISTINCT p) ports, count(*) tries, min(ts) a, max(ts) b,
-                            list(DISTINCT uid)[1:5] uids FROM f GROUP BY 1)
+                            list(DISTINCT uid)[1:5] uids, bool_and(ms) src_mine,
+                            count(DISTINCT d) FILTER (WHERE ed) ext_hosts FROM f GROUP BY 1)
         SELECT agg.s, hosts, ports, tries, a, b, uids,
                (SELECT max(n) FROM pair WHERE pair.s = agg.s) vert, (SELECT arg_max(d, n) FROM pair WHERE pair.s = agg.s) top_host,
-               (SELECT max(n) FROM port WHERE port.s = agg.s) horiz, (SELECT arg_max(p, n) FROM port WHERE port.s = agg.s) top_port
+               (SELECT max(n) FROM port WHERE port.s = agg.s) horiz, (SELECT arg_max(p, n) FROM port WHERE port.s = agg.s) top_port, src_mine, ext_hosts
         FROM agg WHERE (vert >= 20 OR horiz >= 20 OR (hosts >= 20 AND ports >= 50)) AND greatest(ports, hosts) >= ?
         ORDER BY ports DESC, hosts DESC LIMIT 100""", [SCAN_MIN]).fetchall()
-    for src, hosts, ports, tries, a, b, uids, vert, top_host, horiz, top_port in rows:
+    for src, hosts, ports, tries, a, b, uids, vert, top_host, horiz, top_port, src_mine, ext_hosts in rows:
+        outbound = bool(src_mine) and ext_hosts == hosts  # un mio host che prova solo bersagli esterni
+        if outbound and (SCAN_OUT == "ignore" or (STATE is not None and STATE.outbound.contains(src))):
+            continue  # un host dichiarato «in uscita» non è uno scanner solo perché prova bersagli esterni
         if (vert >= 20 and horiz >= 20) or (hosts >= 20 and ports >= 50):  # molte porte su molti host: scansione a tappeto
             title = f"Scansione di porte: {ports} porte su {hosts} host"
             meaning = (f"Un host ha provato {ports} porte diverse su {hosts} bersagli ({tries} tentativi falliti): "
@@ -107,7 +115,12 @@ def scans(db):
             title = f"Scansione di rete sulla porta {top_port}: {horiz} host"
             meaning = f"Un host ha cercato lo stesso servizio su molti indirizzi ({hosts} host, {ports} porte, {tries} tentativi falliti)."
             row = (src, None, tries, a, b, uids)
-        yield finding(scan_severity(ports, hosts, tries), "Ricognizione", title, meaning,
+        severity = scan_severity(ports, hosts, tries)
+        if outbound:
+            meaning += " La sorgente è un tuo IP e i bersagli sono tutti esterni: spesso è traffico bloccato o servizi irraggiungibili, non per forza uno scanner."
+            if SCAN_OUT == "lower":
+                severity = ASCENDING[max(0, ASCENDING.index(severity) - 1)]
+        yield finding(severity, "Ricognizione", title, meaning,
                       "Verifica se è uno scanner autorizzato; in caso contrario isola la sorgente e controlla quali bersagli hanno risposto.",
                       row, "zeek_conn")
 
@@ -145,6 +158,26 @@ def telnet(db):
     for r in grouped(db, "zeek_conn", f"{PORT} = 23 AND proto = 'tcp' AND conn_state IN ('SF','S1','RSTO','RSTR')"):
         yield finding("media", "Protocolli insicuri", f"Sessioni Telnet: {r[2]}",
                       "Telnet trasmette tutto in chiaro.", "Sostituiscilo con SSH.", r, "zeek_conn")
+
+
+SENSITIVE_PORTS = {21, 22, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 102, 502, 20000, 44818, 47808}
+
+
+def unlisted_inbound(db):
+    """Con l'elenco dei server esposti compilato: sessioni dall'esterno verso un IP/porta che non vi compare."""
+    if STATE is None or not STATE.exposed:
+        return
+    where = f"{external(SRC)} AND {internal(DST)} AND proto IN ('tcp', 'udp') AND NOT ({FAILED}) AND {PORT} IS NOT NULL"
+    for dst, port, n, sources, a, b, uids in db.execute(
+            f"SELECT {DST}, {PORT}, count(*), count(DISTINCT {SRC}), min(ts), max(ts), list(DISTINCT uid)[1:5] FROM zeek_conn "
+            f"WHERE {where} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 1000").fetchall():
+        if STATE.is_exposed(dst, port):
+            continue
+        yield finding("alta" if port in SENSITIVE_PORTS else "media", "Esposizione",
+                      f"Sessioni dall'esterno verso {dst}:{port}, non nell'elenco dei server esposti ({n})",
+                      f"{sources} indirizzi esterni hanno aperto sessioni verso un servizio che non hai dichiarato raggiungibile da fuori.",
+                      "Se è voluto aggiungilo ai server esposti in Perimetro; altrimenti controlla firewall e NAT.",
+                      (None, dst, n, a, b, uids), "zeek_conn")
 
 
 def ot_exposed(db):
@@ -255,7 +288,7 @@ def weird(db):
         yield f
 
 
-RULES = [("zeek_conn", scans), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
+RULES = [("zeek_conn", scans), ("zeek_conn", unlisted_inbound), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
          ("zeek_conn", large_upload), ("zeek_conn", beaconing), ("zeek_ssh", ssh_bruteforce),
          ("zeek_ftp", ftp_bruteforce), ("zeek_ftp", ftp_clear), ("zeek_http", http_clear),
          ("zeek_modbus", modbus_write), ("zeek_modbus", modbus_errors), ("zeek_dnp3", dnp3_control),
@@ -426,7 +459,24 @@ def syn_only(db):
                        (None, dst, n, a, b, []), ip=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
 
 
-PACKET_RULES = [smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,
+def web_attacks(db):
+    """Tentativi di attacco web (XSS, SQLi, traversal, injection, Log4Shell...) trovati nei payload delle richieste."""
+    if not db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'webhits'").fetchone()[0]:
+        return
+    import webattacks
+    for src, dst, port, kind, n, a, b, sample, frames in db.execute(
+            "SELECT src_ip, dst_ip, dst_port, kind, count(*), min(ts), max(ts), any_value(sample), list(frame)[1:5] "
+            "FROM pk.webhits GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC LIMIT 200").fetchall():
+        name, base, what = webattacks.KIND[kind]
+        level = ASCENDING.index(base) + (1 if n >= 20 else 0)
+        yield pfinding(ASCENDING[min(level, 2)], "Attacchi web", f"{name}: {n} richieste da {src} verso {dst}:{port}",
+                       f"Nei dati inviati c'è {what}. Il rilevamento indica un tentativo, non che sia riuscito: controlla la risposta del server "
+                       f"(codice HTTP, contenuto riflesso) e i log dell'applicazione. Esempio: «{sample}»",
+                       "Apri i pacchetti di questa conversazione (Payload della conversazione), verifica se l'applicazione è vulnerabile e blocca la sorgente su WAF/firewall se non è un test autorizzato.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
+
+
+PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,
                 land_attack, odd_flags]
 
 
@@ -587,6 +637,8 @@ def detect(db, packets_path=None) -> dict:
             if "icmp_type" not in {r[0] for r in db.execute("DESCRIBE pk.packets").fetchall()}:
                 skipped.append("regole sui pacchetti: indice creato da una versione precedente, ricarica il PCAP")
             else:
+                if not db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'webhits'").fetchone()[0]:
+                    skipped.append("attacchi web (XSS, SQL injection…): indice creato da una versione precedente, ricarica il PCAP")
                 has_wifi = db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'wifi'").fetchone()[0]
                 for rule in PACKET_RULES + (WIFI_RULES if has_wifi else []):
                     try:

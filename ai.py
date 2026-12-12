@@ -257,11 +257,14 @@ TOOLS = [{"type": "function", "function": {
         "(aa:bb:cc:dd:ee:ff; per i MAC: traffico, IP visti, vicini, dati Wi-Fi). Usalo per 'cosa ha fatto X'.",
         "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "IP o indirizzo MAC"}}, "required": ["ip"]}}},
     {"type": "function", "function": {
-        "name": "leggi_payload", "description": "Contenuto dei pacchetti (payload) di un problema o di una sessione. "
-        "I log Zeek non contengono payload: usa questo strumento.",
+        "name": "leggi_payload", "description": "Contenuto dei pacchetti (payload) di un problema o di una conversazione. "
+        "I log Zeek non contengono payload: usa questo strumento. Indica UNO tra: riferimento (ID problema come P3, uid Zeek, "
+        "oppure una parola del problema come «xss» o «sql») oppure ip + peer (e se serve porta e protocollo). "
+        "Senza nessun argomento legge il payload del primo problema più grave.",
         "parameters": {"type": "object", "properties": {
-            "riferimento": {"type": "string", "description": "ID problema (es. P3) oppure uid Zeek"}},
-            "required": ["riferimento"]}}}]
+            "riferimento": {"type": "string", "description": "ID problema (es. P3), uid Zeek o parola del titolo (es. xss)"},
+            "ip": {"type": "string"}, "peer": {"type": "string"},
+            "porta": {"type": "integer"}, "protocollo": {"type": "string", "description": "tcp, udp o icmp"}}}}}]
 
 
 def text_tool_calls(text: str) -> list[dict]:
@@ -417,8 +420,13 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                     queries.append(f"dossier: {ident}")
                     result = dossier(ident)[:int(3000 * scale)]
                 elif c["function"]["name"] == "leggi_payload":
-                    queries.append(f"payload: {args['riferimento']}")
-                    result = compact(payload(args["riferimento"]), int(4000 * scale))
+                    if args.get("ip") and args.get("peer"):
+                        queries.append(f"payload: {args['ip']} {args['peer']} {args.get('porta') or ''}".strip())
+                        result = compact(payload({"ip": str(args["ip"]), "peer": str(args["peer"]), "porta": args.get("porta"),
+                                                  "protocollo": str(args.get("protocollo") or "")}), int(4000 * scale))
+                    else:
+                        queries.append(f"payload: {args.get('riferimento') or '(primo problema)'}")
+                        result = compact(payload(str(args.get("riferimento") or "")), int(4000 * scale))
                 else:
                     queries.append(f"{args['tabella']}: {args['testo']}")
                     found = safe_rows(search(args["tabella"], args["testo"]))

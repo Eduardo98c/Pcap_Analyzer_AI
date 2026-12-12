@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import duckdb
+import webattacks
 
 import reader
 import wifi
@@ -168,7 +169,8 @@ def build_index(pcap: Path, work: Path, progress=lambda f: None, info: dict | No
     final.unlink(missing_ok=True)
     t0 = time.perf_counter()
     wtsv = work / "wifi.tsv"
-    count, warning = reader.write_index(pcap, tsv, progress, wtsv)
+    webtsv = work / "web.tsv"
+    count, warning = reader.write_index(pcap, tsv, progress, wtsv, webtsv)
     t1 = time.perf_counter()
     columns = ", ".join(f"'{n}': '{t}'" for n, t in reader.COLUMNS.items())
     with duckdb.connect(str(tmp)) as db:
@@ -181,11 +183,38 @@ def build_index(pcap: Path, work: Path, progress=lambda f: None, info: dict | No
             if info is not None:
                 info["wifi_frames"] = db.execute("SELECT count(*) FROM wifi").fetchone()[0]
     wtsv.unlink(missing_ok=True)
+    with duckdb.connect(str(tmp)) as db:  # attacchi web trovati nei payload (XSS, SQLi, ...); la tabella c'è sempre, anche vuota
+        wb = ", ".join(f"'{n}': '{t}'" for n, t in webattacks.COLUMNS.items())
+        if webtsv.stat().st_size:
+            db.execute(f"CREATE TABLE webhits AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', "
+                       f"auto_detect=false, columns={{{wb}}})", [str(webtsv)])
+        else:
+            db.execute("CREATE TABLE webhits (" + ", ".join(f"{n} {t}" for n, t in webattacks.COLUMNS.items()) + ")")
+    webtsv.unlink(missing_ok=True)
     tmp.replace(final)
     tsv.unlink()
     if info is not None:
         info.update(read_s=round(t1 - t0, 1), load_s=round(time.perf_counter() - t1, 1))
     return count, warning
+
+
+def ensure_web_hits(pcap: Path, packets_db: Path) -> bool:
+    """Analisi create prima del rilevatore di attacchi web: aggiunge la tabella webhits senza rifare l'indice."""
+    if not pcap.is_file() or not packets_db.is_file():
+        return False
+    with duckdb.connect(str(packets_db)) as db:
+        if db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'webhits'").fetchone()[0]:
+            return False
+        tsv = packets_db.parent / "web.tsv"
+        reader.write_web(pcap, tsv)
+        wb = ", ".join(f"'{n}': '{t}'" for n, t in webattacks.COLUMNS.items())
+        if tsv.stat().st_size:
+            db.execute(f"CREATE TABLE webhits AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', "
+                       f"auto_detect=false, columns={{{wb}}})", [str(tsv)])
+        else:
+            db.execute("CREATE TABLE webhits (" + ", ".join(f"{n} {t}" for n, t in webattacks.COLUMNS.items()) + ")")
+        tsv.unlink(missing_ok=True)
+    return True
 
 
 def build_zeek(pcap: Path, work: Path, parts=None, info: dict | None = None) -> dict[str, int]:

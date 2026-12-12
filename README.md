@@ -259,3 +259,18 @@ Nella scheda dei protocolli industriali e nella diagnostica del traffico non ric
 
 ## Modalità leggera dell'IA
 Su un PC senza scheda video: Assistente IA → «Modalità leggera». Prompt più corti, risposte brevi, meno passaggi e attesa fino a 30 minuti per risposta. Consigliati modelli piccoli (granite-4.0-h-tiny, 1-3B). In alternativa, usa l'IA di un altro PC con `AI_ENDPOINT=http://IP-DEL-PC:1234`.
+
+## Scansioni in uscita
+In Perimetro puoi scegliere come trattare le «scansioni» che partono da un tuo IP verso soli bersagli esterni (spesso servizi bloccati, non scanner): come le altre, gravità ridotta di un livello (predefinito) oppure non segnalarle. Gli «Host fidati» escludono del tutto un IP.
+
+## Perimetro: come impostarlo
+La pagina **Perimetro** ha quattro elenchi (uno per riga, `IP o rete  nome`, `#` per commenti):
+1. **I miei IP e reti** – ciò che è tuo.
+2. **Server raggiungibili da fuori** – `IP  80,443  nome` (porte facoltative). Se l'elenco non è vuoto, le sessioni dall'esterno verso IP/porte non elencati diventano problemi «Esposizione».
+3. **Host che escono verso internet** – non vengono mai segnalati come scanner se provano solo bersagli esterni.
+4. **Scanner autorizzati e host fidati** – i loro problemi vengono messi da parte.
+
+Sotto ogni elenco compaiono suggerimenti ricavati dall'analisi (clic per aggiungere). «Salva e rianalizza» ricalcola subito i problemi senza rifare Zeek.
+
+## Rilevamento attacchi web
+Dai payload delle richieste (URI, intestazioni, corpo POST) l'app segnala tentativi di **XSS, SQL injection, path traversal, command injection, Log4Shell/JNDI, Shellshock, SSRF, webshell/codice PHP, template injection, XXE** , la **esfiltrazione di cookie nell'URL** (segno di un XSS già eseguito) e user-agent di strumenti offensivi (sqlmap, nikto…), nella categoria «Attacchi web». Il rilevamento dice che c'è un tentativo, non che sia riuscito: controlla la risposta del server. Vale solo per HTTP in chiaro; le analisi già salvate vengono aggiornate da sole alla prima apertura dei Problemi.
