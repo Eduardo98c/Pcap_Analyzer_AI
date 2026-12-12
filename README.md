@@ -211,6 +211,13 @@ Il parallelo può differire di pochissimi record (~1 connessione, qualche weird/
 | Pagina vecchia dopo un aggiornamento | Ctrl+F5 |
 | Errore generico | l'interfaccia mostra tipo e messaggio; il terminale stampa la traccia completa |
 
+## IA cloud con dati anonimizzati (opzionale)
+Se non riesci a far girare un modello locale in tempi ragionevoli, in **Assistente IA → Motore IA** puoi usare **Gemini, Claude, GPT** (o servizi compatibili OpenAI) con la tua chiave API. Prima di ogni invio l'app sostituisce IP, MAC, email, nomi, host, password e token con valori falsi ma coerenti (lo stesso dato ha sempre lo stesso falso) e, quando l'IA risponde, riporta tutto ai valori veri, anche negli strumenti che l'IA chiede di eseguire (le ricerche nei log girano sempre in locale). Vale per report, chat, bozze di problemi, scoperta e spiegazioni.
+
+- Spento di default; si attiva con chiave e consenso esplicito. La chiave sta solo in `ai_cloud.json` (non nello zip).
+- «Anteprima anonimizzazione» e «Ultimi invii» mostrano esattamente cosa esce dal PC. Se l'anonimizzazione fallisce, non viene inviato nulla.
+- Escono comunque porte, protocolli, quantità, orari e il testo dei payload: l'anonimizzazione è a regole e non è perfetta. Usalo solo su catture che puoi condividere con il servizio scelto. Il servizio può costare e ha limiti di richieste.
+
 ## Limiti
 MAC solo su catture Ethernet (produttore non indicato); le mappe mostrano al massimo 400 collegamenti; nessun riassemblaggio completo dei flussi TCP; i frammenti IP successivi al primo non hanno porte; il dettaglio di un pacchetto è dissezionato isolato; Zeek è single-thread; nessuna firma di malware; IPv6 solo in parte sfruttato nelle regole.
 
@@ -229,7 +236,8 @@ quick.py      domande rapide     triage.py    valutazione problemi
 settings.py   perimetro, host fidati  groups.py    regole di gruppo
 fascicolo.py  attori, ruoli, prove   dossier.py   dossier host
 timeline.py   cronologia host           payloads.py  payload di sessione
-ai.py         LM Studio, chat        report.py    PDF
+ai.py         IA (LM Studio o cloud), chat
+cloud.py      IA cloud anonimizzata  anonymizer.py  motore di anonimizzazione        report.py    PDF
 static/       interfaccia            tests/       test automatici
 docs/img/     screenshot             CONTEXT.md   contesto tecnico completo
 ```

@@ -831,22 +831,75 @@ function savedModel() {
   try { const m = localStorage.getItem("model"); return m ? "?model=" + encodeURIComponent(m) : ""; } catch { return ""; }
 }
 
+async function cloudCard() {
+  const cfg = await api("/api/ai/cloud");
+  const card = el("div", {className: "card"});
+  const field = (label, input, hint) => el("div", {className: "field"}, el("label", {textContent: label}), input, hint ? el("small", {textContent: hint}) : "");
+  const provider = el("select", {}, ...Object.entries(cfg.providers).map(([k, v]) => el("option", {value: k, selected: k === cfg.provider, textContent: v.label})));
+  const list = el("datalist", {id: "cloud-models"}, ...(cfg.providers[cfg.provider].models).map(m => el("option", {value: m})));
+  const model = el("input", {type: "text", value: cfg.model});
+  model.setAttribute("list", "cloud-models");
+  const base = el("input", {type: "text", value: cfg.base, placeholder: cfg.providers[cfg.provider].base});
+  const key = el("input", {type: "password", autocomplete: "off", placeholder: cfg.key_set ? `chiave salvata (…${cfg.key_tail})` : "incolla qui la chiave API"});
+  const consent = el("input", {type: "checkbox", id: "cloud-consent", checked: cfg.consent});
+  const opts = cfg.choices.map(c => ({...c, box: el("input", {type: "checkbox", checked: c.on})}));
+  const msg = el("p", {className: "note"});
+  const payload = (extra = {}) => ({provider: provider.value, model: model.value, base: base.value, ...(key.value ? {key: key.value} : {}),
+    consent: consent.checked, options: Object.fromEntries(opts.map(o => [o.key, o.box.checked])), ...extra});
+  const run = async (fn, ok) => { msg.className = "note"; msg.textContent = "…"; try { const r = await fn(); msg.textContent = ok ? ok(r) : "Fatto."; return r; } catch (e) { msg.className = "warn"; msg.textContent = e.message; } };
+  provider.onchange = async () => { await put("/api/ai/cloud", {provider: provider.value}); draw(); };
+  const models = btn("Elenca modelli", () => run(async () => {
+    if (key.value) await put("/api/ai/cloud", {key: key.value, provider: provider.value});
+    const r = await post("/api/ai/cloud/models", {}); list.replaceChildren(...r.models.map(m => el("option", {value: m}))); return r;
+  }, r => `${r.models.length} modelli disponibili: scegli dal campo «Modello».`));
+  const save = btn(cfg.enabled ? "Salva" : "Salva e attiva", async () => { await run(() => put("/api/ai/cloud", payload({enabled: true})), () => "Motore cloud attivo."); draw(); }, "primary");
+  const off = btn("Torna al motore locale", async () => { await run(() => put("/api/ai/cloud", {enabled: false}), () => "Motore locale."); draw(); });
+  const test = btn("Prova connessione", () => run(() => post("/api/ai/cloud/test", {}), r => `Funziona. Risposta ripristinata: «${r.reply}» (deve essere 192.168.77.31)`));
+  const forget = btn("Azzera corrispondenze", () => run(() => post("/api/ai/cloud/reset", {}), () => "Da ora gli stessi dati avranno valori falsi diversi."));
+  const sample = el("textarea", {placeholder: "Incolla un testo (log, payload, domanda) per vedere come verrebbe inviato", rows: 4});
+  const shown = el("div", {className: "pre"});
+  const preview = btn("Anteprima anonimizzazione", () => run(async () => { const r = await post("/api/ai/cloud/preview", {text: sample.value}); shown.textContent = r.anonymized; return r; }, () => "Questo è ciò che uscirebbe dal PC."));
+  const sent = el("div", {});
+  const last = btn("Ultimi invii al servizio", () => run(async () => {
+    const r = await api("/api/ai/cloud/last");
+    sent.replaceChildren(...(r.requests.length ? r.requests.map(q => el("details", {}, el("summary", {textContent: `${q.quando} · ${q.servizio} ${q.modello} · ${q.caratteri} caratteri`}),
+      ...q.messaggi.map(m => el("div", {className: "pre", textContent: `[${m.ruolo}]\n${m.testo}`})))) : [el("p", {textContent: "Nessun invio finora."})]));
+    return r;
+  }, r => `${r.mapped} valori sostituiti finora (restano solo in memoria).`));
+  const box = el("details", {open: !cfg.active || !!state.cloudOpen, ontoggle: () => { state.cloudOpen = box.open; }},
+    el("summary", {textContent: cfg.active ? `Motore IA: cloud anonimizzato (${cfg.providers[cfg.provider].label}, ${cfg.model})` : "Motore IA: locale (LM Studio). Usa un'IA online al suo posto"}),
+    el("p", {textContent: "Per chi non riesce a far girare un modello locale. Prima dell'invio IP, MAC, email, nomi, host e password diventano valori falsi; la risposta viene riportata ai valori veri. Le ricerche nei log restano in locale."}),
+    el("p", {className: "warn", textContent: "Escono comunque porte, protocolli, quantità, orari e il testo dei payload (l'anonimizzazione è a regole: non è perfetta). Non usarlo su catture riservate se non sei autorizzato a condividerle con il servizio scelto."}),
+    field("Servizio", provider), field("Modello", model, "Scrivi un nome o premi «Elenca modelli»."), list,
+    cfg.provider === "openai" ? field("Indirizzo (solo servizi compatibili)", base, "Solo https. Vuoto = OpenAI.") : "",
+    field("Chiave API", key, "Salvata solo in ai_cloud.json su questo PC (mai nello zip, mai restituita dall'app). In alternativa variabile d'ambiente AI_CLOUD_KEY."),
+    el("div", {}, el("b", {textContent: "Cosa anonimizzare in più o in meno"}),
+      ...opts.map(o => el("div", {}, el("label", {}, o.box, " " + o.label)))),
+    el("div", {}, el("label", {htmlFor: "cloud-consent"}, consent, " Ho capito che i dati anonimizzati verranno inviati a un servizio esterno e accetto.")),
+    el("div", {className: "toolbar"}, save, ...(cfg.enabled ? [off] : []), models, test),
+    msg, el("hr"), el("b", {textContent: "Controlla cosa viene inviato"}), sample,
+    el("div", {className: "toolbar"}, preview, last, forget), shown, sent);
+  card.append(box);
+  return card;
+}
+
 async function assistant() {
   const id = state.job.id;
   const [status, analysis, mode] = await Promise.all([api("/api/ai" + savedModel()), api(`/api/jobs/${id}/ai`), api("/api/ai/mode")]);
   const out = [el("div", {className: "card"},
     el("b", {className: status.online ? "pronto" : "errore", textContent: status.online ? `IA collegata: ${status.model}` : "IA non collegata (opzionale)"}),
     el("small", {textContent: status.online ? status.endpoint : `Avvia il server di LM Studio su ${status.endpoint} e riapri questa sezione.`}))];
+  out.push(await cloudCard());
   const light = el("input", {type: "checkbox", id: "light", checked: mode.light});
   light.onchange = async () => { try { await put("/api/ai/mode", {light: light.checked}); } catch (e) { alert(e.message); } draw(); };
-  out[0].append(el("div", {}, el("label", {htmlFor: "light", title: "Per PC senza scheda video o con modelli lenti"}, light, " Modalità leggera (PC senza GPU)"),
+  if (!status.cloud) out[0].append(el("div", {}, el("label", {htmlFor: "light", title: "Per PC senza scheda video o con modelli lenti"}, light, " Modalità leggera (PC senza GPU)"),
     el("small", {textContent: mode.light ? ` attiva: prompt più corti, risposte brevi, meno passaggi, attesa fino a ${Math.round(mode.timeout / 60)} minuti per risposta. Usa un modello piccolo (es. granite-4.0-h-tiny o un 1-3B).`
       : " prompt più corti, risposte brevi e attesa lunga: da attivare se l'IA va in errore o è troppo lenta."})));
   let picked = "";
   try { picked = localStorage.getItem("model") || ""; } catch {}
   const names = (status.models || []).map(m => m.id);
   if (!names.includes(picked)) picked = status.model || "";
-  const chooser = status.online && names.length ? el("select", {title: "Modello di LM Studio",
+  const chooser = status.online && !status.cloud && names.length ? el("select", {title: "Modello di LM Studio",
     onchange: () => { picked = chooser.value; try { localStorage.setItem("model", picked); } catch {} draw(); }},
     ...(status.models || []).map(m => el("option", {value: m.id, selected: m.id === picked,
       textContent: m.id + (m.loaded ? "" : " (non caricato)")}))) : null;

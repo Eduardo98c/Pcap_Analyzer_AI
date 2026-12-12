@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import ai
+import cloud
 import correlate
 import engine
 import discover
@@ -596,7 +597,7 @@ def set_triage(job_id: str, key: str, request: Request, body: dict):
 
 @app.get("/api/ai/mode")
 def ai_mode():
-    return {"light": ai.LIGHT, "timeout": ai.TIMEOUT_LIGHT if ai.LIGHT else ai.TIMEOUT}
+    return {"light": ai._load_light(), "ignored": cloud.active(), "timeout": ai.TIMEOUT_LIGHT if ai.LIGHT else ai.TIMEOUT}
 
 
 @app.put("/api/ai/mode")
@@ -604,6 +605,57 @@ def ai_mode_set(request: Request, body: dict):
     require_header(request)
     ai.set_light(bool(body.get("light")))
     return ai_mode()
+
+
+def cloud_call(fn, *args):
+    try:
+        return fn(*args)
+    except cloud.CloudError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/ai/cloud")
+def ai_cloud():
+    return cloud.public()
+
+
+@app.put("/api/ai/cloud")
+def ai_cloud_set(request: Request, body: dict):
+    require_header(request)
+    result = cloud_call(cloud.update, body)
+    ai.apply_backend()
+    return result
+
+
+@app.post("/api/ai/cloud/models")
+def ai_cloud_models(request: Request):
+    require_header(request)
+    return {"models": cloud_call(cloud.list_models)}
+
+
+@app.post("/api/ai/cloud/test")
+def ai_cloud_test(request: Request):
+    require_header(request)
+    return cloud_call(cloud.test)
+
+
+@app.post("/api/ai/cloud/preview")
+def ai_cloud_preview(request: Request, body: dict):
+    """Mostra come verrebbe anonimizzato un testo, senza inviare nulla a nessuno."""
+    require_header(request)
+    return cloud_call(cloud.preview, str(body.get("text") or ""))
+
+
+@app.get("/api/ai/cloud/last")
+def ai_cloud_last():
+    return {"requests": cloud.last_requests(), "mapped": cloud.mapping_size()}
+
+
+@app.post("/api/ai/cloud/reset")
+def ai_cloud_reset(request: Request):
+    require_header(request)
+    cloud.reset()
+    return {"ok": True}
 
 
 @app.get("/api/settings")
@@ -1072,9 +1124,13 @@ def suggestions(job_id: str):
 @app.get("/api/ai")
 def ai_status(model: str = ""):
     try:
-        return {"online": True, "model": ai.model(model), "models": ai.models(), "endpoint": ai.ENDPOINT}
+        if cloud.active():
+            cfg = cloud.public()
+            return {"online": True, "cloud": True, "model": cfg["model"], "models": ai.models(),
+                    "endpoint": f"{cfg['providers'][cfg['provider']]['label']} (dati anonimizzati)"}
+        return {"online": True, "model": ai.model(model), "models": ai.models(), "endpoint": ai.ENDPOINT, "cloud": False}
     except ai.AIError as exc:
-        return {"online": False, "error": str(exc), "endpoint": ai.ENDPOINT}
+        return {"online": False, "error": str(exc), "endpoint": ai.ENDPOINT, "cloud": False}
 
 
 def packet_sample(job_id: str, flt: dict, limit: int = 12) -> list[dict]:

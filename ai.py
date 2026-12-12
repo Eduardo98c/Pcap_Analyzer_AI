@@ -1,4 +1,5 @@
-"""IA locale (LM Studio, API compatibile OpenAI). Opzionale: senza, tutto il resto funziona."""
+"""IA locale (LM Studio, API compatibile OpenAI) o, a scelta, IA cloud con dati anonimizzati (cloud.py).
+Opzionale: senza, tutto il resto funziona."""
 import http.client
 import json
 import os
@@ -7,6 +8,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import cloud
 import findings as rules
 import quick as questions
 
@@ -25,12 +27,21 @@ def _load_light() -> bool:
 LIGHT = _load_light()
 
 
+def apply_backend() -> None:
+    """Con l'IA cloud la modalità leggera non serve (modelli veloci e contesto ampio): si ignora senza cancellarla."""
+    global LIGHT
+    LIGHT = False if cloud.active() else _load_light()
+
+
+apply_backend()
+
+
 def set_light(on: bool) -> bool:
     """Modalità leggera (PC senza GPU): prompt più corti, risposte brevi, meno chiamate e timeout lungo. Salvata su file."""
     global LIGHT
-    LIGHT = bool(on)
-    MODE_FILE.write_text(json.dumps({"light": LIGHT}), encoding="utf-8")
-    return LIGHT
+    MODE_FILE.write_text(json.dumps({"light": bool(on)}), encoding="utf-8")
+    apply_backend()
+    return bool(on)
 
 
 def lite(n: int, factor: float = 0.4, floor: int = 0) -> int:
@@ -77,6 +88,8 @@ def call(path, payload=None, timeout=None):
 
 def models() -> list[dict]:
     """Modelli di LM Studio: [{id, loaded}]. Quelli caricati vengono prima."""
+    if cloud.active():
+        return [{"id": cloud.load()["model"], "loaded": True}]
     items = []
     try:  # API estesa di LM Studio: dice quali modelli sono davvero caricati
         for m in call("/api/v0/models", timeout=4).get("data", []):
@@ -96,6 +109,8 @@ def model(preferred: str = "") -> str:
     Si rilegge ogni volta da LM Studio: se il modello cambia mentre l'app è aperta,
     non si usa un nome vecchio.
     """
+    if cloud.active():
+        return cloud.load()["model"]
     items = models()
     if not items:
         raise AIError("Nessun modello caricato in LM Studio")
@@ -111,6 +126,11 @@ def clean(text) -> str:
 
 
 def complete(name, messages, **extra) -> dict:
+    if cloud.active():  # anonimizza → servizio esterno → ripristina i valori originali
+        try:
+            return cloud.complete(messages, extra.get("tools"), extra.get("max_tokens", 1000), extra.get("temperature", 0.2))
+        except cloud.CloudError as exc:
+            raise AIError(str(exc)) from exc
     if LIGHT:  # risposte brevi: su CPU ogni token costa secondi
         extra["max_tokens"] = min(extra.get("max_tokens", 500), 450)
     body = {"model": name, "messages": messages, "temperature": 0.2, **extra}
