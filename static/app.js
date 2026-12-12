@@ -863,9 +863,9 @@ async function reports() {
   const link = (text, url) => el("a", {className: "btn primary", textContent: text, href: url});
   return [el("div", {className: "cards"},
     el("div", {className: "card"}, el("h3", {textContent: "Report tecnico"}),
-      el("p", {textContent: "Problemi per gravità, evidenze e statistiche. Non usa l'IA."}), link("Scarica PDF", `/api/jobs/${id}/report`)),
+      el("p", {textContent: "Panoramica, incidenti ricostruiti (cronologia unica di log, pacchetti e payload), collegamenti, problemi ed evidenze. Non usa l'IA."}), link("Scarica PDF", `/api/jobs/${id}/report`)),
     el("div", {className: "card"}, el("h3", {textContent: "Report con IA"}),
-      el("p", {textContent: "Aggiunge la sintesi e l'approfondimento del modello locale."}),
+      el("p", {textContent: "Aggiunge la ricostruzione di ogni incidente, l'approfondimento dei problemi principali e la sintesi del modello locale."}),
       analysis.status === "pronto" ? link("Scarica PDF", `/api/jobs/${id}/report?with_ai=true`) : btn("Prima esegui l'analisi IA", () => go("Assistente IA"))))];
 }
 

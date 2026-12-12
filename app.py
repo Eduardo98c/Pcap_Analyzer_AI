@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import ai
+import correlate
 import engine
 import dossier
 import diagnose
@@ -1135,12 +1136,108 @@ def evidence_for(job_id: str, f: dict, deep: bool = False) -> list[dict]:
     return found
 
 
+def story_data(job_id: str) -> dict:
+    """Panoramica + incidenti correlati (cronologia unica, fatti dai log, payload web): materiale di report, IA e chat."""
+    items, case = active_items(job_id), case_data(job_id)
+    with quick_db(job_id) as db:
+        story = correlate.build(db, items, case, fascicolo.phase_of, current_settings().direction)
+        story["overview"] = correlate.overview(db, get_job(job_id))
+    story["overview_text"] = correlate.overview_text(story["overview"])
+    return story
+
+
+@app.get("/api/jobs/{job_id}/story")
+def story_api(job_id: str):
+    return json.loads(json.dumps(story_data(job_id), default=str))
+
+
+def correlation_tools(job_id: str) -> dict:
+    """Strumenti di correlazione per la chat: panoramica, incidenti, cronologia di un host, ricerca in tutti i log."""
+    box: dict = {}
+
+    def story() -> dict:
+        if "s" not in box:
+            box["s"] = story_data(job_id)
+        return box["s"]
+
+    def incident(ref: str) -> str:
+        st = story()
+        ref = ref.strip()
+        if ref.isdigit():
+            inc = next((i for i in st["incidents"] if i["n"] == int(ref)), None)
+            if inc:
+                return correlate.incident_text(inc, events_limit=28, facts_limit=10)
+            return f"Nessun incidente numero {ref}: ce ne sono {len(st['incidents'])}."
+        inc = next((i for i in st["incidents"] if ref in i["ips"]), None)
+        if inc:
+            return correlate.incident_text(inc, events_limit=28, facts_limit=10)
+        return "Nessun incidente contiene " + (ref or "questo riferimento") + ": usa cronologia(ip) per vedere gli eventi di un host."
+
+    def chronology(ip: str, start=None, end=None) -> str:
+        ip = valid_host(ip)
+        with quick_db(job_id) as db:
+            names = correlate.tables_of(db)
+            ov = story()["overview"]
+            lo, hi = ov.get("first"), ov.get("last")
+            if lo is None:
+                return "Nessun log di connessione: cronologia non disponibile."
+            a = lo + float(start) if start not in (None, "") else lo
+            b = lo + float(end) if end not in (None, "") else hi
+            ev = correlate.events(db, [ip], a, b, active_items(job_id), names, current_settings().direction, limit=45, conn_limit=20, per_table=40)
+        if not ev:
+            return f"Nessun evento per {ip} nell'intervallo."
+        return f"Cronologia di {ip} (UTC; la cattura va dalle {correlate.when(lo)} alle {correlate.when(hi)}):\n" + "\n".join(
+            f"{correlate.when(e['ts'])} [{e['type']}] {e['text']}"[:230] for e in ev)
+
+    def everywhere(text: str) -> str:
+        text = text.strip()[:80]
+        if len(text) < 2:
+            return "Indica un IP, un uid, un dominio o una parola (almeno 2 caratteri)."
+        lines = []
+        with quick_db(job_id) as db:
+            for table in sorted(correlate.tables_of(db)):
+                if not table.startswith("zeek_"):
+                    continue
+                n = db.execute(f'SELECT count(*) FROM "{table}" t WHERE t::VARCHAR ILIKE ?', [f"%{text}%"]).fetchone()[0]
+                if n:
+                    lines.append(f"{table}: {n} righe")
+                    try:
+                        for r in ai.safe_rows(search_rows(job_id, table, text, 2)):
+                            lines.append("   es. " + json.dumps(r, default=str)[:260])
+                    except Exception:
+                        pass
+            if correlate.has_webhits(db):
+                n, sample = db.execute("SELECT count(*), any_value(src_ip || ' → ' || dst_ip || ' ' || kind || ': ' || sample) FROM pk.webhits "
+                                       "WHERE (src_ip || dst_ip || sample || kind) ILIKE ?", [f"%{text}%"]).fetchone()
+                if n:
+                    lines.append(f"attacchi web nei payload: {n} (es. {sample})")
+        hits = ai.find_problems(active_items(job_id), text)
+        if hits:
+            lines.append("problemi: " + "; ".join(f"{h['id']} {h['title'][:60]}" for h in hits[:6]))
+        return "\n".join(lines) or f"«{text}» non compare in nessun log, problema o payload web."
+
+    def overview_text() -> str:
+        st = story()
+        lines = [st.get("overview_text", ""), *(["Collegamenti: " + " ".join(st["links"][:4])] if st.get("links") else [])]
+        for i in st["incidents"][:5]:
+            lines.append(f"Incidente {i['n']} [{i['severity']}]: {i['title']}; host {', '.join(i['ips'][:5])}"
+                         + (f"; fasi {i['sequence']}" if i.get("sequence") else ""))
+        return "\n".join(x for x in lines if x)
+
+    try:
+        panorama = overview_text()
+    except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
+        return {}
+    return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere}
+
+
 def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = False) -> None:
     try:
         def evidence(f):
             return evidence_for(job_id, f, deep)
 
-        result = ai.report(items, evidence, lambda done, total: ai_state[job_id].update(done=done, total=total), preferred)
+        result = ai.report(items, evidence, lambda done, total: ai_state[job_id].update(done=done, total=total), preferred,
+                           story=story_data(job_id), hosts=lambda ip: chat_dossier(job_id, ip))
         result["status"] = "pronto"
         ai_file(job_id).write_text(json.dumps(result), encoding="utf-8")
         ai_state.pop(job_id, None)
@@ -1205,6 +1302,7 @@ def chat_api(job_id: str, body: dict, request: Request):
                        quick=quick_cb(job_id), columns=columns_of(job_id), attach=attach,
                        case_text=fascicolo.memory_text(case),
                        dossier=lambda ip: chat_dossier(job_id, ip),
+                       correlation=correlation_tools(job_id),
                        packets=lambda flt: packet_sample(job_id, {
                            "ip": str(flt.get("ip", "")), "peer": str(flt.get("peer") or ""),
                            "port": int(flt["porta"]) if str(flt.get("porta") or "").isdigit() else None,
@@ -1223,7 +1321,7 @@ def report_api(job_id: str, with_ai: bool = False):
         analysis = ai_result(job_id)
         if analysis["status"] != "pronto":
             raise HTTPException(409, "Esegui prima l'analisi IA")
-    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis, case_data(job_id))  # items con triage
+    pdf = report.build(get_job(job_id), get_findings(job_id), overview(job_id), analysis, case_data(job_id), story_data(job_id))  # items con triage
     name = f"report_{'ia' if with_ai else 'tecnico'}_{job_id}.pdf"
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})

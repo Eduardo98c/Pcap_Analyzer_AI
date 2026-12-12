@@ -274,3 +274,8 @@ Sotto ogni elenco compaiono suggerimenti ricavati dall'analisi (clic per aggiung
 
 ## Rilevamento attacchi web
 Dai payload delle richieste (URI, intestazioni, corpo POST) l'app segnala tentativi di **XSS, SQL injection, path traversal, command injection, Log4Shell/JNDI, Shellshock, SSRF, webshell/codice PHP, template injection, XXE** , la **esfiltrazione di cookie nell'URL** (segno di un XSS già eseguito) e user-agent di strumenti offensivi (sqlmap, nikto…), nella categoria «Attacchi web». Il rilevamento dice che c'è un tentativo, non che sia riuscito: controlla la risposta del server. Vale solo per HTTP in chiaro; le analisi già salvate vengono aggiornate da sole alla prima apertura dei Problemi.
+
+## Report e analisi IA con correlazione
+- **Incidenti**: i problemi che coinvolgono gli stessi host sono raggruppati in un incidente con cronologia unica (problemi, log Zeek, richieste con attacchi web, connessioni fra gli host), ruoli, fasi, fatti calcolati dai log e azioni consigliate. Compare nel report **anche senza IA**, insieme a panoramica della cattura e collegamenti (pivot, più sorgenti verso un bersaglio, ecc.).
+- **Analisi IA**: ricostruisce ogni incidente con questi dati, poi spiega i problemi principali con i problemi collegati e infine scrive la sintesi per il responsabile.
+- **Chat**: può correlare tutto con `ricostruisci`, `cronologia` e `cerca_ovunque` (log, problemi, payload web).

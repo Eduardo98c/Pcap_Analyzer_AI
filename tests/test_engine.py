@@ -900,6 +900,61 @@ class Tests(unittest.TestCase):
         finally:
             findings.use_settings(None)
 
+    def test_correlation_story_report_and_ai(self):
+        import ai
+        import correlate
+        import duckdb
+        import fascicolo
+        import report
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, '
+                   'conn_state VARCHAR, service VARCHAR, orig_ip_bytes BIGINT, resp_ip_bytes BIGINT)')
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       [(100 + i, f"C{i}", "10.0.0.3", "10.0.0.5", 80, "tcp", "SF", "http", 400, 300) for i in range(5)]
+                       + [(90, "S1", "203.0.113.9", "10.0.0.5", 22, "tcp", "S0", None, 60, 0), (200, "X1", "10.0.0.5", "10.0.0.9", 445, "tcp", "SF", None, 900, 900)])
+        db.execute('CREATE TABLE zeek_http (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, method VARCHAR, host VARCHAR, uri VARCHAR, '
+                   'status_code INTEGER, user_agent VARCHAR)')
+        db.executemany("INSERT INTO zeek_http VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       [(100 + i, f"C{i}", "10.0.0.3", "10.0.0.5", "GET", "10.0.0.5", "/x?cookie=abc", 200, "Mozilla") for i in range(5)])
+        def F(i, sev, cat, title, src, dst, first, **kw):
+            return {"id": f"P{i}", "severity": sev, "category": cat, "title": title, "meaning": "m", "action": f"azione {i}", "src": src, "dst": dst,
+                    "first": first, "last": first + 5, "count": 5, "uids": [], "table": "zeek_conn", "search": src, **kw}
+        items = [F(1, "alta", "Attacchi web", "Cookie inviato in un parametro: 5 richieste", "10.0.0.3", "10.0.0.5", 100, reverse=True),
+                 F(2, "media", "Ricognizione", "Scansione di porte: 30 porte provate", "203.0.113.9", "10.0.0.5", 90),
+                 F(3, "alta", "Accessi", "Accessi SSH ripetuti", "10.0.0.5", "10.0.0.9", 200)]
+        case = fascicolo.build(items, fascicolo.load(self.dir))
+        roles = {a["ip"]: a["role"] for a in case["actors"]}
+        self.assertEqual((roles["10.0.0.5"], roles["10.0.0.3"]), ("attaccante", "bersaglio"))  # reverse: la vittima è 10.0.0.3
+        st = correlate.build(db, items, case, fascicolo.phase_of)
+        st["overview"] = correlate.overview(db, {"packets": 99})
+        st["overview_text"] = correlate.overview_text(st["overview"])
+        self.assertEqual(len(st["incidents"]), 1)  # tutti collegati dagli host condivisi
+        inc = st["incidents"][0]
+        self.assertTrue(any("10.0.0.3 → 10.0.0.5" in f and "5 stabilite" in f for f in inc["facts"]))
+        self.assertTrue(any("HTTP" in f and "x?cookie=abc".replace("x?", "/x?") in f for f in inc["facts"]))
+        self.assertTrue(any(e["type"] == "problema" for e in inc["events"]) and any(e["type"] == "http" for e in inc["events"]))
+        self.assertTrue(any("bersaglio e poi come sorgente" in line for line in st["links"]))  # pivot: 10.0.0.5
+        self.assertIn("Accesso", inc["sequence"])
+        self.assertIn("connessioni", st["overview_text"])
+        calls = []
+        orig = ai.complete
+        ai.complete = lambda name, messages, **kw: calls.append(messages[-1]["content"]) or {"content": "testo IA"}
+        ai.model = lambda preferred="": "m"
+        try:
+            res = ai.report(items, lambda f: [{"uid": "C0"}], story=st, hosts=lambda ip: "HOST " + ip)
+        finally:
+            ai.complete = orig
+        self.assertEqual(len(res["incidents"]), 1)
+        self.assertTrue(any("INCIDENTE 1" in c and "Cronologia" in c for c in calls))  # l'IA riceve la cronologia unica
+        self.assertTrue(any("problemi_collegati" in c for c in calls))
+        pdf = report.build({"name": "t.pcap", "sha256": "x", "packets": 9, "zeek_tables": {"zeek_conn": 7}},
+                           {"items": items, "counts": {"critica": 0, "alta": 2, "media": 1, "bassa": 0}, "skipped": []},
+                           {}, res, case, st)
+        self.assertTrue(pdf.startswith(b"%PDF"))
+        plain = report.build({"name": "t.pcap", "sha256": "x", "packets": 9, "zeek_tables": {}},
+                             {"items": items, "counts": {"critica": 0, "alta": 2, "media": 1, "bassa": 0}, "skipped": []}, {}, None, case, st)
+        self.assertGreater(len(plain), 3000)
+
     def test_type_rule_does_not_hide_critical(self):
         import triage
         res = {"items": [{"key": "a", "severity": "bassa", "src": "1.1.1.1", "title": "Scansione di porte: 30 porte provate"},

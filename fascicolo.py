@@ -17,12 +17,12 @@ import findings as rules
 PHASES = ["Ricognizione", "Accesso", "Controllo e dati", "Impatto", "Altro"]
 CATEGORY_PHASE = {
     "Ricognizione": "Ricognizione", "Livello 2": "Ricognizione",
-    "Accessi": "Accesso", "Wi-Fi": "Accesso", "Credenziali": "Accesso", "Protocolli insicuri": "Accesso",
+    "Accessi": "Accesso", "Attacchi web": "Accesso", "Wi-Fi": "Accesso", "Credenziali": "Accesso", "Protocolli insicuri": "Accesso",
     "Possibile C2": "Controllo e dati", "Esfiltrazione": "Controllo e dati", "DNS": "Controllo e dati", "File": "Controllo e dati",
     "Denial of service": "Impatto", "Industriale (OT)": "Impatto",
 }
 # Categorie in cui la sorgente "agisce" contro qualcuno, e quelle in cui è più probabile un host compromesso.
-ATTACK = {"Ricognizione", "Denial of service", "Accessi", "Livello 2"}
+ATTACK = {"Ricognizione", "Denial of service", "Accessi", "Livello 2", "Attacchi web"}
 SUSPECT = {"Possibile C2", "Esfiltrazione", "DNS", "File", "Industriale (OT)", "Anomalie"}
 WEIGHT = {"critica": 8, "alta": 4, "media": 2, "bassa": 1}
 ROLES = {"attaccante": "Attaccante probabile", "sospetto": "Sospetto", "bersaglio": "Bersaglio",
@@ -43,6 +43,8 @@ NEXT_STEPS = {
     "Denial of service": [("dos-sorgente", "Verifica se la sorgente è reale o falsificata e se il servizio ha avuto disservizi")],
     "Industriale (OT)": [("ot-autorizzato", "Conferma con chi gestisce l'impianto se i comandi di scrittura sono autorizzati")],
     "Wi-Fi": [("wifi-ap", "Controlla l'access point (cifratura, WPS, PMF) e se la rete è autorizzata; cerca client espulsi o handshake")],
+    "Attacchi web": [("web-risposta", "Guarda la risposta del server alle richieste sospette (codice HTTP, contenuto riflesso) e i log dell'applicazione"),
+                     ("web-cookie", "Se è finito un cookie in un URL, invalida quella sessione e controlla se è stata riusata")],
     "Livello 2": [("l2-mac", "Confronta i MAC con l'inventario degli apparati")],
     "Anomalie": [("anom-ctx", "Valuta se l'anomalia si ripete o è un caso isolato")],
 }
@@ -314,19 +316,20 @@ def build(items: list[dict], stored: dict) -> dict:
         w, cat = WEIGHT.get(f["severity"], 1), f.get("category")
         row = {"id": f["id"], "severity": f["severity"], "title": f["title"], "phase": phase_of(f), "kind": rules.kind(f),
                "category": cat, "first": f.get("first"), "last": f.get("last"), "src": f.get("src"), "dst": f.get("dst")}
-        for ip, side in ((f.get("src"), "src"), (f.get("dst"), "dst")):
+        fs, fd = (f.get("dst"), f.get("src")) if f.get("reverse") else (f.get("src"), f.get("dst"))  # reverse: src è la vittima
+        for ip, side in ((fs, "src"), (fd, "dst")):
             if not ip or not valid_ip(ip):
                 continue
             a = actor(ip)
             a["findings"].append({**row, "side": side})
             if side == "src":
                 a["att" if cat in ATTACK else "sus"] += w if cat in ATTACK or cat in SUSPECT else w / 2
-                if f.get("dst"):
-                    a["targets"].add(f["dst"])
+                if fd:
+                    a["targets"].add(fd)
             else:
                 a["tgt"] += w
-                if f.get("src"):
-                    a["sources"].add(f["src"])
+                if fs:
+                    a["sources"].add(fs)
             for key, val in (("first", f.get("first")), ("last", f.get("last"))):
                 if val is not None:
                     a[key] = val if a[key] is None else (min(a[key], val) if key == "first" else max(a[key], val))

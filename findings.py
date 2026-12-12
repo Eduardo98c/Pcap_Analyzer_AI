@@ -466,14 +466,21 @@ def web_attacks(db):
     import webattacks
     for src, dst, port, kind, n, a, b, sample, frames in db.execute(
             "SELECT src_ip, dst_ip, dst_port, kind, count(*), min(ts), max(ts), any_value(sample), list(frame)[1:5] "
-            "FROM pk.webhits GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC LIMIT 200").fetchall():
+            "FROM pk.webhits GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4 LIMIT 200").fetchall():
         name, base, what = webattacks.KIND[kind]
         level = ASCENDING.index(base) + (1 if n >= 20 else 0)
-        yield pfinding(ASCENDING[min(level, 2)], "Attacchi web", f"{name}: {n} richieste da {src} verso {dst}:{port}",
-                       f"Nei dati inviati c'è {what}. Il rilevamento indica un tentativo, non che sia riuscito: controlla la risposta del server "
-                       f"(codice HTTP, contenuto riflesso) e i log dell'applicazione. Esempio: «{sample}»",
+        exfil = kind == "cookieexfil"
+        who = (f"{src} (probabile vittima: il suo browser ha eseguito uno script) invia dati a {dst}:{port} (probabile server dell'attaccante)"
+               if exfil else f"{src} invia a {dst}:{port}")
+        f = pfinding(ASCENDING[min(level, 2)], "Attacchi web", f"{name}: {n} richieste da {src} verso {dst}:{port}",
+                       f"{who}: {what}. " + ("Un cookie che esce così indica che lo script iniettato è già girato; verifica se il cookie è stato poi riusato per accedere. "
+                       if exfil else "Il rilevamento indica un tentativo, non che sia riuscito: controlla la risposta del server "
+                       "(codice HTTP, contenuto riflesso) e i log dell'applicazione. ") + f"Esempio: «{sample}»",
                        "Apri i pacchetti di questa conversazione (Payload della conversazione), verifica se l'applicazione è vulnerabile e blocca la sorgente su WAF/firewall se non è un test autorizzato.",
                        (src, dst, n, a, b, []), ip=src, peer=dst, port=port, proto="tcp", start=a - 1, end=b + 1)
+        if exfil:
+            f["reverse"] = True  # src è la vittima, dst l'attaccante: il fascicolo inverte i ruoli
+        yield f
 
 
 PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,

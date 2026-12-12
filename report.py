@@ -3,6 +3,7 @@ import io
 from datetime import UTC, datetime
 from xml.sax.saxutils import escape
 
+import correlate
 import findings as rules
 import triage as tri
 from reportlab.lib import colors
@@ -17,7 +18,46 @@ def when(ts):
     return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
 
 
-def build(job, findings, overview, ai=None, case=None) -> bytes:
+def story_sections(n, ai, case, p, table, styles) -> list:
+    """Panoramica, sintesi dell'IA, incidenti ricostruiti (cronologia unica e fatti dai log) e collegamenti."""
+    out = []
+    if n.get("overview_text"):
+        out += [p("Panoramica della cattura", "Heading2"), p(n["overview_text"])]
+        ov = n.get("overview") or {}
+        if ov.get("tables"):
+            out.append(p("Log Zeek generati: " + ", ".join(f"{k} {v}" for k, v in ov["tables"].items()) + "."))
+    if ai:
+        out += [p("Sintesi dell'IA", "Heading2"),
+                p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze. Approfonditi {len(ai.get('incidents') or [])} incidenti e "
+                  f"{ai['analyzed']} problemi su {ai['total']} (tipi diversi, non i primi della lista).", "Italic"), p(ai["summary"])]
+    roles = (case or {}).get("roles", {})
+    notes = {i["n"]: i["text"] for i in (ai or {}).get("incidents", [])}
+    if n.get("incidents"):
+        out.append(p("Incidenti ricostruiti", "Heading2"))
+        out.append(p("I problemi che coinvolgono gli stessi host sono raggruppati in un incidente, con la cronologia unica di log, pacchetti e payload.", "Italic"))
+    for inc in n.get("incidents", []):
+        head = Paragraph(f'<font color="{COLORS[inc["severity"]]}">{inc["severity"].upper()}</font> Incidente {inc["n"]} - {escape(inc["title"])}', styles["Heading3"])
+        span = f"dalle {correlate.when(inc['start'])} alle {correlate.when(inc['end'])} UTC" if inc.get("start") is not None else ""
+        out += [head, p(f"{inc['count']} {'problema' if inc['count'] == 1 else 'problemi'} ({', '.join(inc['problems'][:10])}{'…' if len(inc['problems']) > 10 else ''}) {span}"),
+                p("Host: " + ", ".join(f"{ip} ({roles.get(inc['roles'].get(ip), 'coinvolto')})" for ip in inc["ips"][:8]))]
+        if inc.get("sequence"):
+            out.append(p("Fasi osservate: " + inc["sequence"]))
+        if inc.get("kinds"):
+            out.append(p("Tipi di problema: " + ", ".join(f"{k} x{c}" for k, c in inc["kinds"])))
+        for fact in inc["facts"][:8]:
+            out.append(p("- " + fact))
+        if inc.get("events"):
+            out.append(table([["Ora (UTC)", "Tipo", "Evento"]] + [[correlate.when(e["ts"]), e["type"], e["text"][:200]] for e in inc["events"][:24]], [60, 55, 395]))
+        if notes.get(inc["n"]):
+            out.append(p("Analisi IA: " + notes[inc["n"]]))
+        if inc.get("actions"):
+            out.append(p("Cosa fare: " + " | ".join(inc["actions"][:4])))
+    if n.get("links"):
+        out += [p("Collegamenti fra i problemi", "Heading3")] + [p("- " + line) for line in n["links"]]
+    return out
+
+
+def build(job, findings, overview, ai=None, case=None, narrative=None) -> bytes:
     styles = getSampleStyleSheet()
     out = io.BytesIO()
 
@@ -40,6 +80,8 @@ def build(job, findings, overview, ai=None, case=None) -> bytes:
                     ["Generato (UTC)", datetime.now(UTC).strftime("%Y-%m-%d %H:%M")]], [110, 400]),
              Spacer(1, 12), p("Problemi per gravità", "Heading2"),
              table([["Critica", "Alta", "Media", "Bassa"], [findings["counts"][s] for s in COLORS]], [127] * 4)]
+    if narrative:
+        story += story_sections(narrative, ai, case, p, table, styles)
     discarded = [f for f in findings["items"] if tri.excluded(f)]
     items = [f for f in findings["items"] if f not in discarded]
     stats = findings.get("triage_counts") or {}
@@ -70,11 +112,8 @@ def build(job, findings, overview, ai=None, case=None) -> bytes:
     story += [p("Tipi di problema", "Heading2"),
               table([["Tipo", "Gravità massima", "Quanti"]] +
                     [[k["kind"], k["severity"], k["n"]] for k in rules.kinds(items)[:40]], [300, 110, 100])]
-    if ai:
-        story += [p("Sintesi dell'IA", "Heading2"),
-                  p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze. "
-                    f"Approfonditi {ai['analyzed']} problemi su {ai['total']} (tipi diversi, non i primi della lista).",
-                    "Italic"), p(ai["summary"])]
+    if ai and not narrative:
+        story += [p("Sintesi dell'IA", "Heading2"), p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze."), p(ai["summary"])]
     story.append(p("Dettaglio problemi", "Heading2"))
     notes = {d["id"]: d["text"] for d in ai["details"]} if ai else {}
     shown = items
