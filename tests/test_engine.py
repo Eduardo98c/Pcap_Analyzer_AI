@@ -925,6 +925,9 @@ class Tests(unittest.TestCase):
         case = fascicolo.build(items, fascicolo.load(self.dir))
         roles = {a["ip"]: a["role"] for a in case["actors"]}
         self.assertEqual((roles["10.0.0.5"], roles["10.0.0.3"]), ("attaccante", "bersaglio"))  # reverse: la vittima è 10.0.0.3
+        why = {a["ip"]: " ".join(a["why"]) for a in case["actors"]}
+        self.assertIn("browser ha inviato", why["10.0.0.3"])
+        self.assertIn("server di raccolta", why["10.0.0.5"])
         st = correlate.build(db, items, case, fascicolo.phase_of)
         st["overview"] = correlate.overview(db, {"packets": 99})
         st["overview_text"] = correlate.overview_text(st["overview"])
@@ -954,6 +957,36 @@ class Tests(unittest.TestCase):
         plain = report.build({"name": "t.pcap", "sha256": "x", "packets": 9, "zeek_tables": {}},
                              {"items": items, "counts": {"critica": 0, "alta": 2, "media": 1, "bassa": 0}, "skipped": []}, {}, None, case, st)
         self.assertGreater(len(plain), 3000)
+
+    def test_discover_candidates(self):
+        import discover
+        import duckdb
+        db = duckdb.connect(":memory:")
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, "id.resp_p" INTEGER, proto VARCHAR, '
+                   'conn_state VARCHAR, duration DOUBLE, orig_bytes BIGINT, resp_bytes BIGINT)')
+        rows = [(1, "a", "10.0.0.2", "8.8.4.4", 443, "tcp", "SF", 5.0, 9_000_000, 20_000),        # upload molto sbilanciato verso l'esterno
+                (2, "b", "10.0.0.3", "8.8.8.8", 443, "tcp", "SF", 1.0, 1000, 5000),               # normale
+                (3, "c", "10.0.0.4", "8.8.8.9", 21, "tcp", "SF", 1.0, 100, 100),                  # FTP in chiaro verso l'esterno
+                (4, "d", "10.0.0.6", "1.2.3.4", 31337, "tcp", "SF", 1.0, 10, 10), (5, "e", "10.0.0.6", "1.2.3.4", 31337, "tcp", "SF", 1.0, 10, 10),
+                (6, "f", "10.0.0.6", "1.2.3.4", 31337, "tcp", "SF", 1.0, 10, 10),                 # porta insolita ripetuta
+                (7, "g", "10.0.0.7", "8.8.1.1", 443, "tcp", "SF", 7200.0, 100, 100)]              # sessione di 2 ore
+        db.executemany("INSERT INTO zeek_conn VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        db.execute('CREATE TABLE zeek_http (ts DOUBLE, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, method VARCHAR, uri VARCHAR, user_agent VARCHAR, status_code INTEGER)')
+        db.execute("INSERT INTO zeek_http VALUES (1, '10.0.0.8', '9.9.9.9', 'GET', '/', 'python-requests/2.31', 200)")
+        db.execute('CREATE TABLE zeek_dns (ts DOUBLE, "id.orig_h" VARCHAR, "id.resp_h" VARCHAR, query VARCHAR)')
+        db.executemany("INSERT INTO zeek_dns VALUES (?, ?, ?, ?)", [(i, "10.0.0.9", "10.0.0.1", f"x{'q7z9kd8s3jf0w2mv' * 1}{i}.evil.example") for i in range(4)])
+        cls = lambda o, r, proto, hist: ("outbound" if not r.startswith("10.") else "interna", False)  # noqa: E731
+        found = {(c["ip"], c["peer"]): c for c in discover.find(db, [], cls, 20)}
+        self.assertIn(("10.0.0.2", "8.8.4.4"), found)
+        self.assertIn("invia", found[("10.0.0.2", "8.8.4.4")]["reasons"][0])
+        self.assertIn(("10.0.0.4", "8.8.8.9"), found)
+        self.assertIn(("10.0.0.6", "1.2.3.4"), found)
+        self.assertIn(("10.0.0.7", "8.8.1.1"), found)
+        self.assertIn(("10.0.0.8", "9.9.9.9"), found)       # User-Agent da strumento
+        self.assertIn(("10.0.0.9", "10.0.0.1"), found)      # DNS casuali: il peer è il resolver
+        self.assertNotIn(("10.0.0.3", "8.8.8.8"), found)    # traffico normale non proposto
+        covered = [{"src": "10.0.0.2", "dst": "8.8.4.4"}]   # già spiegato da un problema: non si riproporrà
+        self.assertNotIn(("10.0.0.2", "8.8.4.4"), {(c["ip"], c["peer"]) for c in discover.find(db, covered, cls, 20)})
 
     def test_type_rule_does_not_hide_critical(self):
         import triage

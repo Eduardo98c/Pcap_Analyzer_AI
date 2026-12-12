@@ -22,6 +22,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import ai
 import correlate
 import engine
+import discover
 import dossier
 import diagnose
 import ics
@@ -922,6 +923,10 @@ def problem_delete(job_id: str, mid: str, request: Request):
 def problem_draft(job_id: str, request: Request, body: dict):
     """Bozza di problema per una conversazione: con regole semplici, oppure con l'IA (ai=true). L'analista rivede e salva."""
     require_header(request)
+    return make_draft(job_id, body)
+
+
+def make_draft(job_id: str, body: dict) -> dict:
     mac, mac2 = valid_mac(str(body.get("mac", ""))), valid_mac(str(body.get("mac_peer", "")))
     if (mac or mac2) and not (body.get("ip") or body.get("peer")):  # solo livello 2: interfacce, senza indirizzi IP
         proto = str(body.get("proto") or "").lower()
@@ -1229,6 +1234,91 @@ def correlation_tools(job_id: str) -> dict:
     except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
         return {}
     return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere}
+
+
+discover_state: dict[str, dict] = {}
+
+
+def discover_file(job_id: str) -> Path:
+    return job_dir(job_id) / "discover.json"
+
+
+def discover_result(job_id: str) -> dict:
+    if job_id in discover_state:
+        return discover_state[job_id]
+    path = discover_file(job_id)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"status": "assente", "proposals": []}
+
+
+def run_discover(job_id: str, use_ai: bool, model: str, hint: str) -> None:
+    """Cerca conversazioni non spiegate dalle regole e prepara una bozza per ciascuna (con l'IA se richiesto): l'analista conferma."""
+    state = discover_state[job_id]
+    try:
+        items = active_items(job_id)
+        with quick_db(job_id) as db:
+            cands = discover.find(db, items, current_settings().direction, 4 if ai.LIGHT else 8)
+        state.update(total=len(cands), done=0, note="")
+        proposals, ai_ok = [], use_ai
+        for n, c in enumerate(cands, 1):
+            body = {"ip": c["ip"], "peer": c["peer"], "proto": c["proto"], "port": c["port"], "mac": c.get("mac", ""), "mac_peer": c.get("mac_peer", ""),
+                    "hint": (hint + " " if hint else "") + "Motivi per cui è stata scelta: " + "; ".join(c["reasons"]), "model": model, "ai": ai_ok}
+            try:
+                r = make_draft(job_id, body)
+            except HTTPException as exc:
+                state["note"] = f"{c['ip'] or c.get('mac')}: {exc.detail}"
+                state["done"] = n
+                continue
+            if ai_ok and r.get("ai_error"):  # IA non raggiungibile: si prosegue con le bozze a regole, senza riprovare ogni volta
+                ai_ok = False
+                state["note"] = f"IA non utilizzabile ({r['ai_error']}): bozze preparate con le regole"
+            d = r["draft"]
+            if r["source"] != "ia":  # bozza a regole: titolo e spiegazione dicono perché la conversazione è stata scelta
+                why = "; ".join(c["reasons"])
+                d["title"] = f"{c['reasons'][0][:1].upper()}{c['reasons'][0][1:70]}: {c['ip'] or c.get('mac')}" + (f" → {c['peer']}" if c["peer"] else "")
+                d["meaning"] = (f"Trovata dalla ricerca automatica perché {why}. " + d["meaning"].replace(" segnalata dall'analista.", ".")
+                                + " Non è detto che sia un problema: serve il confronto con il traffico atteso.")[:1500]
+            proposals.append({"id": n, "ip": c["ip"], "peer": c["peer"], "proto": c["proto"], "port": c["port"], "mac": c.get("mac", ""),
+                              "mac_peer": c.get("mac_peer", ""), "reasons": c["reasons"], "facts": c.get("facts", []), "score": c["score"],
+                              "source": r["source"], "normal": r["source"] == "ia" and d.get("severity") == "bassa",
+                              "draft": {k: d.get(k, "") for k in ("severity", "category", "title", "meaning", "action", "filter", "src", "dst")}})
+            state["done"] = n
+        result = {"status": "pronto", "proposals": proposals, "with_ai": use_ai, "note": state.get("note", ""), "total": len(cands)}
+        discover_file(job_id).write_text(json.dumps(result, default=str), encoding="utf-8")
+        discover_state[job_id] = result
+    except Exception as exc:
+        discover_state[job_id] = {"status": "errore", "error": str(exc), "proposals": []}
+
+
+@app.post("/api/jobs/{job_id}/discover")
+def discover_start(job_id: str, request: Request, body: dict | None = None):
+    require_header(request)
+    body = body or {}
+    with lock:
+        if discover_state.get(job_id, {}).get("status") == "in corso":
+            return discover_state[job_id]
+        discover_state[job_id] = {"status": "in corso", "done": 0, "total": 0, "proposals": []}
+    threading.Thread(target=run_discover, args=(job_id, bool(body.get("ai")), str(body.get("model", "")), str(body.get("hint", ""))[:300]),
+                     daemon=True).start()
+    return discover_state[job_id]
+
+
+@app.get("/api/jobs/{job_id}/discover")
+def discover_get(job_id: str):
+    job_dir(job_id)
+    return json.loads(json.dumps(discover_result(job_id), default=str))
+
+
+@app.delete("/api/jobs/{job_id}/discover/{pid}")
+def discover_dismiss(job_id: str, pid: int, request: Request):
+    """Scarta o segna come confermata una proposta: sparisce dall'elenco."""
+    require_header(request)
+    with lock:
+        res = discover_result(job_id)
+        res["proposals"] = [p for p in res.get("proposals", []) if p["id"] != pid]
+        discover_file(job_id).write_text(json.dumps(res, default=str), encoding="utf-8")
+        if job_id in discover_state and discover_state[job_id].get("status") != "in corso":
+            discover_state[job_id] = res
+    return {"ok": True}
 
 
 def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = False) -> None:

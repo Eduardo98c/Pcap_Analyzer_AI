@@ -31,6 +31,7 @@ def story_sections(n, ai, case, p, table, styles) -> list:
                 p(f"Testo generato dal modello {ai['model']}: va verificato sulle evidenze. Approfonditi {len(ai.get('incidents') or [])} incidenti e "
                   f"{ai['analyzed']} problemi su {ai['total']} (tipi diversi, non i primi della lista).", "Italic"), p(ai["summary"])]
     roles = (case or {}).get("roles", {})
+    why_of = {a["ip"]: a.get("why") for a in (case or {}).get("actors", [])}
     notes = {i["n"]: i["text"] for i in (ai or {}).get("incidents", [])}
     if n.get("incidents"):
         out.append(p("Incidenti ricostruiti", "Heading2"))
@@ -40,6 +41,9 @@ def story_sections(n, ai, case, p, table, styles) -> list:
         span = f"dalle {correlate.when(inc['start'])} alle {correlate.when(inc['end'])} UTC" if inc.get("start") is not None else ""
         out += [head, p(f"{inc['count']} {'problema' if inc['count'] == 1 else 'problemi'} ({', '.join(inc['problems'][:10])}{'…' if len(inc['problems']) > 10 else ''}) {span}"),
                 p("Host: " + ", ".join(f"{ip} ({roles.get(inc['roles'].get(ip), 'coinvolto')})" for ip in inc["ips"][:8]))]
+        for ip in inc["ips"][:6]:
+            for w in (why_of.get(ip) or [])[:2]:
+                out.append(p(f"  {ip}: {w}"))
         if inc.get("sequence"):
             out.append(p("Fasi osservate: " + inc["sequence"]))
         if inc.get("kinds"):
@@ -100,9 +104,9 @@ def build(job, findings, overview, ai=None, case=None, narrative=None) -> bytes:
         labels = case["roles"]
         story += [p("Fascicolo dell'indagine", "Heading2"),
                   p("Ruoli calcolati dalle regole dell'app (o corretti dall'analista) e fasi in cui compaiono i problemi di ciascun host.", "Italic"),
-                  table([["Host", "Ruolo", "Fasi", "Problemi"]] +
-                        [[a["ip"], labels.get(a["role"], a["role"]) + (" *" if a["manual"] else ""), ", ".join(a["phases"]),
-                          ", ".join(a["problems"][:6])] for a in case["actors"][:15]], [100, 120, 150, 140]),
+                  table([["Host", "Ruolo", "Perché", "Fasi", "Problemi"]] +
+                        [[a["ip"], labels.get(a["role"], a["role"]) + (" *" if a["manual"] else ""), "\n".join(a.get("why") or []),
+                          ", ".join(a["phases"]), ", ".join(a["problems"][:6])] for a in case["actors"][:15]], [80, 85, 215, 70, 60]),
                   p("* ruolo deciso dall'analista.", "Italic")]
         todo = [(a["ip"], s["text"]) for a in case["actors"][:5] if a["role"] != "normale" for s in a["steps"] if not s["done"]]
         if todo:

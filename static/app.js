@@ -754,6 +754,50 @@ async function layer2() {
       m.special ? "broadcast/multicast" : m.ip_count >= 10 ? "probabile router" : ""]))];
 }
 
+async function discoverCard() {
+  const id = state.job.id;
+  const r = await api(`/api/jobs/${id}/discover`).catch(() => ({status: "assente", proposals: []}));
+  const run = ai => btn(ai ? "Cerca con l'IA" : "Cerca senza IA", async () => {
+    await post(`/api/jobs/${id}/discover`, {ai, model: savedModelName()}); draw();
+  }, ai ? "primary" : "");
+  const body = [el("small", {textContent: "L'app cerca da sola le conversazioni che le regole non hanno segnalato (molti dati verso l'esterno, porte insolite, "
+    + "User-Agent da strumento, DNS casuali, certificati non validi…) e prepara una bozza per ciascuna, con l'IA se la scegli. Niente viene salvato finché non confermi."}),
+    el("div", {className: "toolbar"}, run(true), run(false))];
+  if (r.status === "in corso") {
+    body.push(el("p", {className: "note", textContent: `Ricerca in corso… ${r.done || 0}/${r.total || "?"} bozze preparate`}));
+    setTimeout(() => { if (state.tab === "Problemi") draw(); }, 2500);
+  } else if (r.status === "errore") body.push(el("p", {className: "warn", textContent: r.error}));
+  else if (r.status === "pronto") {
+    if (r.note) body.push(el("small", {textContent: r.note}));
+    if (!r.proposals.length) body.push(el("p", {textContent: r.total ? "Hai già valutato tutte le proposte." : "Nessun candidato: le regole sembrano aver già coperto ciò che è sospetto in questa cattura."}));
+    for (const p of r.proposals) {
+      const d = p.draft, who = p.ip ? `${p.ip}${p.peer ? " → " + p.peer : ""}${p.port ? ":" + p.port : ""}` : `${p.mac} ↔ ${p.mac_peer}`;
+      const msg = el("small", {});
+      body.push(el("div", {className: "card"},
+        el("h4", {}, el("span", {className: `sev ${d.severity}`, textContent: d.severity}), " ", d.title, p.normal ? "  (l'IA lo ritiene probabilmente normale)" : ""),
+        el("small", {textContent: `${who} · ${p.source === "ia" ? "bozza dell'IA" : "bozza a regole"}`}),
+        el("p", {}, el("b", {textContent: "Perché è stato scelto: "}), p.reasons.join("; ")),
+        el("p", {textContent: d.meaning}), ...(d.action ? [el("small", {textContent: "Cosa fare: " + d.action})] : []),
+        ...p.facts.map(f => el("small", {textContent: "• " + f})),
+        el("div", {className: "toolbar"},
+          btn("Conferma come problema", async () => {
+            try {
+              const made = await post(`/api/jobs/${id}/problems`, {...d, origin: p.source === "ia" ? "ia" : "analista"});
+              await api(`/api/jobs/${id}/discover/${p.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}});
+              state.findings = await api(`/api/jobs/${id}/findings`); state.status = "attivi";
+              state.notice = `Problema salvato come ${made.id}.`; draw();
+            } catch (e) { msg.textContent = e.message; }
+          }, "primary"),
+          btn("Modifica nel modulo", () => { state.problemDraft = {ip: p.ip, peer: p.peer, proto: p.proto, port: p.port, mac: p.mac, mac_peer: p.mac_peer}; draw(); }),
+          ...(p.ip && p.peer ? [btn("Leggi il payload", () => showPayload({flow: {ip: p.ip, peer: p.peer, proto: p.proto, port: p.port}}))] : []),
+          btn("Scarta", async () => { await api(`/api/jobs/${id}/discover/${p.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}); draw(); }),
+          msg)));
+    }
+  }
+  return el("details", {className: "card report", open: r.status !== "assente" || !!inputs()["scopri.open"]},
+    el("summary", {textContent: "Cerca problemi non rilevati (automatico, con l'IA)"}), ...body);
+}
+
 async function problems() {
   const f = state.findings, tc = f.triage_counts || {};
   const bar = el("div", {className: "toolbar"}, ...["", ...SEV].map(s => btn(s ? `${s} (${f.counts[s]})` : `tutti (${f.items.filter(x => !excluded(x)).length})`,
@@ -773,8 +817,12 @@ async function problems() {
   const form = problemForm(prefill);
   const report = el("details", {className: "card report", open: !!(prefill || notice || inputs()["problema.open"])}, el("summary", {textContent: "Segnala un problema non rilevato (a mano o con l'IA)"}), form);
   report.addEventListener("toggle", () => { inputs()["problema.open"] = report.open; persistInputs(); });
-  if (prefill) setTimeout(() => form.querySelector("button")?.click(), 0);  // da una conversazione: si prepara subito la bozza
-  return [...(notice ? [el("p", {className: "note", textContent: notice})] : []), ...(chips.length ? [el("div", {className: "toolbar"}, ...chips)] : []), report, el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
+  if (prefill) {
+    setTimeout(() => form.querySelector("button")?.click(), 0);
+    setTimeout(() => report.scrollIntoView({behavior: "smooth", block: "start"}), 300);  // il modulo è sotto le proposte: lo si porta in vista
+  }  // da una conversazione: bozza subito e si va al modulo
+  const found = await discoverCard();
+  return [...(notice ? [el("p", {className: "note", textContent: notice})] : []), ...(chips.length ? [el("div", {className: "toolbar"}, ...chips)] : []), found, report, el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
     ...(list.length ? list.slice(0, 300).map(problemCard) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
     ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`}))];
 }
@@ -1351,14 +1399,16 @@ async function caseView() {
         ...k.ips.flatMap(ip => [ipLink(ip), " "])))));
     const rows = c.actors.slice(0, 60).map(a => el("tr", {className: a.role === "normale" ? "muted" : ""},
       el("td", {}, ipLink(a.ip)), el("td", {}, roleSelect(a, c.roles, draw)), el("td", {textContent: a.score}),
+      el("td", {className: "why"}, ...(a.why || []).map(w => el("div", {textContent: w}))),
       el("td", {}, phaseChips(a.phases)), el("td", {textContent: a.problems.slice(0, 8).join(", ") + (a.problems.length > 8 ? "…" : "")}),
       el("td", {textContent: a.first ? when(a.first) : ""}), el("td", {textContent: a.evidence || ""})));
     out.push(el("h3", {textContent: "Attori"}), el("div", {className: "scroll"}, el("table", {},
-      el("thead", {}, el("tr", {}, ...["IP", "Ruolo", "Punti", "Fasi", "Problemi", "Primo evento (UTC)", "Prove"].map(t => el("th", {textContent: t})))),
+      el("thead", {}, el("tr", {}, ...["IP", "Ruolo", "Punti", "Perché", "Fasi", "Problemi", "Primo evento (UTC)", "Prove"].map(t => el("th", {textContent: t})))),
       el("tbody", {}, ...rows))));
     out.push(el("h3", {textContent: "Roadmap: cosa verificare"}));
     for (const a of c.actors.filter(x => x.role !== "normale").slice(0, 6))
       out.push(el("div", {className: "card"}, el("h4", {}, ipLink(a.ip), ` · ${c.roles[a.role]}`),
+        ...(a.why || []).map(w => el("p", {textContent: "• " + w})),
         el("small", {textContent: Object.entries(a.kinds).map(([k, n]) => `${k} x${n}`).join(" · ") + (a.targets.length ? ` → ${a.targets.slice(0, 3).join(", ")}` : "")}),
         stepsBox(a), el("div", {className: "toolbar"}, btn("Apri il dossier", () => openDossier(a.ip), "primary"))));
   }

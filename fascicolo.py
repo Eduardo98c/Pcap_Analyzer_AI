@@ -304,9 +304,35 @@ def auto_role(att: float, sus: float, tgt: float) -> str:
     return "coinvolto"
 
 
+def why(a_findings: list[dict], ip: str, rev: set) -> list[str]:
+    """Perché l'host ha quel ruolo, in parole semplici: un motivo per tipo di problema (max 3), con gli ID."""
+    out, seen = [], set()
+    for r in sorted(a_findings, key=lambda r: SEVERITY_RANK.get(r["severity"], 9)):
+        other = r["dst"] if r["side"] == "src" else r["src"]
+        name = r["title"].split(":")[0][:70]
+        if r["id"] in rev:  # «reverse»: r["src"] = vittima, r["dst"] = server che riceve; il lato "src" dell'attore è l'attaccante
+            if r["side"] == "src":
+                text = f"riceve i dati inviati da {r['src']}: probabile server di raccolta dell'attaccante"
+            else:
+                text = f"il suo browser ha inviato dati (es. un cookie) a {r['dst']}: lo script iniettato è già girato"
+        elif r["side"] == "src":
+            text = f"origina «{name}»" + (f" verso {other}" if other else "")
+        else:
+            text = f"subisce «{name}»" + (f" da {other}" if other else "")
+        key = (r["kind"], r["side"])
+        if key not in seen:
+            seen.add(key)
+            out.append(f"{text} ({r['id']})")
+    return out[:3]
+
+
+SEVERITY_RANK = {"critica": 0, "alta": 1, "media": 2, "bassa": 3}
+
+
 def build(items: list[dict], stored: dict) -> dict:
     """Attori, cluster e roadmap a partire dai problemi attivi (già senza falsi positivi e host fidati)."""
     actors: dict[str, dict] = {}
+    reverse_ids: set = set()
 
     def actor(ip):
         return actors.setdefault(ip, {"ip": ip, "att": 0.0, "sus": 0.0, "tgt": 0.0, "findings": [], "targets": set(),
@@ -314,6 +340,8 @@ def build(items: list[dict], stored: dict) -> dict:
 
     for f in items:
         w, cat = WEIGHT.get(f["severity"], 1), f.get("category")
+        if f.get("reverse"):
+            reverse_ids.add(f["id"])
         row = {"id": f["id"], "severity": f["severity"], "title": f["title"], "phase": phase_of(f), "kind": rules.kind(f),
                "category": cat, "first": f.get("first"), "last": f.get("last"), "src": f.get("src"), "dst": f.get("dst")}
         fs, fd = (f.get("dst"), f.get("src")) if f.get("reverse") else (f.get("src"), f.get("dst"))  # reverse: src è la vittima
@@ -351,6 +379,7 @@ def build(items: list[dict], stored: dict) -> dict:
                     "score": round(a["att"] + a["sus"] + a["tgt"] * 0.5, 1), "kinds": kinds,
                     "phases": {p: ids for p, ids in phases.items() if ids}, "targets": sorted(a["targets"])[:12],
                     "sources": sorted(a["sources"])[:12], "first": a["first"], "last": a["last"],
+                    "why": why(a["findings"], ip, reverse_ids),
                     "problems": sorted({r["id"] for r in a["findings"]}, key=lambda x: int(re.sub(r"\D", "", x) or 0)),
                     "steps": [{"key": k, "text": t, "done": f"{ip}|{k}" in done} for k, t in steps],
                     "evidence": sum(ip in e.get("ips", []) for e in stored.get("evidence", []))})

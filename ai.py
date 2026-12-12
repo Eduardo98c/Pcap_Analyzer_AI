@@ -248,7 +248,9 @@ def report(findings, evidence, progress=lambda done, total: None, preferred: str
     progress(done, total)
     overview = [f"TIPO {k['kind']} [{k['severity']}] x{k['n']}" for k in rules.kinds(findings)[:40]] + \
                [f"{f['id']} [{f['severity']}] {f['title']} {f['src'] or ''} -> {f['dst'] or ''}" for f in rules.pick(findings, 15)]
-    context = "\n".join(filter(None, [story.get("overview_text", ""), " ".join(story.get("links", [])[:5]),
+    roles = "; ".join(f"{ip} = {role}" for inc in story["incidents"][:5] for ip, role in inc.get("roles", {}).items())
+    context = "\n".join(filter(None, [story.get("overview_text", ""), ("Ruoli assegnati dall'app (usali senza contraddirli): " + roles) if roles else "",
+                                      " ".join(story.get("links", [])[:5]),
                                       *[f"INCIDENTE {n['n']} [{n['severity']}] {n['title']}: {n['text'][:420]}" for n in inc_notes]]))
     summary = clean(complete(name, [
         {"role": "system", "content": system()},

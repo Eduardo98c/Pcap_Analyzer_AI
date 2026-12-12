@@ -315,7 +315,8 @@ def build(db, items: list[dict], case: dict, phase_of, classify=None, max_incide
             kinds[f["title"].split(":")[0]] = kinds.get(f["title"].split(":")[0], 0) + 1
         out["incidents"].append({
             "n": n, "severity": sev, "ips": ips[:12], "problems": [f["id"] for f in g][:30], "count": len(g), "start": start, "end": end,
-            "roles": {ip: roles[ip]["role"] for ip in ips if ip in roles}, "sequence": sequence(g, phase_of),
+            "roles": {ip: roles[ip]["role"] for ip in ips if ip in roles},
+            "why": {ip: roles[ip].get("why", [])[:2] for ip in ips if ip in roles}, "sequence": sequence(g, phase_of),
             "kinds": sorted(kinds.items(), key=lambda kv: -kv[1])[:6], "facts": facts[:12],
             "events": events(db, ips[:6], start, end, g, names, classify, focus=True), "actions": actions[:6],
             "title": f"{max(g, key=lambda f: (-SEV.index(f['severity']), f.get('count') or 0))['title'][:90]}"
@@ -333,6 +334,9 @@ def incident_text(inc: dict, roles: dict | None = None, events_limit: int = 18, 
     names = {"attaccante": "attaccante probabile", "sospetto": "sospetto", "bersaglio": "bersaglio", "coinvolto": "coinvolto", "normale": "normale"}
     lines = [f"INCIDENTE {inc['n']} [{inc['severity']}] {inc['count']} {'problema' if inc['count'] == 1 else 'problemi'} ({', '.join(inc['problems'][:8])}); host: "
              + ", ".join(f"{ip} ({names.get(inc['roles'].get(ip), 'coinvolto')})" for ip in inc["ips"][:8])]
+    for ip, reasons in (inc.get("why") or {}).items():
+        if reasons:
+            lines.append(f"Ruolo di {ip}: " + "; ".join(reasons))
     if inc.get("sequence"):
         lines.append("Fasi osservate: " + inc["sequence"])
     if inc.get("kinds"):

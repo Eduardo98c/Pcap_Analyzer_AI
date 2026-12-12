@@ -201,3 +201,4 @@ label.inline{display:inline-flex;gap:4px;align-items:center;font-size:12px;color
 .perim h3{display:flex;align-items:center;gap:10px;margin:0 0 6px}.perim p{margin:0 0 4px}.perim textarea{margin-top:8px}
 .step{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px}
 .sugg{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}
+td.why{font-family:inherit;font-size:13px;white-space:normal;min-width:240px;max-width:380px}td.why div{margin-bottom:3px}

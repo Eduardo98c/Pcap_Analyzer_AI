@@ -279,3 +279,6 @@ Dai payload delle richieste (URI, intestazioni, corpo POST) l'app segnala tentat
 - **Incidenti**: i problemi che coinvolgono gli stessi host sono raggruppati in un incidente con cronologia unica (problemi, log Zeek, richieste con attacchi web, connessioni fra gli host), ruoli, fasi, fatti calcolati dai log e azioni consigliate. Compare nel report **anche senza IA**, insieme a panoramica della cattura e collegamenti (pivot, più sorgenti verso un bersaglio, ecc.).
 - **Analisi IA**: ricostruisce ogni incidente con questi dati, poi spiega i problemi principali con i problemi collegati e infine scrive la sintesi per il responsabile.
 - **Chat**: può correlare tutto con `ricostruisci`, `cronologia` e `cerca_ovunque` (log, problemi, payload web).
+
+## Cerca problemi non rilevati
+In **Problemi** la scheda «Cerca problemi non rilevati» fa cercare all'app (e, se vuoi, all'IA) le conversazioni che le regole non hanno segnalato: molti dati verso l'esterno, porte insolite, User-Agent da strumento, DNS casuali, certificati non validi, sessioni lunghissime. Per ciascuna prepara una bozza di problema (gravità, categoria, spiegazione, cosa fare) e il motivo per cui è stata scelta. Tu confermi, modifichi o scarti: nulla viene salvato senza il tuo consenso. Le conferme diventano problemi M1, M2… come quelli inseriti a mano.
