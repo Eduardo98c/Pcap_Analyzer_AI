@@ -8,3 +8,5 @@ settings.json
 selftest_report/
 ai_cloud.json
 ai_mode.json
+cloud_sessions/
+ui_layout.json

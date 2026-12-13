@@ -758,25 +758,25 @@ class Tests(unittest.TestCase):
     def test_light_mode_shrinks_prompts_and_tokens(self):
         import ai
         seen = {}
-        original_call, original_light = ai.call, ai.LIGHT
+        original_call, original_light = ai.call, ai._load_light
         ai.call = lambda path, payload=None, timeout=None: (seen.update(payload=payload, timeout=timeout) or {"choices": [{"message": {"content": "ok"}}]})
         try:
-            ai.LIGHT = False
+            ai._load_light = lambda: False
             ai.complete("m", [], max_tokens=2000)
             normal = seen["payload"]["max_tokens"]
             long_text = "riga di prova\n" * 2000
             normal_digest = len(ai.packet_digest(long_text))
-            ai.LIGHT = True
+            ai._load_light = lambda: True
             ai.complete("m", [], max_tokens=2000)
             self.assertEqual(normal, 2000)
             self.assertLessEqual(seen["payload"]["max_tokens"], 450)
             self.assertLess(len(ai.packet_digest(long_text)), normal_digest)
             self.assertIn("Modalità leggera", ai.system())
             self.assertEqual(ai.lite(1000, 0.4), 400)
-            ai.LIGHT = False
+            ai._load_light = lambda: False
             self.assertEqual(ai.lite(1000, 0.4), 1000)
         finally:
-            ai.call, ai.LIGHT = original_call, original_light
+            ai.call, ai._load_light = original_call, original_light
 
     def test_severity_orders_are_not_mixed(self):
         self.assertEqual(findings.SEVERITIES[0], "critica")  # l'elenco dei problemi parte dai più gravi

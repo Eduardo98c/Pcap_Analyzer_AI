@@ -1,5 +1,6 @@
 """IA locale (LM Studio, API compatibile OpenAI) o, a scelta, IA cloud con dati anonimizzati (cloud.py).
 Opzionale: senza, tutto il resto funziona."""
+import contextvars
 import http.client
 import json
 import os
@@ -24,29 +25,38 @@ def _load_light() -> bool:
         return os.getenv("AI_LIGHT", "") == "1"
 
 
-LIGHT = _load_light()
+_backend = contextvars.ContextVar("ai_backend", default="")
 
 
-def apply_backend() -> None:
-    """Con l'IA cloud la modalità leggera non serve (modelli veloci e contesto ampio): si ignora senza cancellarla."""
-    global LIGHT
-    LIGHT = False if cloud.active() else _load_light()
+def use(engine: str = ""):
+    """Sceglie il motore per questa richiesta: "locale", "cloud" o "" (quello predefinito dalle impostazioni).
+    Nei thread di lavoro va richiamata all'inizio: le variabili di contesto non passano da sole."""
+    return _backend.set(engine if engine in ("locale", "cloud") else "")
 
 
-apply_backend()
+def use_cloud() -> bool:
+    mode = _backend.get()
+    if mode == "cloud":
+        return cloud.ready()
+    if mode == "locale":
+        return False
+    return cloud.active()
+
+
+def light() -> bool:
+    """Modalità leggera: solo per il motore locale (con il cloud i modelli sono veloci e il contesto è ampio)."""
+    return False if use_cloud() else _load_light()
 
 
 def set_light(on: bool) -> bool:
     """Modalità leggera (PC senza GPU): prompt più corti, risposte brevi, meno chiamate e timeout lungo. Salvata su file."""
-    global LIGHT
     MODE_FILE.write_text(json.dumps({"light": bool(on)}), encoding="utf-8")
-    apply_backend()
     return bool(on)
 
 
 def lite(n: int, factor: float = 0.4, floor: int = 0) -> int:
     """Riduce un limite di testo/elementi in modalità leggera."""
-    return max(floor, int(n * factor)) if LIGHT else n
+    return max(floor, int(n * factor)) if light() else n
 
 
 ENDPOINT = os.getenv("AI_ENDPOINT", "http://127.0.0.1:1234").rstrip("/").removesuffix("/v1")
@@ -59,7 +69,7 @@ SECRET = {"password", "arg", "cookie", "post_body"}
 
 
 def system() -> str:
-    return SYSTEM + (LIGHT_RULE if LIGHT else "")
+    return SYSTEM + (LIGHT_RULE if light() else "")
 
 
 class ContextError(RuntimeError):
@@ -74,7 +84,7 @@ class AIError(RuntimeError):
 
 
 def call(path, payload=None, timeout=None):
-    timeout = timeout or (TIMEOUT_LIGHT if LIGHT else TIMEOUT)
+    timeout = timeout or (TIMEOUT_LIGHT if light() else TIMEOUT)
     req = urllib.request.Request(ENDPOINT + path, json.dumps(payload).encode() if payload else None,
                                  {"Content-Type": "application/json"})
     try:
@@ -88,7 +98,7 @@ def call(path, payload=None, timeout=None):
 
 def models() -> list[dict]:
     """Modelli di LM Studio: [{id, loaded}]. Quelli caricati vengono prima."""
-    if cloud.active():
+    if use_cloud():
         return [{"id": cloud.load()["model"], "loaded": True}]
     items = []
     try:  # API estesa di LM Studio: dice quali modelli sono davvero caricati
@@ -109,7 +119,7 @@ def model(preferred: str = "") -> str:
     Si rilegge ogni volta da LM Studio: se il modello cambia mentre l'app è aperta,
     non si usa un nome vecchio.
     """
-    if cloud.active():
+    if use_cloud():
         return cloud.load()["model"]
     items = models()
     if not items:
@@ -126,12 +136,12 @@ def clean(text) -> str:
 
 
 def complete(name, messages, **extra) -> dict:
-    if cloud.active():  # anonimizza → servizio esterno → ripristina i valori originali
+    if use_cloud():  # anonimizza → servizio esterno → ripristina i valori originali
         try:
             return cloud.complete(messages, extra.get("tools"), extra.get("max_tokens", 1000), extra.get("temperature", 0.2))
         except cloud.CloudError as exc:
             raise AIError(str(exc)) from exc
-    if LIGHT:  # risposte brevi: su CPU ogni token costa secondi
+    if light():  # risposte brevi: su CPU ogni token costa secondi
         extra["max_tokens"] = min(extra.get("max_tokens", 500), 450)
     body = {"model": name, "messages": messages, "temperature": 0.2, **extra}
     try:
@@ -405,7 +415,7 @@ def chat(history, findings, tables, search, payload, preferred: str = "", packet
          case_text: str = "", dossier=None, correlation=None) -> dict:
     """correlation = {"panoramica": testo, "incidente": f(ident)->testo, "cronologia": f(ip, da, a)->testo, "ovunque": f(testo)->testo}.
     Se il contesto del modello è troppo piccolo si riprova con meno dati, fino a 3 volte."""
-    scale = 0.4 if LIGHT else 1.0
+    scale = 0.4 if light() else 1.0
     for attempt in range(4):
         try:
             return _chat(history, findings, tables, search, payload, preferred, packets, quick, columns, attach, scale,
@@ -468,7 +478,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                         + attach[:int(len(attach) * scale)]}
         attached.append("prove allegate")
     queries, extra = attached, {"tools": tools, "max_tokens": 2000}
-    for round_ in range(2 if LIGHT else 4):
+    for round_ in range(2 if light() else 4):
         try:
             msg = complete(name, messages, **extra)
         except AIError:
@@ -480,7 +490,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
         if not calls or "tools" not in extra:
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        for c in calls[:1 if LIGHT else 3]:
+        for c in calls[:1 if light() else 3]:
             try:
                 args = json.loads(c["function"]["arguments"])
                 if c["function"]["name"] == "cerca_problemi":

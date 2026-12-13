@@ -595,9 +595,73 @@ def set_triage(job_id: str, key: str, request: Request, body: dict):
     return {"key": key, "triage": entry, "counts": get_findings(job_id)["counts"]}
 
 
+LAYOUT_FILE = ai.MODE_FILE.parent / "ui_layout.json"
+PANEL_IDS = ("chat", "ideas", "quick", "analysis", "anon", "outbox")
+
+
+def clean_layout(data) -> dict:
+    """Disposizione dei pannelli dell'Assistente IA: righe («main» e «bottom») di gruppi affiancati, ognuno con le sue schede."""
+    data = data if isinstance(data, dict) else {}
+    if "zones" in data and "rows" not in data:  # formato precedente: sinistra / centro / destra / basso
+        zones, sizes, active = data.get("zones") or {}, data.get("sizes") or {}, data.get("active") or {}
+        weight = {"left": sizes.get("left", 340), "center": 600, "right": sizes.get("right", 440)}
+        data = {"rows": {"main": [{"tabs": zones.get(k) or [], "active": active.get(k, ""), "size": weight[k]} for k in ("left", "center", "right")],
+                         "bottom": [{"tabs": zones.get("bottom") or [], "active": active.get("bottom", ""), "size": 600}]},
+                "bottomH": sizes.get("bottom"), "home": {p: ("bottom" if z == "bottom" else "main") for p, z in (data.get("home") or {}).items()}}
+    rows, seen = {}, set()
+    source = data.get("rows") if isinstance(data.get("rows"), dict) else {}
+    for row in ("main", "bottom"):
+        groups = []
+        for g in source.get(row, []) if isinstance(source.get(row), list) else []:
+            if not isinstance(g, dict):
+                continue
+            tabs = []
+            for panel in g.get("tabs") or []:
+                if panel in PANEL_IDS and panel not in seen:
+                    seen.add(panel)
+                    tabs.append(panel)
+            if tabs:
+                size = g.get("size")
+                groups.append({"tabs": tabs, "active": g.get("active") if g.get("active") in tabs else tabs[0],
+                               "size": float(size) if isinstance(size, (int, float)) and 80 <= size <= 4000 else 400.0})
+        rows[row] = groups[:6]
+    bottom_h, height = data.get("bottomH"), data.get("height")
+    return {"rows": rows, "bottomH": int(bottom_h) if isinstance(bottom_h, (int, float)) and 140 <= bottom_h <= 900 else 240,
+            "height": int(height) if isinstance(height, (int, float)) and 300 <= height <= 3000 else 0,
+            "home": {p: z for p, z in (data.get("home") or {}).items() if p in PANEL_IDS and z in ("main", "bottom")}}
+
+
+def layout_store() -> dict:
+    try:
+        data = json.loads(LAYOUT_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if "rows" in data or "zones" in data:  # file di una versione precedente: un solo profilo, vale per entrambi
+        return {"locale": clean_layout(data), "cloud": clean_layout(data)}
+    return {k: clean_layout(v) for k, v in data.items() if k in ("locale", "cloud") and isinstance(v, dict)}
+
+
+@app.get("/api/ui/layout")
+def ui_layout(engine: str = "locale"):
+    """Disposizione dei pannelli: un profilo per «IA locale» e uno per «IA cloud»."""
+    return layout_store().get("cloud" if engine == "cloud" else "locale", {})
+
+
+@app.put("/api/ui/layout")
+def ui_layout_set(request: Request, body: dict, engine: str = "locale"):
+    require_header(request)
+    layout = clean_layout(body)
+    store = layout_store()
+    store["cloud" if engine == "cloud" else "locale"] = layout
+    LAYOUT_FILE.write_text(json.dumps(store), encoding="utf-8")
+    return layout
+
+
 @app.get("/api/ai/mode")
 def ai_mode():
-    return {"light": ai._load_light(), "ignored": cloud.active(), "timeout": ai.TIMEOUT_LIGHT if ai.LIGHT else ai.TIMEOUT}
+    return {"light": ai._load_light(), "ignored": cloud.active(), "timeout": ai.TIMEOUT_LIGHT if ai._load_light() else ai.TIMEOUT}
 
 
 @app.put("/api/ai/mode")
@@ -605,6 +669,13 @@ def ai_mode_set(request: Request, body: dict):
     require_header(request)
     ai.set_light(bool(body.get("light")))
     return ai_mode()
+
+
+def need_engine(engine: str) -> None:
+    """Sceglie il motore della richiesta; la scheda «IA cloud» non deve mai ripiegare in silenzio sul motore locale."""
+    ai.use(engine)
+    if engine == "cloud" and not cloud.ready():
+        raise HTTPException(400, "IA cloud non configurata: servono chiave API e consenso nelle Impostazioni")
 
 
 def cloud_call(fn, *args):
@@ -622,9 +693,7 @@ def ai_cloud():
 @app.put("/api/ai/cloud")
 def ai_cloud_set(request: Request, body: dict):
     require_header(request)
-    result = cloud_call(cloud.update, body)
-    ai.apply_backend()
-    return result
+    return cloud_call(cloud.update, body)
 
 
 @app.post("/api/ai/cloud/models")
@@ -646,6 +715,30 @@ def ai_cloud_preview(request: Request, body: dict):
     return cloud_call(cloud.preview, str(body.get("text") or ""))
 
 
+@app.get("/api/ai/cloud/outbox")
+def cloud_outbox(light: bool = False):
+    return cloud_call(cloud.outbox, light)
+
+
+@app.get("/api/ai/cloud/outbox/{entry_id}")
+def cloud_outbox_entry(entry_id: str):
+    return cloud_call(cloud.outbox_entry, entry_id)
+
+
+@app.post("/api/ai/cloud/outbox/clear")
+def cloud_outbox_clear(request: Request):
+    require_header(request)
+    cloud.clear_log()
+    return {"ok": True}
+
+
+@app.post("/api/ai/cloud/outbox/{entry_id}")
+def cloud_outbox_decide(entry_id: str, body: dict, request: Request):
+    require_header(request)
+    hide = [str(w) for w in body.get("hide", []) if isinstance(w, str)][:20] if isinstance(body.get("hide"), list) else None
+    return cloud_call(cloud.decide, entry_id, body.get("action") == "approve", hide)
+
+
 @app.get("/api/ai/cloud/last")
 def ai_cloud_last():
     return {"requests": cloud.last_requests(), "mapped": cloud.mapping_size()}
@@ -653,9 +746,51 @@ def ai_cloud_last():
 
 @app.post("/api/ai/cloud/reset")
 def ai_cloud_reset(request: Request):
+    """Svuota la mappatura della sessione attiva: gli stessi dati avranno falsi diversi."""
     require_header(request)
-    cloud.reset()
-    return {"ok": True}
+    return cloud.forget()
+
+
+@app.get("/api/ai/cloud/session")
+def ai_cloud_session():
+    return cloud_call(cloud.session_status)
+
+
+@app.post("/api/ai/cloud/session")
+def ai_cloud_session_do(request: Request, body: dict):
+    """Gestione delle sessioni di anonimizzazione: use, save (copia con nome), password, merge, delete."""
+    require_header(request)
+    action, name, password = str(body.get("action", "")), str(body.get("name", "")), str(body.get("password") or "")
+    if action == "use":
+        return cloud_call(cloud.session_use, name, password)
+    if action == "save":
+        return cloud_call(cloud.session_save_as, name, password or None)
+    if action == "password":
+        return cloud_call(cloud.session_set_password, password or None)
+    if action == "merge":
+        return cloud_call(cloud.session_merge, name, password)
+    if action == "delete":
+        return cloud_call(cloud.session_delete, name)
+    raise HTTPException(400, "Azione non valida")
+
+
+@app.post("/api/jobs/{job_id}/ai/cloud/session")
+def ai_cloud_job_session(job_id: str, request: Request):
+    """Con «una sessione per analisi» attiva, aprendo l'analisi si usa la sua mappatura (stessi falsi di sempre)."""
+    require_header(request)
+    job_dir(job_id)
+    if not cloud.load().get("per_job", True):
+        return cloud_call(cloud.session_status)
+    return cloud_call(cloud.session_for_job, job_id)
+
+
+@app.post("/api/ai/cloud/import")
+def ai_cloud_import(request: Request, body: dict):
+    """Elenco da CSV/TXT → righe per le parole da anonimizzare (non salva: lo fa «Salva»)."""
+    require_header(request)
+    mode = str(body.get("mode", "word"))
+    return cloud_call(cloud.import_terms, str(body.get("existing") or ""), str(body.get("text") or ""),
+                      mode if mode in ("word", "name", "plain") else "word", bool(body.get("split_words")))
 
 
 @app.get("/api/settings")
@@ -1122,9 +1257,12 @@ def suggestions(job_id: str):
 
 
 @app.get("/api/ai")
-def ai_status(model: str = ""):
+def ai_status(model: str = "", engine: str = ""):
+    ai.use(engine)
+    if engine == "cloud" and not cloud.ready():
+        return {"online": False, "cloud": True, "error": "Imposta chiave e consenso nella scheda Impostazioni", "endpoint": "cloud"}
     try:
-        if cloud.active():
+        if ai.use_cloud():
             cfg = cloud.public()
             return {"online": True, "cloud": True, "model": cfg["model"], "models": ai.models(),
                     "endpoint": f"{cfg['providers'][cfg['provider']]['label']} (dati anonimizzati)"}
@@ -1312,7 +1450,7 @@ def run_discover(job_id: str, use_ai: bool, model: str, hint: str) -> None:
     try:
         items = active_items(job_id)
         with quick_db(job_id) as db:
-            cands = discover.find(db, items, current_settings().direction, 4 if ai.LIGHT else 8)
+            cands = discover.find(db, items, current_settings().direction, 4 if ai.light() else 8)
         state.update(total=len(cands), done=0, note="")
         proposals, ai_ok = [], use_ai
         for n, c in enumerate(cands, 1):
@@ -1377,7 +1515,9 @@ def discover_dismiss(job_id: str, pid: int, request: Request):
     return {"ok": True}
 
 
-def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = False) -> None:
+def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = False, engine: str = "") -> None:
+    ai.use(engine)  # i thread non ereditano il motore scelto dalla richiesta
+    cloud.begin("Analisi IA · " + str(jobs.get(job_id, {}).get("name", job_id)))
     try:
         def evidence(f):
             return evidence_for(job_id, f, deep)
@@ -1395,12 +1535,13 @@ def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = Fal
 def start_ai(job_id: str, request: Request, body: dict | None = None):
     deep = bool((body or {}).get("deep"))
     require_header(request)
+    need_engine(str((body or {}).get("engine", "")))
     items = active_items(job_id)
     with lock:
         if ai_state.get(job_id, {}).get("status") == "in corso":
             return ai_state[job_id]
         ai_state[job_id] = {"status": "in corso", "done": 0, "total": 0}
-    threading.Thread(target=run_ai, args=(job_id, items, str((body or {}).get("model", "")), deep), daemon=True).start()
+    threading.Thread(target=run_ai, args=(job_id, items, str((body or {}).get("model", "")), deep, str((body or {}).get("engine", ""))), daemon=True).start()
     return ai_state[job_id]
 
 
@@ -1429,10 +1570,12 @@ def quick_cb(job_id: str):
 @app.post("/api/jobs/{job_id}/chat")
 def chat_api(job_id: str, body: dict, request: Request):
     require_header(request)
+    need_engine(str(body.get("engine", "")))
     history = [{"role": m["role"], "content": str(m["content"])[:4000]}
                for m in body.get("messages", []) if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
     if not history:
         raise HTTPException(400, "Messaggio vuoto")
+    cloud.begin("Chat · " + history[-1]["content"][:80])
     items = active_items(job_id)
     case = case_data(job_id)
     focus = next((f for f in items if f["id"] == str(body.get("focus", "")).upper()), None)
