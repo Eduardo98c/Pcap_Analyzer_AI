@@ -364,3 +364,12 @@ body.ai-compact .dockbar { margin-bottom: 6px; }
 .dtab.dragging { opacity: .45; }
 .tabstrip.over { background: #e6e8ff; }
 .tabstrip { scrollbar-width: thin; }
+#engine { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; margin-left: auto; margin-right: 12px; }
+#engine small { font-size: 11px; }
+.segs { display: inline-flex; border: 1px solid #c9ccff; border-radius: 9px; overflow: hidden; }
+.segs .seg { border: 0; background: #fff; padding: 4px 11px; cursor: pointer; font: inherit; font-size: 13px; color: #556; }
+.segs .seg.on { background: #4f46e5; color: #fff; font-weight: 600; }
+.refchip { display: inline-block; margin: 0 2px; padding: 0 8px; border: 1px solid #c9ccff; border-radius: 10px; background: #eef0ff; color: #3b36c9; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.refchip:hover { background: #dfe2ff; }
+.reflink { color: #3b36c9; text-decoration: underline dotted; }
+.msg { white-space: pre-wrap; }

@@ -736,7 +736,7 @@ def cloud_outbox_clear(request: Request):
 def cloud_outbox_decide(entry_id: str, body: dict, request: Request):
     require_header(request)
     hide = [str(w) for w in body.get("hide", []) if isinstance(w, str)][:20] if isinstance(body.get("hide"), list) else None
-    return cloud_call(cloud.decide, entry_id, body.get("action") == "approve", hide)
+    return cloud_call(cloud.decide, entry_id, body.get("action") == "approve", hide, bool(body.get("rest")))
 
 
 @app.get("/api/ai/cloud/last")
@@ -1206,11 +1206,16 @@ def quick_db(job_id: str):
 @app.get("/api/jobs/{job_id}/quick")
 def quick_list(job_id: str):
     with quick_db(job_id) as db:
-        return quick.available(db)
+        out = quick.available(db)
+        if quick.has_packets(db):
+            out.append({"key": "ttl_hosts", "label": "TTL per host (sistema probabile e anomalie)", "available": True, "group": "Pacchetti"})
+        return out
 
 
 @app.get("/api/jobs/{job_id}/quick/{key}")
 def quick_run(job_id: str, key: str):
+    if key == "ttl_hosts":
+        return ttl_table(job_id)
     try:
         with quick_db(job_id) as db:
             return quick.run(db, key)
@@ -1350,6 +1355,114 @@ def story_api(job_id: str):
     return json.loads(json.dumps(story_data(job_id), default=str))
 
 
+def ttl_stats(job_id: str, ip: str = "", top: int = 15, per_host: int = 3000) -> list[dict]:
+    """TTL dei pacchetti inviati da ogni host (letti dal file pcap, a campione): sistema probabile, salti e anomalie."""
+    from collections import Counter
+    if ip:
+        ip = valid_host(ip)
+    with database(job_id, "packets") as db:
+        if ip:
+            hosts = db.execute("SELECT src_ip, count(*) FROM packets WHERE src_ip = ? GROUP BY 1", [ip]).fetchall()
+        else:
+            hosts = db.execute("SELECT src_ip, count(*) c FROM packets WHERE src_ip IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT ?", [top]).fetchall()
+        samples = {}
+        for host, total in hosts:
+            step = max(1, total // per_host)
+            samples[host] = (total, db.execute(
+                "SELECT frame, file_offset, caplen, linktype FROM packets WHERE src_ip = ? AND frame % ? = 0 ORDER BY frame LIMIT ?",
+                [host, step, per_host]).fetchall())
+    out = []
+    with (job_dir(job_id) / "capture.pcap").open("rb") as f:
+        for host, (total, sample) in samples.items():
+            seen, first = Counter(), {}
+            for frame, offset, caplen, linktype in sample:
+                f.seek(offset)
+                t = reader.ip_ttl(f.read(min(caplen, 80)), linktype)
+                if t is not None:
+                    seen[t] += 1
+                    first.setdefault(t, frame)
+            if not seen:
+                continue
+            common = seen.most_common(1)[0][0]
+            initial = next((i for i in (32, 64, 128, 255) if common <= i), 255)
+            system_guess = {32: "vecchi sistemi/dispositivi embedded", 64: "Linux/Unix, macOS, iOS, Android", 128: "Windows",
+                            255: "router, switch, Solaris o dispositivi di rete"}[initial]
+            spread = max(seen) - min(seen)
+            note = ""
+            if len(seen) > 3 or spread > 20:
+                note = "TTL molto vario: possibile IP falsificato (spoofing), più dispositivi dietro lo stesso IP (NAT) o percorsi diversi"
+            elif len(seen) > 1:
+                note = "pochi TTL diversi: normale con più percorsi o dispositivi dietro un router"
+            out.append({"host": host, "pacchetti_totali": total, "campionati": sum(seen.values()),
+                        "ttl": ", ".join(f"{t}×{n}" for t, n in seen.most_common(5)), "ttl_min": min(seen), "ttl_max": max(seen),
+                        "ttl_iniziale_stimato": initial, "salti_stimati": initial - common, "sistema_probabile": system_guess,
+                        "nota": note, "esempi": {str(t): f"[[pacchetto:{first[t]}]]" for t, _ in seen.most_common(3)}})
+    return out
+
+
+def ttl_table(job_id: str, ip: str = "") -> dict:
+    data = ttl_stats(job_id, ip)
+    cols = ["host", "pacchetti_totali", "ttl", "ttl_iniziale_stimato", "salti_stimati", "sistema_probabile", "nota"]
+    return {"key": "ttl_hosts", "title": "TTL per host (sistema probabile, salti, anomalie)", "columns": cols, "group": "Pacchetti",
+            "rows": [[r[c] for c in cols] for r in data],
+            "note": "" if data else "Nessun pacchetto IP trovato." + " Il TTL è letto a campione dal file pcap."}
+
+
+SUCCESS_STATES = ("SF", "S1", "S2", "S3", "RSTO", "RSTR")
+
+
+def connections_of(job_id: str, ip: str, peer: str = "", outcome: str = "tutte", port: int | None = None, limit: int = 25) -> dict:
+    """Connessioni di un host con esito (riuscite = handshake completato) e riferimenti ai flussi."""
+    ip = valid_host(ip)
+    peer = valid_host(peer) if peer else ""
+    outcome = {"riuscita": "riuscite", "ok": "riuscite", "fallita": "fallite", "fallite": "fallite"}.get(outcome.lower(), outcome.lower())
+    cond, params = ["(\"id.orig_h\" = ? OR \"id.resp_h\" = ?)"], [ip, ip]
+    if peer:
+        cond.append("(\"id.orig_h\" = ? OR \"id.resp_h\" = ?)")
+        params += [peer, peer]
+    if port is not None:
+        cond.append("\"id.resp_p\" = ?")
+        params.append(int(port))
+    where = " AND ".join(cond)
+    marks = ", ".join("?" for _ in SUCCESS_STATES)
+    with database(job_id, "zeek") as db:
+        have = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
+        counts = dict(db.execute(f"SELECT CASE WHEN conn_state IN ({marks}) THEN 'riuscite' ELSE 'fallite' END, count(*) FROM zeek_conn "
+                                 f"WHERE {where} GROUP BY 1", [*SUCCESS_STATES, *params]).fetchall())
+        extra = ""
+        if outcome == "riuscite":
+            extra = f" AND conn_state IN ({marks})"
+        elif outcome == "fallite":
+            extra = f" AND conn_state NOT IN ({marks})"
+        keep = [c for c in ("uid", "ts", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "proto", "service", "conn_state", "history",
+                            "duration", "orig_bytes", "resp_bytes") if c in have]
+        sel = ", ".join(f'"{c}"' for c in keep)
+        found = rows(db.execute(f"SELECT {sel} FROM zeek_conn WHERE {where}{extra} ORDER BY ts LIMIT ?",
+                                [*params, *(SUCCESS_STATES if extra else ()), limit]))
+    lines = []
+    for r in found:
+        r = {k.replace("id.", ""): v for k, v in r.items()}
+        r["esito"] = "riuscita" if r.get("conn_state") in SUCCESS_STATES else "fallita"
+        r["ts"] = correlate.when(r["ts"]) if isinstance(r.get("ts"), (int, float)) else r.get("ts")
+        r["rif"] = f"[[flusso:{r['uid']}]]"
+        lines.append(r)
+    return {"riepilogo": {"riuscite": counts.get("riuscite", 0), "fallite": counts.get("fallite", 0)},
+            "nota": "riuscita = handshake TCP completato (stati SF, S1, S2, S3, RSTO, RSTR); le altre (S0, REJ, RSTOS0...) sono fallite. "
+                    f"Mostrate al massimo {limit} righe.", "connessioni": lines}
+
+
+@app.get("/api/jobs/{job_id}/flow/{uid}")
+def flow_row(job_id: str, uid: str):
+    """Riga di conn.log di un flusso (serve ai link nelle risposte dell'IA)."""
+    if not re.fullmatch(r"[A-Za-z0-9]{6,40}", uid):
+        raise HTTPException(400, "uid non valido")
+    with database(job_id, "zeek") as db:
+        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    if not found:
+        raise HTTPException(404, "Flusso non presente in conn.log")
+    return found[0]
+
+
 def correlation_tools(job_id: str) -> dict:
     """Strumenti di correlazione per la chat: panoramica, incidenti, cronologia di un host, ricerca in tutti i log."""
     box: dict = {}
@@ -1426,8 +1539,11 @@ def correlation_tools(job_id: str) -> dict:
     try:
         panorama = overview_text()
     except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
-        return {}
-    return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere}
+        return {"ttl": lambda ip="": json.dumps(ttl_stats(job_id, str(ip or "")), default=str)}
+    return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
+            "ttl": lambda ip="": json.dumps(ttl_stats(job_id, str(ip or "")), default=str),
+            "connessioni": lambda ip, peer="", esito="tutte", porta=None: json.dumps(
+                connections_of(job_id, str(ip), str(peer or ""), str(esito or "tutte"), int(porta) if str(porta or "").isdigit() else None), default=str)}
 
 
 discover_state: dict[str, dict] = {}
@@ -1562,9 +1678,53 @@ def columns_of(job_id: str) -> dict:
 
 def quick_cb(job_id: str):
     def run(key: str):
+        if key in ("ttl_hosts", "ttl"):
+            return ttl_table(job_id)
         with quick_db(job_id) as db:
             return quick.run(db, key)
     return run
+
+
+def chat_file(job_id: str, engine: str) -> Path:
+    return job_dir(job_id) / f"chat_{'cloud' if engine == 'cloud' else 'locale'}.json"
+
+
+def clean_chat(messages) -> list[dict]:
+    """Messaggi della chat da salvare: solo campi noti, con limiti di dimensione."""
+    out = []
+    for m in (messages if isinstance(messages, list) else [])[-200:]:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "info"):
+            continue
+        if m["role"] == "info":
+            cols = [str(c)[:80] for c in m.get("columns", [])][:30] if isinstance(m.get("columns"), list) else []
+            data = [[v if isinstance(v, (int, float)) or v is None else str(v)[:300] for v in r[:30]]
+                    for r in m.get("rows", [])[:200] if isinstance(r, list)] if isinstance(m.get("rows"), list) else []
+            out.append({"role": "info", "title": str(m.get("title", ""))[:200], "columns": cols, "rows": data, "note": str(m.get("note") or "")[:300]})
+            continue
+        item = {"role": m["role"], "content": str(m.get("content", ""))[:20000]}
+        if m.get("focus"):
+            item["focus"] = str(m["focus"])[:20]
+        if isinstance(m.get("queries"), list):
+            item["queries"] = [str(q)[:200] for q in m["queries"]][:30]
+        out.append(item)
+    return out
+
+
+@app.get("/api/jobs/{job_id}/chat-history")
+def chat_history(job_id: str, engine: str = "locale"):
+    """Chat salvata di questa analisi (una per motore): sopravvive alla chiusura dell'app."""
+    try:
+        return {"messages": clean_chat(json.loads(chat_file(job_id, engine).read_text(encoding="utf-8")))}
+    except (OSError, ValueError):
+        return {"messages": []}
+
+
+@app.put("/api/jobs/{job_id}/chat-history")
+def chat_history_set(job_id: str, body: dict, request: Request, engine: str = "locale"):
+    require_header(request)
+    messages = clean_chat(body.get("messages"))
+    chat_file(job_id, engine).write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    return {"saved": len(messages)}
 
 
 @app.post("/api/jobs/{job_id}/chat")

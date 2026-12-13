@@ -332,8 +332,21 @@ TOOLS = [{"type": "function", "function": {
             "porta": {"type": "integer"}, "protocollo": {"type": "string", "description": "tcp, udp o icmp"}}}}}]
 
 
-CORRELATION_TOOLS = {"ricostruisci", "cronologia", "cerca_ovunque"}
+TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni"}
+CORRELATION_TOOLS = set(TOOL_KEY)
 TOOLS += [
+    {"type": "function", "function": {
+        "name": "analizza_ttl", "description": "TTL (time to live) dei pacchetti inviati da ogni host, letti dal file pcap: valori più comuni, "
+        "TTL iniziale stimato, numero di salti, sistema operativo probabile e anomalie (spoofing, NAT). Senza argomenti: i 15 host più attivi; "
+        "con ip: solo quell'host. Usalo per ogni domanda su TTL, sistema operativo, distanza o IP falsificati.",
+        "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "opzionale"}}}}},
+    {"type": "function", "function": {
+        "name": "connessioni_host", "description": "Elenco delle connessioni di un host con esito: riuscite (handshake completato) o fallite, con uid del flusso. "
+        "Usalo per 'quali connessioni sono riuscite', 'a chi si è collegato', 'quali porte ha raggiunto'. esito = riuscite, fallite o tutte.",
+        "parameters": {"type": "object", "properties": {
+            "ip": {"type": "string"}, "peer": {"type": "string", "description": "altro host, opzionale"},
+            "esito": {"type": "string", "description": "riuscite | fallite | tutte"}, "porta": {"type": "integer", "description": "porta di destinazione, opzionale"}},
+            "required": ["ip"]}}},
     {"type": "function", "function": {
         "name": "ricostruisci", "description": "Ricostruisce un INCIDENTE: problemi collegati, ruoli, fatti dai log (connessioni, HTTP, SSH, DNS, payload web) e "
         "cronologia unica. riferimento = numero dell'incidente (1, 2...) oppure un indirizzo IP coinvolto. Usalo per 'cosa è successo', 'come sono collegati'.",
@@ -456,6 +469,11 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 "cronologia(ip, da, a) = eventi di un host in ordine di tempo da tutti i log, pacchetti e problemi; "
                 "cerca_ovunque(testo) = cerca un IP, uid, dominio o parola in TUTTI i log, nei problemi e nei payload web insieme. "
                 "Per domande di insieme (cosa è successo, chi attacca chi) parti da questi, poi verifica con i log." if correlation else "") +
+               "\nRIFERIMENTI CLICCABILI: nelle risposte indica sempre quali flussi, pacchetti o payload sono coinvolti, usando SOLO identificativi "
+               "ricevuti dagli strumenti: uid Zeek del flusso (es. CxYz1AbC2dEf3GhI4j), «frame N» per un pacchetto, ID del problema (P3) e, per un payload, "
+               "[[payload:UID]] oppure [[payload:P3]]. L'app li trasforma in link che aprono flusso, pacchetti e payload: non inventare mai un identificativo." +
+               ("\nPer TTL, sistema operativo, distanza in salti o IP falsificati usa analizza_ttl; per sapere quali connessioni di un host sono riuscite "
+                "o fallite usa connessioni_host (dà gli uid)." if correlation else "") +
                ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip o MAC): riassume ruolo, problemi in ordine di "
                 "tempo, contatti ed esito delle connessioni." if dossier else ""))
     messages = [{"role": "system", "content": context}, *history[-max(2, int(8 * scale)):]]
@@ -470,7 +488,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
     tools = [t for t in TOOLS if (packets or t["function"]["name"] != "cerca_pacchetti")
              and (quick or t["function"]["name"] != "statistiche")
              and (dossier or t["function"]["name"] != "dossier_host")
-             and (correlation or t["function"]["name"] not in CORRELATION_TOOLS)]
+             and (t["function"]["name"] not in TOOL_KEY or (correlation or {}).get(TOOL_KEY[t["function"]["name"]]))]
     if attach:
         messages[-1] = {"role": "user", "content": messages[-1]["content"] +
                         "\n\nProblema in esame e prove raccolte dall'app (log, riepilogo e campione di pacchetti, payload): "
@@ -515,6 +533,13 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 elif c["function"]["name"] == "cronologia" and correlation.get("cronologia"):
                     queries.append(f"cronologia: {args.get('ip')}")
                     result = correlation["cronologia"](str(args.get("ip") or ""), args.get("da"), args.get("a"))[:int(4500 * scale)]
+                elif c["function"]["name"] == "analizza_ttl" and correlation.get("ttl"):
+                    queries.append(f"ttl: {args.get('ip') or 'host più attivi'}")
+                    result = correlation["ttl"](str(args.get("ip") or ""))[:int(5000 * scale)]
+                elif c["function"]["name"] == "connessioni_host" and correlation.get("connessioni"):
+                    queries.append(f"connessioni: {args.get('ip')} {args.get('peer') or ''} {args.get('esito') or ''}".strip())
+                    result = correlation["connessioni"](str(args.get("ip") or ""), args.get("peer") or "", args.get("esito") or "tutte",
+                                                        args.get("porta"))[:int(6000 * scale)]
                 elif c["function"]["name"] == "cerca_ovunque" and correlation.get("ovunque"):
                     queries.append(f"ovunque: {args.get('testo')}")
                     result = correlation["ovunque"](str(args.get("testo") or ""))[:int(4500 * scale)]

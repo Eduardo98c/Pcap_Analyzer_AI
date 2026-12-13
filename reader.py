@@ -95,6 +95,28 @@ def decode(data: bytes, linktype: int):
         return (None,) * 12 + macs
 
 
+def ip_ttl(data: bytes, linktype: int):
+    """TTL (IPv4) o hop limit (IPv6) del pacchetto; None se non è IP o è troncato."""
+    try:
+        if linktype == 1:
+            etype, pos = data[12] << 8 | data[13], 14
+        elif linktype == 113:
+            etype, pos = data[14] << 8 | data[15], 16
+        elif linktype in (12, 101, 228, 229):
+            etype, pos = (0x86DD if data[0] >> 4 == 6 else 0x0800), 0
+        else:
+            return None
+        while etype in (0x8100, 0x88A8, 0x9100):
+            etype, pos = data[pos + 2] << 8 | data[pos + 3], pos + 4
+        if etype == 0x0800:
+            return data[pos + 8]
+        if etype == 0x86DD:
+            return data[pos + 7]
+    except IndexError:
+        return None
+    return None
+
+
 def ip_payload(data: bytes, linktype: int):
     """IPv4: (src, dst, protocollo, identificativo, offset del frammento in byte, altri frammenti, dati IP).
     None se non è IPv4 o il pacchetto è troncato."""

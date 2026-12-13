@@ -72,7 +72,7 @@ class CloudError(RuntimeError):
 def _defaults() -> dict:
     return {"enabled": False, "consent": False, "provider": "gemini", "model": "gemini-2.5-flash", "base": "",
             "key": "", "options": {}, "num": {}, "custom": "", "ignore": "",
-            "session": "predefinita", "session_auto": True, "per_job": True, "confirm": True, "log": True}
+            "session": "predefinita", "session_auto": True, "per_job": True, "confirm": True, "confirm_each": True, "log": True}
 
 
 def load() -> dict:
@@ -133,8 +133,8 @@ def public(cfg: dict | None = None) -> dict:
             "num": num, "num_choices": {"decimals": anonymizer.NUM_DECIMALS, "mode": anonymizer.NUM_MODES},
             "session": cfg.get("session", "predefinita"), "session_auto": bool(cfg.get("session_auto", True)),
             "per_job": bool(cfg.get("per_job", True)),
-            "confirm": bool(cfg.get("confirm", True)), "log": bool(cfg.get("log", True)),
-            "active": active()}
+            "confirm": bool(cfg.get("confirm", True)), "confirm_each": bool(cfg.get("confirm_each", True)),
+            "log": bool(cfg.get("log", True)), "active": active()}
 
 
 def update(body: dict) -> dict:
@@ -180,7 +180,7 @@ def update(body: dict) -> dict:
                 num[k] = bool(v)
         cfg["num"] = num
         reset()
-    for name in ("session_auto", "per_job", "confirm", "log"):
+    for name in ("session_auto", "per_job", "confirm", "confirm_each", "log"):
         if name in body:
             cfg[name] = bool(body[name])
     for name in ("custom", "ignore"):  # parole da anonimizzare sempre / da non toccare mai (una per riga)
@@ -705,6 +705,7 @@ _log: "deque[dict]" = deque(maxlen=60)   # registro degli invii (solo in memoria
 _pending: dict[str, dict] = {}
 _events: dict[str, threading.Event] = {}
 _scope = contextvars.ContextVar("cloud_scope", default=None)
+_entry_scope: dict[str, dict] = {}
 _seq = 0
 GATE_TIMEOUT = 900
 
@@ -767,14 +768,14 @@ def check_outgoing(text: str, limit: int = 40) -> dict:
 
 
 def _summary(e: dict) -> dict:
-    return {k: e[k] for k in ("id", "quando", "stato", "servizio", "modello", "richiesta", "caratteri", "esito", "n_avvisi", "n_messaggi") if k in e}
+    return {k: e[k] for k in ("id", "quando", "stato", "servizio", "modello", "richiesta", "passo", "caratteri", "esito", "n_avvisi", "n_messaggi") if k in e}
 
 
 def outbox(light: bool = False) -> dict:
     cfg = load()
     with _lock:
         pend = list(_pending.values())
-        return {"confirm": bool(cfg.get("confirm", True)), "log_on": bool(cfg.get("log", True)), "ready": ready(cfg),
+        return {"confirm": bool(cfg.get("confirm", True)), "confirm_each": bool(cfg.get("confirm_each", True)), "log_on": bool(cfg.get("log", True)), "ready": ready(cfg),
                 "pending": [e["id"] for e in pend] if light else pend,
                 "log": [] if light else [_summary(e) for e in _log]}
 
@@ -787,7 +788,7 @@ def outbox_entry(entry_id: str) -> dict:
     raise CloudError("Voce non trovata (il registro è solo in memoria)")
 
 
-def decide(entry_id: str, approve: bool, hide: list[str] | None = None) -> dict:
+def decide(entry_id: str, approve: bool, hide: list[str] | None = None, rest: bool = False) -> dict:
     """Risposta dell'utente alla conferma. `hide`: parole da aggiungere a «da anonimizzare sempre» (l'invio viene annullato)."""
     if hide:
         cfg = load()
@@ -803,6 +804,8 @@ def decide(entry_id: str, approve: bool, hide: list[str] | None = None) -> dict:
         if not entry:
             raise CloudError("Questa richiesta non è più in attesa")
         entry["stato"] = "approvato" if approve else "annullato"
+        if approve and rest and entry_id in _entry_scope:  # «invia anche i prossimi passi di questa richiesta» (salvo avvisi)
+            _entry_scope[entry_id]["rest"] = True
         _events[entry_id].set()
     return {"ok": True, "stato": entry["stato"]}
 
@@ -816,7 +819,9 @@ def _gate(cfg: dict, safe: list[dict]) -> dict | None:
     """Conferma (se attiva) e registro. Restituisce la voce del registro da aggiornare dopo l'invio."""
     global _seq
     want_confirm, want_log = bool(cfg.get("confirm", True)), bool(cfg.get("log", True))
-    scope = _scope.get() or {"label": "", "seen": 0, "approved": False, "single": True}
+    each = bool(cfg.get("confirm_each", True))
+    scope = _scope.get() or {"label": "Funzione dell'app (Spiega, bozze, conclusioni…)", "seen": 0, "approved": False, "single": True}
+    scope["n"] = scope.get("n", 0) + 1
     sig = [_flat([m]) for m in safe]
     if scope["seen"] and sig[:scope["seen"]] != scope.get("sig", [])[:scope["seen"]]:
         scope["seen"] = 0  # non è il seguito della stessa conversazione: si ricontrolla tutto
@@ -826,19 +831,22 @@ def _gate(cfg: dict, safe: list[dict]) -> dict | None:
     with _lock:
         _seq += 1
         entry = {"id": f"{int(time.time())}-{_seq}", "quando": time.strftime("%H:%M:%S"), "servizio": cfg["provider"], "modello": cfg["model"],
-                 "richiesta": scope["label"], "caratteri": len(text), "n_messaggi": len(safe), "stato": "in attesa",
+                 "richiesta": scope["label"], "passo": scope["n"], "caratteri": len(text), "n_messaggi": len(safe), "stato": "in attesa",
                  "messaggi": [{"ruolo": m["role"], "testo": (_flat([m]))[:12000]} for m in new],
                  "avvisi": check["avvisi"], "n_avvisi": len(check["avvisi"]), "sostituzioni": check["sostituzioni"], "esito": check["esito"]}
-    needs_ok = want_confirm and not scope.get("skip") and (not scope["approved"] or check["avvisi"] or scope.get("single"))
+    needs_ok = want_confirm and not scope.get("skip") and (not scope["approved"] or check["avvisi"] or scope.get("single")
+                                                          or (each and not scope.get("rest")))
     if needs_ok:
         ev = threading.Event()
         with _lock:
             _pending[entry["id"]] = entry
             _events[entry["id"]] = ev
+            _entry_scope[entry["id"]] = scope
         decided = ev.wait(GATE_TIMEOUT)
         with _lock:
             _pending.pop(entry["id"], None)
             _events.pop(entry["id"], None)
+            _entry_scope.pop(entry["id"], None)
             ok = decided and entry["stato"] == "approvato"
             if not ok:
                 entry["stato"] = "annullato" if decided else "scaduto"

@@ -132,7 +132,8 @@ function anonPages() {
       return el("div", {}, el("label", {}, box, " " + text), el("small", {className: "note", textContent: " " + hint})); };
     return [el("p", {textContent: "Il controllo di ogni invio avviene al momento: prima di mandare qualcosa al cloud compare una finestra con il testo anonimizzato e gli eventuali avvisi. Qui scegli come."}),
       section("Controllo prima dell'invio", "Usa il pulsante «🛡 Controlla» nella chat per vedere in anticipo la domanda anonimizzata; il pannello «🛰 Invii» mostra il registro.",
-        toggle("confirm", "Chiedi conferma prima di ogni invio", "Il primo invio di ogni richiesta aspetta il tuo OK; i passaggi successivi partono da soli se non hanno avvisi."),
+        toggle("confirm", "Chiedi conferma prima di ogni invio", "Una domanda può generare più invii (l'IA cerca nei log, negli host...)."),
+        toggle("confirm_each", "Chiedi conferma per OGNI singolo invio", "Se la spegni, chiede solo per il primo di ogni richiesta e poi di nuovo se trova avvisi."),
         toggle("log", "Tieni il registro degli invii", "Solo in memoria, si svuota alla chiusura del programma.")),
       msg];
   };
@@ -305,7 +306,7 @@ function panelEl(id, ctx) {
     const render = () => {
       tabs.replaceChildren(...names.map(n => el("button", {textContent: n, className: n === tab ? "active" : "", onclick: () => { tab = n; render(); }})));
       list.replaceChildren(...(groups[tab] || []).map(q => el("button", {textContent: q.label, onclick: async () => {
-        try { const r = await api(`/api/jobs/${job}/quick/${q.key}`); hist().push({role: "info", title: r.title, columns: r.columns, rows: r.rows.slice(0, 200), note: r.note}); }
+        try { const r = await api(`/api/jobs/${job}/quick/${q.key}`); hist().push({role: "info", title: r.title, columns: r.columns, rows: r.rows.slice(0, 200), note: r.note}); saveChat(job, engine); }
         catch (e) { alert(e.message); }
         draw();
       }})));
@@ -548,12 +549,13 @@ function sendDialog({title, note, warnings = [], texts = [], subs = [], actions,
 let gateId = "";
 function openGate(e) {
   gateId = e.id;
-  const decide = async (action, hide) => { gateId = ""; document.querySelectorAll(".sendgate").forEach(d => d.remove());
-    try { await post(`/api/ai/cloud/outbox/${e.id}`, {action, hide}); } catch (err) { alert(err.message); } };
-  sendDialog({title: `Invio a ${e.servizio} · ${e.modello}`, note: (e.richiesta ? e.richiesta + " — " : "") + "Controlla il testo: nulla parte finché non confermi.",
+  const decide = async (action, hide, rest) => { gateId = ""; document.querySelectorAll(".sendgate").forEach(d => d.remove());
+    try { await post(`/api/ai/cloud/outbox/${e.id}`, {action, hide, rest}); } catch (err) { alert(err.message); } };
+  sendDialog({title: `Invio a ${e.servizio} · ${e.modello}` + (e.passo > 1 ? ` · passo ${e.passo}` : ""),
+    note: (e.richiesta ? e.richiesta + " — " : "") + (e.passo > 1 ? "L'IA ha chiesto altri dati dell'analisi: questo è il testo NUOVO. " : "") + "Controlla: nulla parte finché non confermi.",
     warnings: e.avvisi, texts: e.messaggi, subs: e.sostituzioni,
     onHide: w => decide("reject", [w]),
-    actions: [btn("✖ Annulla invio", () => decide("reject")), btn("✔ Invia", () => decide("approve"), "primary")]});
+    actions: [btn("✖ Annulla invio", () => decide("reject")), Object.assign(btn("Invia anche i prossimi passi", () => decide("approve", null, true)), {title: "Per il resto di questa richiesta chiede ancora solo se trova avvisi"}), btn("✔ Invia", () => decide("approve"), "primary")]});
 }
 async function pollGate() {
   if (document.hidden) return;
@@ -585,9 +587,9 @@ function outboxEl() {
     if (sig === node.sig) return;   // niente cambiato: non toccare la lista (altrimenti lo scorrimento torna in cima)
     node.sig = sig;
     const scroller = node.closest(".zonebody"), keep = scroller ? scroller.scrollTop : 0;
-    const flag = (key, text) => { const box = el("input", {type: "checkbox", checked: key === "confirm" ? r.confirm : r.log_on,
+    const flag = (key, text) => { const box = el("input", {type: "checkbox", checked: key === "confirm" ? r.confirm : key === "confirm_each" ? r.confirm_each : r.log_on,
       onchange: () => put("/api/ai/cloud", {[key]: box.checked}).then(render).catch(e => alert(e.message))}); return el("label", {}, box, " " + text); };
-    top.replaceChildren(flag("confirm", "Chiedi conferma"), flag("log", "Registro"), el("span", {className: "grow"}),
+    top.replaceChildren(flag("confirm", "Chiedi conferma"), flag("confirm_each", "Ogni passo"), flag("log", "Registro"), el("span", {className: "grow"}),
       btn("Svuota", async () => { await post("/api/ai/cloud/outbox/clear", {}); render(); }));
     list.replaceChildren(...(r.pending.length ? [el("b", {textContent: "In attesa di conferma"}), ...r.pending.map(e => el("div", {className: "outrow wait"},
       el("span", {textContent: `${e.quando} · ${e.richiesta || "richiesta"}`}), btn("Apri", () => openGate(e), "primary")))] : []),
@@ -616,6 +618,50 @@ function outboxEl() {
   return node;
 }
 
+
+// ---------------------------------------------------------------- riferimenti cliccabili nelle risposte dell'IA
+function richText(text) {
+  const id = () => state.job.id;
+  const known = new Set((state.findings?.items || []).map(f => f.id));
+  const chip = (label, title, fn) => { const b = el("button", {type: "button", className: "refchip", textContent: label, title}); b.onclick = fn; return b; };
+  const open = {
+    flusso: uid => async () => { try { openFlow(await api(`/api/jobs/${id()}/flow/${encodeURIComponent(uid)}`)); } catch (e) { alert(e.message); } },
+    payload: ref => () => showPayload(ref),
+    pacchetto: n => () => showPacket(Number(n)),
+    host: ip => () => openDossier(ip),
+    problema: pid => () => { state.only = pid; state.filter = ""; state.status = "attivi"; go("Problemi"); },
+  };
+  const make = (kind, value) => {
+    if (kind === "flusso") return [chip(`🔗 flusso ${value.slice(0, 8)}…`, `Apri i pacchetti del flusso ${value}`, open.flusso(value)),
+                                   chip("📄 payload", `Leggi il payload del flusso ${value}`, open.payload(value))];
+    if (kind === "payload") return [chip(`📄 payload ${value.length > 12 ? value.slice(0, 8) + "…" : value}`, `Leggi il payload di ${value}`, open.payload(value))];
+    if (kind === "pacchetto") return [chip(`📦 pacchetto ${value}`, `Apri il dettaglio del pacchetto ${value}`, open.pacchetto(value))];
+    if (kind === "host") return [el("a", {href: "#", className: "reflink", textContent: value, title: "Apri il dossier dell'host", onclick: e => { e.preventDefault(); open.host(value)(); }})];
+    if (kind === "problema") return [chip(`⚠ ${value}`, `Apri il problema ${value}`, open.problema(value))];
+    return [value];
+  };
+  const re = /\[\[(flusso|pacchetto|payload|host|problema):([^\]\s]{1,80})\]\]|\b([CF][A-Za-z0-9]{14,17})\b|\b(?:[Ff]rame|[Pp]acchetto)\s+(?:n\.?\s*)?(\d{1,10})\b|\b([PM]\d{1,4})\b|\b((?:\d{1,3}\.){3}\d{1,3})\b/g;
+  const out = [];
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    let nodes = null;
+    if (m[1]) nodes = make(m[1], m[2]);
+    else if (m[3] && /\d/.test(m[3]) && /[a-z]/.test(m[3])) nodes = make("flusso", m[3]);
+    else if (m[4]) nodes = make("pacchetto", m[4]);
+    else if (m[5] && known.has(m[5])) nodes = make("problema", m[5]);
+    else if (m[6] && m[6].split(".").every(o => Number(o) <= 255)) nodes = make("host", m[6]);
+    if (!nodes) continue;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    // il testo originale resta leggibile: «frame 123» e gli IP rimangono, i link si aggiungono accanto
+    if (m[1]) out.push(...nodes);
+    else if (m[6]) out.push(...nodes);
+    else out.push(m[0], " ", ...nodes);
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
 // ---------------------------------------------------------------- scheda di chat
 async function aiPanel(engine, cfg) {
   const id = state.job.id;
@@ -624,7 +670,7 @@ async function aiPanel(engine, cfg) {
     try { await post(`/api/jobs/${id}/ai/cloud/session`, {}); state.sessJob = id; } catch (e) { /* si vede nelle impostazioni */ }
   }
   const [status, quickList, ideas, L] = await Promise.all([api(`/api/ai?engine=${engine}` + savedModel().replace("?", "&")),
-    api(`/api/jobs/${id}/quick`).catch(() => []), api(`/api/jobs/${id}/suggestions`).catch(() => []), loadLayout(engine)]);
+    api(`/api/jobs/${id}/quick`).catch(() => []), api(`/api/jobs/${id}/suggestions`).catch(() => []), loadLayout(engine), loadChat(id, engine)]);
   const online = status.online, label = engine === "cloud" ? "IA cloud" : "IA locale";
   state.aiOnline = online;
   state.aiPicked = engine === "locale" ? (() => { try { return localStorage.getItem("model") || status.model || ""; } catch { return status.model || ""; } })() : (status.model || "");
@@ -665,14 +711,41 @@ async function aiPanel(engine, cfg) {
   const userBefore = i => history.slice(0, i).reverse().find(x => x.role === "user");
   const log = el("div", {className: "chatlog"},
     ...(history.length ? [] : [el("p", {className: "note", textContent: "Nessuna domanda ancora. Scrivi qui sotto, oppure apri «Domande» e «Dati rapidi» dalla barra in alto."})]),
-    ...history.map((m, i) => m.role === "info" ? infoCard(m) : el("div", {className: `msg ${m.role}`}, m.content,
+    ...history.map((m, i) => m.role === "info" ? infoCard(m) : el("div", {className: `msg ${m.role}`}, ...(m.role === "assistant" ? richText(m.content) : [m.content]),
       ...(m.queries?.length ? [el("details", {className: "consulted"}, el("summary", {textContent: `Consultato (${m.queries.length})`}), el("small", {textContent: m.queries.join("; ")}))] : []),
       ...(m.role === "assistant" ? [pin("Aggiungi al fascicolo", "ia", (userBefore(i)?.content || "Risposta dell'IA").slice(0, 120), m.content, userBefore(i)?.focus || "")] : []))),
     ...(state.busy === id ? [el("div", {className: "msg", textContent: "Sto analizzando log e pacchetti…"})] : []));
   requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
-  const clear = btn("Svuota chat", () => { state.chats[id + ":" + engine] = []; draw(); });
+  const clear = btn("Svuota chat", () => { state.chats[id + ":" + engine] = []; saveChat(id, engine); draw(); });
   clear.disabled = !history.length || state.busy === id;
   const chatEl = el("div", {className: "chatpanel"}, el("div", {className: "chatbar"}, el("small", {textContent: `${history.filter(m => m.role !== "info").length} messaggi`}), clear), log, el("div", {className: "aichat-input"}, box, check ? el("div", {className: "sendcol"}, send, check) : send));
 
   return [bar, dockEl(L, {job: id, engine, ideas, quick: quickList}, chatEl, avail, toolbar)];
+}
+
+// ---------------------------------------------------------------- motore IA per le altre sezioni (visibile ovunque)
+async function refreshEngine(force) {
+  if (state.aiDefault !== undefined && !force) return;
+  try {
+    const c = await api("/api/ai/cloud");
+    Object.assign(state, {aiDefault: c.enabled ? "cloud" : "locale", cloudReady: c.ready, cloudModel: c.model});
+  } catch { state.aiDefault ||= "locale"; }
+  renderEngine();
+}
+const engineTag = () => state.aiDefault === "cloud" ? "☁ cloud" : "💻 locale";
+const aiText = text => `${text} · ${engineTag()}`;
+function renderEngine() {
+  const box = document.getElementById("engine");
+  if (!box) return;
+  const pick = (key, label, title) => el("button", {type: "button", className: "seg" + (state.aiDefault === key ? " on" : ""), textContent: label, title,
+    onclick: async () => {
+      if (state.aiDefault === key) return;
+      if (key === "cloud" && !state.cloudReady) { alert("L'IA cloud non è configurata: servono chiave API e consenso in Assistente IA → Impostazioni."); state.tab = "Assistente IA"; state.aiTab = "Impostazioni"; return draw(); }
+      try { await put("/api/ai/cloud", {enabled: key === "cloud"}); } catch (e) { return alert(e.message); }
+      await refreshEngine(true); draw();
+    }});
+  box.replaceChildren(el("small", {textContent: "Motore IA delle altre sezioni"}),
+    el("div", {className: "segs"}, pick("locale", "💻 Locale", "LM Studio sul tuo PC: nulla esce"),
+      pick("cloud", "☁ Cloud", state.cloudReady ? `${state.cloudModel}: i dati escono solo anonimizzati, con conferma prima di ogni invio` : "Non configurato: servono chiave API e consenso")));
+  box.title = "Vale per «Spiega», «Chiedi all'IA», bozze, conclusioni sugli host… Le schede «IA locale» e «IA cloud» dell'Assistente usano sempre il proprio motore.";
 }

@@ -57,10 +57,28 @@ const pin = (label, kind, title, text, ref = "", ips = []) => {
 };
 const savedModelName = () => { try { return localStorage.getItem("model") || ""; } catch { return ""; } };
 
+// la chat si salva sul PC (cartella dell'analisi, una per motore) e si ricarica alla riapertura
+const chatSaveTimers = {};
+function saveChat(id, engine) {
+  const key = id + ":" + engine;
+  clearTimeout(chatSaveTimers[key]);
+  chatSaveTimers[key] = setTimeout(() => put(`/api/jobs/${id}/chat-history?engine=${engine}`, {messages: state.chats[key] || []}).catch(() => {}), 300);
+}
+async function loadChat(id, engine) {
+  const key = id + ":" + engine, done = state.chatLoaded ||= {};
+  if (done[key]) return;
+  done[key] = true;
+  try {
+    const r = await api(`/api/jobs/${id}/chat-history?engine=${engine}`);
+    if (!(state.chats[key] || []).length) state.chats[key] = r.messages;
+  } catch { done[key] = false; }
+}
+
 async function sendChat(text, focus = "") {
   const id = state.job.id, engine = state.aiEngine || "locale", history = state.chats[id + ":" + engine] ||= [];
   if (state.busy === id) return alert("Attendi la risposta precedente");
   history.push({role: "user", content: text, focus});
+  saveChat(id, engine);
   state.draft = "";
   state.busy = id;
   draw();
@@ -69,6 +87,7 @@ async function sendChat(text, focus = "") {
       messages: history.filter(m => m.role === "user" || m.role === "assistant").map(m => ({role: m.role, content: m.content}))});
     history.push({role: "assistant", content: r.answer, queries: r.queries});
   } catch (e) { history.pop(); alert(e.message); }
+  saveChat(id, engine);
   state.busy = null;
   if (state.job.id === id && state.tab === "Assistente IA") {
     await draw();
@@ -175,6 +194,7 @@ window.addEventListener("keydown", ev => {
 
 async function draw() {
   const ticket = ++state.render;
+  await refreshEngine();
   document.body.classList.toggle("ai-compact", state.tab === "Assistente IA");  // intestazione ridotta: più spazio alla chat
   if (state.job) navTrack();
   menu();
@@ -262,7 +282,7 @@ function problemCard(f) {
         if (f.table === "packets") { state.pk = {page: 0, ...f.packet_filter}; go("Pacchetti"); }
         else { state.log = freshLog(f.table, f.search); go("Log Zeek"); }
       }),
-      btn("Chiedi all'IA", () => {
+      btn(aiText("Chiedi all'IA"), () => {
         state.tab = "Assistente IA";
         sendChat(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
       }),
@@ -319,7 +339,7 @@ function portPanel(proto, port) {
   const box = el("div", {className: "portpanel"}, el("small", {textContent: "Cerco…"}));
   const answer = el("div", {className: "pre", hidden: true}), msg = el("small", {});
   api(`/api/ports/${proto}/${port}`).then(info => {
-    const ask = btn("Spiega con l'IA (usa i dati di questa cattura)", async () => {
+    const ask = btn(aiText("Spiega con l'IA (usa i dati di questa cattura)"), async () => {
       ask.disabled = true; answer.hidden = false; answer.textContent = "L'IA sta ragionando…";
       try { answer.textContent = (await post(`/api/jobs/${state.job.id}/port-explain`, {proto, port, model: savedModelName()})).answer; }
       catch (e) { answer.textContent = e.message; }
@@ -336,7 +356,7 @@ function portPanel(proto, port) {
         el("span", {textContent: info.description || "Non è nell'elenco integrato."}), info.source ? el("small", {textContent: ` (fonte: ${info.source})`}) : ""),
       el("div", {className: "toolbar"}, ask, ...info.links.map(l => el("a", {className: "btn", href: l.url, target: "_blank", rel: "noopener noreferrer", textContent: l.label + " ↗"})),
         ...(info.iana_loaded ? [] : [upd]), msg), answer,
-      el("small", {textContent: "I link si aprono nel browser: l'app non invia nulla a internet da sola. L'IA usa solo il modello locale."}));
+      el("small", {textContent: "I link si aprono nel browser: l'app non invia nulla a internet da sola. L'IA usa il motore scelto in alto («Motore IA»): locale o cloud con dati anonimizzati."}));
   }).catch(e => { box.textContent = e.message; });
   return box;
 }
@@ -758,7 +778,7 @@ async function layer2() {
 async function discoverCard() {
   const id = state.job.id;
   const r = await api(`/api/jobs/${id}/discover`).catch(() => ({status: "assente", proposals: []}));
-  const run = ai => btn(ai ? "Cerca con l'IA" : "Cerca senza IA", async () => {
+  const run = ai => btn(ai ? aiText("Cerca con l'IA") : "Cerca senza IA", async () => {
     await post(`/api/jobs/${id}/discover`, {ai, model: savedModelName()}); draw();
   }, ai ? "primary" : "");
   const body = [el("small", {textContent: "L'app cerca da sola le conversazioni che le regole non hanno segnalato (molti dati verso l'esterno, porte insolite, "
@@ -862,7 +882,7 @@ async function aiSettings(cfg) {
   const [local, mode] = await Promise.all([api("/api/ai?engine=locale" + savedModel().replace("?", "&")), api("/api/ai/mode")]);
   const out = [];
   const msg = msgLine();
-  const def = el("select", {onchange: async () => { await msg.run(() => put("/api/ai/cloud", {enabled: def.value === "cloud"}), () => "Motore predefinito cambiato."); draw(); }},
+  const def = el("select", {onchange: async () => { await msg.run(() => put("/api/ai/cloud", {enabled: def.value === "cloud"}), () => "Motore predefinito cambiato."); await refreshEngine(true); draw(); }},
     el("option", {value: "locale", selected: !cfg.enabled, textContent: "IA locale (LM Studio)"}),
     el("option", {value: "cloud", selected: cfg.enabled, textContent: "IA cloud con dati anonimizzati"}));
   out.push(el("div", {className: "card"}, el("h3", {textContent: "Motore predefinito"}),
@@ -973,7 +993,7 @@ async function hostView() {
       ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: d.ip}; go("Pacchetti"); })] : []),
       btn("Rete", () => { state.net.host = d.ip; go("Rete"); }),
       btn("Dossier", () => openDossier(d.ip), "primary"),
-      btn("Chiedi all'IA", () => {
+      btn(aiText("Chiedi all'IA"), () => {
         state.tab = "Assistente IA";
         sendChat(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
       })));
@@ -1209,7 +1229,7 @@ async function showPacket(frame) {
     pre.textContent = `Pacchetto ${frame}\n\n` + d.text;
     const ips = [i.src_ip, i.dst_ip].filter(Boolean);
     const answer = el("div", {className: "pre note"}), pinned = el("span");
-    const explain = btn("Spiega con l'IA", async () => {
+    const explain = btn(aiText("Spiega con l'IA"), async () => {
       explain.disabled = true; answer.textContent = "L'IA sta leggendo il pacchetto…";
       try {
         answer.textContent = (await post(`/api/jobs/${state.job.id}/packets/${frame}/explain`, {model: savedModelName()})).answer;
@@ -1239,7 +1259,7 @@ async function showPayload(target) {
     const flowQuery = () => new URLSearchParams(Object.fromEntries(Object.entries(flow).filter(([, v]) => v !== undefined && v !== "")));
     const sessions = await api(flow ? `/api/jobs/${id}/flow-payload?${flowQuery()}` : `/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
     const answer = el("div", {className: "pre"}), pinned = el("span", {});
-    const ask = btn("Spiega con l'IA", async () => {
+    const ask = btn(aiText("Spiega con l'IA"), async () => {
       ask.disabled = true;
       answer.textContent = "L'IA sta leggendo…";
       try {
@@ -1360,7 +1380,7 @@ function problemForm(prefill) {
     el("div", {className: "toolbar"}, a, b, proto, port),
     el("div", {className: "toolbar"}, ma, mb, el("small", {textContent: "Per traffico senza IP (livello 2): bastano uno o due MAC."})),
     el("div", {className: "toolbar"},
-      btn("Bozza automatica", () => draft(false)), btn("Bozza con IA", () => draft(true)),
+      btn("Bozza automatica", () => draft(false)), btn(aiText("Bozza con IA"), () => draft(true)),
       btn("Leggi il payload", () => { if (a.value.trim() && b.value.trim()) showPayload({flow: flowArgs()}); else msg.textContent = "Il payload si legge solo tra due indirizzi IP"; }),
       btn("Vedi i pacchetti", () => { state.pk = {page: 0, ...(a.value.trim() ? {ip: a.value.trim()} : {}), ...(b.value.trim() ? {peer: b.value.trim()} : {}),
         ...(proto.value ? {proto: proto.value} : {}), ...(ma.value.trim() ? {mac: ma.value.trim()} : {}), ...(mb.value.trim() ? {mac_peer: mb.value.trim()} : {})}; go("Pacchetti"); })),
@@ -1468,7 +1488,7 @@ async function macDossierView(ip, d) {
   })));
   out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna."})])));
   const answer = el("div", {className: "pre"}), pinned = el("span", {});
-  const ask = btn("Conclusione dell'IA", async () => {
+  const ask = btn(aiText("Conclusione dell'IA"), async () => {
     ask.disabled = true; answer.textContent = "L'IA sta leggendo il dossier…";
     try {
       answer.textContent = (await post(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}/ai`, {model: savedModelName()})).answer;
@@ -1525,7 +1545,7 @@ async function dossierView(ip) {
   out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna: usa «Aggiungi al fascicolo» sulle risposte dell'IA e sui payload."})])));
   if (a) out.push(section("7. Prossimi passi", stepsBox(a)));
   const answer = el("div", {className: "pre"}), pinned = el("span", {});
-  const ask = btn("Conclusione dell'IA", async () => {
+  const ask = btn(aiText("Conclusione dell'IA"), async () => {
     ask.disabled = true; answer.textContent = "L'IA sta leggendo il dossier (con i payload)…";
     try {
       answer.textContent = (await post(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}/ai`, {model: savedModelName()})).answer;

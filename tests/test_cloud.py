@@ -398,6 +398,7 @@ class Gate(unittest.TestCase):
 
     def test_followup_steps_pass_alone_but_warnings_ask_again(self):
         import threading
+        cloud.update({"confirm_each": False})
         history = [{"role": "user", "content": "domanda su 192.168.10.3"}]
         res = {}
         def go():
@@ -408,6 +409,30 @@ class Gate(unittest.TestCase):
         cloud.decide(self.wait_pending(), True); t.join(5)
         self.assertEqual(len(self.sent), 2)  # il secondo passo non ha avvisi: parte da solo
         self.assertEqual(cloud.outbox()["log"][0]["stato"], "automatico")
+
+    def test_every_step_asks_by_default_and_rest_can_be_approved(self):
+        import threading
+        history = [{"role": "user", "content": "domanda"}]
+        def go():
+            cloud.begin("catena")
+            cloud.complete(history)
+            cloud.complete(history + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "dati host"}])
+            cloud.complete(history + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "dati host"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "altri dati"}])
+        t = threading.Thread(target=go); t.start()
+        e1 = self.wait_pending()
+        cloud.decide(e1, True)                           # passo 1
+        import time
+        e2 = None
+        for _ in range(100):
+            ids = [i for i in cloud.outbox(True)["pending"] if i != e1]
+            if ids:
+                e2 = ids[0]; break
+            time.sleep(0.05)
+        self.assertEqual(cloud.outbox_entry(e2)["passo"], 2)   # il secondo passo chiede di nuovo
+        self.assertEqual(len(self.sent), 1)
+        cloud.decide(e2, True, rest=True)                 # «invia anche i prossimi»
+        t.join(5)
+        self.assertEqual(len(self.sent), 3)
 
     def test_custom_word_left_in_clear_is_flagged_and_can_be_hidden(self):
         # una parola tua rimasta in chiaro nel testo in uscita viene segnalata
@@ -438,3 +463,43 @@ class Gate(unittest.TestCase):
         r = c.post("/api/ai/cloud/preview", json={"text": TEXT}, headers={"x-pcap-analyzer": "1"}).json()
         self.assertIn("esito", r)
         self.assertNotIn("192.168.10.3", r["anonymized"])
+
+
+class Links(unittest.TestCase):
+    def test_ttl_is_read_from_ipv4_and_ipv6(self):
+        import reader
+        eth = bytes(12) + b"\x08\x00"
+        ip4 = bytes([0x45, 0, 0, 40, 0, 0, 0, 0, 57, 6]) + bytes(10)
+        self.assertEqual(reader.ip_ttl(eth + ip4, 1), 57)
+        ip6 = bytes([0x60, 0, 0, 0, 0, 0, 6, 63]) + bytes(32)
+        self.assertEqual(reader.ip_ttl(bytes(12) + b"\x86\xdd" + ip6, 1), 63)
+        self.assertIsNone(reader.ip_ttl(b"\x00" * 5, 1))
+        self.assertIsNone(reader.ip_ttl(eth + ip4, 999))
+
+    def test_new_tools_exist_only_when_the_app_provides_them(self):
+        names = {t["function"]["name"] for t in ai.TOOLS}
+        self.assertTrue({"analizza_ttl", "connessioni_host"} <= names)
+        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni"})
+
+    def test_flow_endpoint_rejects_bad_uid(self):
+        c = TestClient(app.app, base_url="http://127.0.0.1")
+        self.assertEqual(c.get("/api/jobs/nessuno/flow/..%2Fx").status_code, 404)
+
+
+class ChatHistory(unittest.TestCase):
+    def test_chat_is_saved_per_engine_and_sanitized(self):
+        import tempfile
+        real = app.job_dir
+        tmp = Path(tempfile.mkdtemp())
+        app.job_dir = lambda job_id: tmp
+        try:
+            c = TestClient(app.app, base_url="http://127.0.0.1")
+            h = {"x-pcap-analyzer": "1"}
+            msgs = [{"role": "user", "content": "ciao", "focus": "P1"}, {"role": "assistant", "content": "risposta", "queries": ["a"]},
+                    {"role": "info", "title": "T", "columns": ["x"], "rows": [[1], ["a"]]}, {"role": "system", "content": "no"}, "spazzatura"]
+            self.assertEqual(c.put("/api/jobs/j/chat-history?engine=cloud", json={"messages": msgs}).status_code, 403)
+            self.assertEqual(c.put("/api/jobs/j/chat-history?engine=cloud", json={"messages": msgs}, headers=h).json()["saved"], 3)
+            self.assertEqual(len(c.get("/api/jobs/j/chat-history?engine=cloud").json()["messages"]), 3)
+            self.assertEqual(c.get("/api/jobs/j/chat-history?engine=locale").json()["messages"], [])
+        finally:
+            app.job_dir = real
