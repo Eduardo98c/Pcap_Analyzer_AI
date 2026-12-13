@@ -250,6 +250,28 @@ def beaconing(db):
                       "Identifica il destinatario e il processo che genera il traffico.", r, "zeek_conn")
 
 
+SENSITIVE_PATHS = r"(\.git|\.svn|\.ssh|\.passwd|\.htpasswd|\.env|_vti_|\.bash_history|\.DS_Store|wp-config|backup|\.sql|phpinfo|etc/passwd)"
+
+
+def http_enumeration(db):
+    """Un client prova molti percorsi diversi sullo stesso server e quasi tutti falliscono (401/403/404): ricerca di pagine nascoste."""
+    for r in db.execute(f"""
+            SELECT {SRC}, {DST}, count(DISTINCT uri) AS uris, count(*) AS richieste, min(ts), max(ts), list(DISTINCT uid)[1:5],
+                   count(DISTINCT CASE WHEN regexp_matches(lower(uri), '{SENSITIVE_PATHS}') THEN uri END) AS sensibili,
+                   count(*) FILTER (WHERE status_code IN (401, 403, 404)) AS falliti
+            FROM zeek_http WHERE uri IS NOT NULL AND status_code IS NOT NULL
+            GROUP BY {SRC}, {DST}
+            HAVING count(DISTINCT uri) >= 10 AND count(*) FILTER (WHERE status_code IN (401, 403, 404)) >= 0.8 * count(*)
+            ORDER BY 3 DESC LIMIT 30""").fetchall():
+        src, dst, uris, total, a, b, uids, sens, failed = r
+        severity = "alta" if sens >= 3 or uris >= 100 else "media"
+        yield finding(severity, "Ricognizione", f"Ricerca di percorsi web nascosti: {uris} URI diversi, {failed} su {total} respinti",
+                      "Lo stesso client ha richiesto molti percorsi diversi e quasi tutte le risposte sono 401/403/404: enumerazione di directory (dirbuster, gobuster, nikto...)"
+                      + (f"; {sens} percorsi sono tipici di file riservati (.git, .ssh, .passwd, _vti_bin, backup...)." if sens else "."),
+                      "Verifica l'origine delle richieste, l'user-agent e se il server espone davvero qualcuno dei percorsi con risposta 200.",
+                      (src, dst, total, a, b, uids), "zeek_http")
+
+
 def long_dns(db):
     for r in grouped(db, "zeek_dns", 'length("query") > 60 AND "query" NOT LIKE \'%.arpa\' AND "query" NOT LIKE \'%.local\'',
                      dst=None, having="count(*) >= 20"):
@@ -290,7 +312,7 @@ def weird(db):
 
 RULES = [("zeek_conn", scans), ("zeek_conn", unlisted_inbound), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
          ("zeek_conn", large_upload), ("zeek_conn", beaconing), ("zeek_ssh", ssh_bruteforce),
-         ("zeek_ftp", ftp_bruteforce), ("zeek_ftp", ftp_clear), ("zeek_http", http_clear),
+         ("zeek_ftp", ftp_bruteforce), ("zeek_ftp", ftp_clear), ("zeek_http", http_clear), ("zeek_http", http_enumeration),
          ("zeek_modbus", modbus_write), ("zeek_modbus", modbus_errors), ("zeek_dnp3", dnp3_control),
          ("zeek_files", executables), ("zeek_dns", long_dns), ("zeek_dns", nxdomain),
          ("zeek_notice", notices), ("zeek_weird", weird)]
@@ -384,6 +406,19 @@ def arp_spoof(db):
                        "oppure failover/VRRP o cambio di scheda.",
                        "Confronta i MAC con l'inventario e controlla la tabella ARP del gateway.",
                        (None, ip, n, a, b, []), ip=ip, proto="arp")
+
+
+def arp_multi_ip(db):
+    """Un MAC che risponde ARP per molti IP: avvelenamento verso più vittime o proxy ARP."""
+    for mac, n, replies, a, b, ips in db.execute(
+            f"SELECT arp_sha, count(DISTINCT arp_spa), count(*), min(ts), max(ts), list(DISTINCT arp_spa)[1:5] FROM {PK} "
+            "WHERE transport = 'arp' AND arp_op = 2 AND arp_spa <> '0.0.0.0' GROUP BY arp_sha "
+            "HAVING count(DISTINCT arp_spa) >= 4 ORDER BY 2 DESC LIMIT 20").fetchall():
+        yield pfinding("media", "Livello 2", f"Il MAC {mac} risponde ARP per {n} IP diversi",
+                       f"Risposte ARP dello stesso MAC per più indirizzi ({', '.join(ips)}…): router/proxy ARP legittimo, "
+                       "oppure un host che si spaccia per più dispositivi (ARP poisoning).",
+                       "Controlla se il MAC è il gateway o un firewall; altrimenti verifica la porta di rete e i MAC annunciati.",
+                       (None, ips[0] if ips else None, replies, a, b, []), ip=ips[0] if ips else None, proto="arp")
 
 
 def arp_scan(db):
@@ -483,7 +518,7 @@ def web_attacks(db):
         yield f
 
 
-PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_scan, syn_flood, syn_only,
+PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_multi_ip, arp_scan, syn_flood, syn_only,
                 land_attack, odd_flags]
 
 

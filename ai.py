@@ -332,13 +332,18 @@ TOOLS = [{"type": "function", "function": {
             "porta": {"type": "integer"}, "protocollo": {"type": "string", "description": "tcp, udp o icmp"}}}}}]
 
 
-TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni"}
+TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni", "analizza_arp": "arp"}
 CORRELATION_TOOLS = set(TOOL_KEY)
 TOOLS += [
     {"type": "function", "function": {
         "name": "analizza_ttl", "description": "TTL (time to live) dei pacchetti inviati da ogni host, letti dal file pcap: valori più comuni, "
         "TTL iniziale stimato, numero di salti, sistema operativo probabile e anomalie (spoofing, NAT). Senza argomenti: i 15 host più attivi; "
         "con ip: solo quell'host. Usalo per ogni domanda su TTL, sistema operativo, distanza o IP falsificati.",
+        "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "opzionale"}}}}},
+    {"type": "function", "function": {
+        "name": "analizza_arp", "description": "Analisi dei pacchetti ARP (richieste e RISPOSTE) dal file pcap: IP annunciati da più MAC (spoofing), MAC che rispondono "
+        "per più IP, ARP gratuiti, risposte senza richiesta, MAC dichiarato diverso da quello Ethernet. Senza argomenti: tutta la cattura; con ip: solo quell'host. "
+        "Usalo per ogni domanda su ARP, ARP reply, spoofing o avvelenamento ARP: NON esiste una tabella da interrogare, usa questo strumento.",
         "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "opzionale"}}}}},
     {"type": "function", "function": {
         "name": "connessioni_host", "description": "Elenco delle connessioni di un host con esito: riuscite (handshake completato) o fallite, con uid del flusso. "
@@ -472,7 +477,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                "\nRIFERIMENTI CLICCABILI: nelle risposte indica sempre quali flussi, pacchetti o payload sono coinvolti, usando SOLO identificativi "
                "ricevuti dagli strumenti: uid Zeek del flusso (es. CxYz1AbC2dEf3GhI4j), «frame N» per un pacchetto, ID del problema (P3) e, per un payload, "
                "[[payload:UID]] oppure [[payload:P3]]. L'app li trasforma in link che aprono flusso, pacchetti e payload: non inventare mai un identificativo." +
-               ("\nPer TTL, sistema operativo, distanza in salti o IP falsificati usa analizza_ttl; per sapere quali connessioni di un host sono riuscite "
+               ("\nPer TTL, sistema operativo, distanza in salti o IP falsificati usa analizza_ttl; per ARP e ARP reply usa analizza_arp (non esistono tabelle ARP da cercare); per sapere quali connessioni di un host sono riuscite "
                 "o fallite usa connessioni_host (dà gli uid)." if correlation else "") +
                ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip o MAC): riassume ruolo, problemi in ordine di "
                 "tempo, contatti ed esito delle connessioni." if dossier else ""))
@@ -536,6 +541,9 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 elif c["function"]["name"] == "analizza_ttl" and correlation.get("ttl"):
                     queries.append(f"ttl: {args.get('ip') or 'host più attivi'}")
                     result = correlation["ttl"](str(args.get("ip") or ""))[:int(5000 * scale)]
+                elif c["function"]["name"] == "analizza_arp" and correlation.get("arp"):
+                    queries.append(f"arp: {args.get('ip') or 'tutta la cattura'}")
+                    result = correlation["arp"](str(args.get("ip") or ""))[:int(5000 * scale)]
                 elif c["function"]["name"] == "connessioni_host" and correlation.get("connessioni"):
                     queries.append(f"connessioni: {args.get('ip')} {args.get('peer') or ''} {args.get('esito') or ''}".strip())
                     result = correlation["connessioni"](str(args.get("ip") or ""), args.get("peer") or "", args.get("esito") or "tutte",
@@ -564,6 +572,8 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
     def visible(m):
         return clean(re.sub(r"<tool_call>.*?(</tool_call>|$)", "", (m or {}).get("content") or "", flags=re.S))
     answer = visible(msg)
+    if not re.search(r"[A-Za-zÀ-ÿ]{3}", answer):  # solo simboli (es. «]}]}»): non è una risposta
+        answer = ""
     if not answer and len(messages) > 2:  # il modello ha solo cercato: ultima chiamata senza strumenti per rispondere
         messages.append({"role": "user", "content": "Rispondi ora alla domanda in italiano, usando solo i dati già "
                          "raccolti qui sopra. Non chiamare strumenti. Se i dati non bastano, dì cosa manca."})

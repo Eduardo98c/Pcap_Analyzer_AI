@@ -479,7 +479,7 @@ class Links(unittest.TestCase):
     def test_new_tools_exist_only_when_the_app_provides_them(self):
         names = {t["function"]["name"] for t in ai.TOOLS}
         self.assertTrue({"analizza_ttl", "connessioni_host"} <= names)
-        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni"})
+        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp"})
 
     def test_flow_endpoint_rejects_bad_uid(self):
         c = TestClient(app.app, base_url="http://127.0.0.1")
@@ -503,3 +503,19 @@ class ChatHistory(unittest.TestCase):
             self.assertEqual(c.get("/api/jobs/j/chat-history?engine=locale").json()["messages"], [])
         finally:
             app.job_dir = real
+
+
+class WebEnumeration(unittest.TestCase):
+    def test_many_rejected_uris_from_one_client_are_reported(self):
+        import duckdb, findings
+        db = duckdb.connect()
+        db.execute('CREATE TABLE zeek_http ("id.orig_h" VARCHAR, "id.resp_h" VARCHAR, uri VARCHAR, status_code INTEGER, ts DOUBLE, uid VARCHAR)')
+        paths = ["/.git/HEAD", "/.ssh", "/.passwd", "/_vti_bin/shtml.dll", "/backup"] + [f"/dir{i}" for i in range(14)]
+        for i, p in enumerate(paths):
+            db.execute("INSERT INTO zeek_http VALUES ('192.168.10.5', '192.168.10.1', ?, 401, ?, ?)", [p, 100.0 + i, f"C{i}"])
+        for i in range(30):  # un client normale: poche pagine, risposte 200
+            db.execute("INSERT INTO zeek_http VALUES ('192.168.10.9', '192.168.10.1', ?, 200, ?, 'Cx')", [f"/p{i % 3}", 200.0 + i])
+        found = list(findings.http_enumeration(db))
+        self.assertEqual(len(found), 1)
+        self.assertEqual((found[0]["src"], found[0]["severity"], found[0]["category"]), ("192.168.10.5", "alta", "Ricognizione"))
+        self.assertIn("19 URI", found[0]["title"])

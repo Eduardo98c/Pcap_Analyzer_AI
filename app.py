@@ -1400,6 +1400,70 @@ def ttl_stats(job_id: str, ip: str = "", top: int = 15, per_host: int = 3000) ->
     return out
 
 
+def ttl_text(job_id: str, ip: str = "") -> str:
+    """TTL in forma compatta per l'IA (una riga per host, mai troncata a metà)."""
+    data = ttl_stats(job_id, ip)
+    if not data:
+        return "Nessun pacchetto IP trovato per questo filtro."
+    lines = ["TTL a campione letti dal pcap. Per ogni host: valori ×quantità, TTL iniziale stimato, salti, sistema probabile, anomalia, pacchetto d'esempio."]
+    for r in data:
+        lines.append(f"{r['host']}: TTL {r['ttl']}; iniziale {r['ttl_iniziale_stimato']}, salti {r['salti_stimati']}, {r['sistema_probabile']}"
+                     + (f"; ANOMALIA: {r['nota']}" if r["nota"] else "") + "; es. " + " ".join(r["esempi"].values()))
+    return "\n".join(lines)
+
+
+def connections_text(job_id: str, ip: str, peer: str = "", outcome: str = "tutte", port=None) -> str:
+    d = connections_of(job_id, ip, peer, outcome, port)
+    lines = [f"Connessioni di {ip}: riuscite {d['riepilogo']['riuscite']}, fallite {d['riepilogo']['fallite']}. {d['nota']}"]
+    for r in d["connessioni"]:
+        lines.append(f"{r['rif']} {r.get('ts', '')} {r.get('orig_h')}:{r.get('orig_p')} → {r.get('resp_h')}:{r.get('resp_p')} "
+                     f"{r.get('proto', '')}/{r.get('service') or '-'} stato {r.get('conn_state')} ({r['esito']}) byte {r.get('orig_bytes')}/{r.get('resp_bytes')}")
+    return "\n".join(lines)
+
+
+def arp_text(job_id: str, ip: str = "") -> str:
+    """Analisi dei pacchetti ARP per l'IA: richieste/risposte, IP con più MAC, MAC con più IP, gratuiti, risposte non richieste."""
+    ip = valid_host(ip) if ip else ""
+    with database(job_id, "packets") as db:
+        have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        if "arp_op" not in have:
+            return "Indice dei pacchetti senza campi ARP: ricarica il PCAP."
+        flt = f"AND (arp_spa = '{ip}' OR arp_tpa = '{ip}')" if ip and is_ip(ip) else ""   # ip già validato: solo cifre, punti e due punti
+        db.execute(f"CREATE TEMP VIEW arp AS SELECT frame, ts, arp_op, arp_spa, arp_tpa, arp_sha, eth_src FROM packets WHERE transport = 'arp' {flt}")
+        req, rep = (db.execute(f"SELECT count(*) FROM arp WHERE arp_op = {n}").fetchone()[0] for n in (1, 2))
+        if not req and not rep:
+            return "Nessun pacchetto ARP" + (f" per {ip}" if ip else "") + " in questa cattura."
+        lines = [f"ARP{' di ' + ip if ip else ''}: {req} richieste, {rep} risposte."]
+
+        def section(title, sql, fmt):
+            found = db.execute(sql).fetchall()
+            lines.append(f"{title}: {len(found) if found else 'nessuno'}")
+            lines.extend("  " + fmt(r) for r in found[:8])
+        section("IP annunciati da più MAC (possibile spoofing)",
+                "SELECT arp_spa, count(DISTINCT arp_sha), list(DISTINCT arp_sha)[1:4], count(*), min(frame) FROM arp WHERE arp_op = 2 AND arp_spa <> '0.0.0.0' "
+                "GROUP BY 1 HAVING count(DISTINCT arp_sha) >= 2 ORDER BY 2 DESC LIMIT 20",
+                lambda r: f"{r[0]}: {r[1]} MAC ({', '.join(r[2])}), {r[3]} risposte, es. [[pacchetto:{r[4]}]]")
+        section("MAC che rispondono per più IP",
+                "SELECT arp_sha, count(DISTINCT arp_spa), list(DISTINCT arp_spa)[1:4], count(*), min(frame) FROM arp WHERE arp_op = 2 AND arp_spa <> '0.0.0.0' "
+                "GROUP BY 1 HAVING count(DISTINCT arp_spa) >= 3 ORDER BY 2 DESC LIMIT 20",
+                lambda r: f"{r[0]}: {r[1]} IP ({', '.join(r[2])}), {r[3]} risposte, es. [[pacchetto:{r[4]}]]")
+        section("ARP gratuiti (IP mittente = IP richiesto)",
+                "SELECT arp_spa, arp_sha, count(*), min(frame) FROM arp WHERE arp_spa = arp_tpa GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20",
+                lambda r: f"{r[0]} ({r[1]}): {r[2]} annunci, es. [[pacchetto:{r[3]}]]")
+        section("Risposte senza richiesta nei 10 secondi precedenti",
+                "SELECT r.arp_spa, r.arp_sha, count(*), min(r.frame) FROM arp r WHERE r.arp_op = 2 AND r.arp_spa <> r.arp_tpa AND NOT EXISTS ("
+                "SELECT 1 FROM arp q WHERE q.arp_op = 1 AND q.arp_spa = r.arp_tpa AND q.arp_tpa = r.arp_spa AND q.ts BETWEEN r.ts - 10 AND r.ts) "
+                "GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20",
+                lambda r: f"{r[0]} ({r[1]}): {r[2]} risposte non richieste, es. [[pacchetto:{r[3]}]]")
+        section("Risposte con MAC dichiarato diverso dal MAC Ethernet (sospetto)",
+                "SELECT arp_spa, arp_sha, eth_src, count(*), min(frame) FROM arp WHERE arp_op = 2 AND eth_src IS NOT NULL AND arp_sha <> eth_src "
+                "GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 20",
+                lambda r: f"{r[0]} dichiara {r[1]} ma arriva da {r[2]}: {r[3]} volte, es. [[pacchetto:{r[4]}]]")
+        top = db.execute("SELECT arp_spa, arp_sha, count(*), min(frame) FROM arp WHERE arp_op = 2 GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 5").fetchall()
+        lines.append("Chi risponde di più: " + "; ".join(f"{r[0]} ({r[1]}) {r[2]}× es. [[pacchetto:{r[3]}]]" for r in top))
+    return "\n".join(lines)
+
+
 def ttl_table(job_id: str, ip: str = "") -> dict:
     data = ttl_stats(job_id, ip)
     cols = ["host", "pacchetti_totali", "ttl", "ttl_iniziale_stimato", "salti_stimati", "sistema_probabile", "nota"]
@@ -1539,11 +1603,12 @@ def correlation_tools(job_id: str) -> dict:
     try:
         panorama = overview_text()
     except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
-        return {"ttl": lambda ip="": json.dumps(ttl_stats(job_id, str(ip or "")), default=str)}
+        return {"ttl": lambda ip="": ttl_text(job_id, str(ip or "")), "arp": lambda ip="": arp_text(job_id, str(ip or ""))}
     return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
-            "ttl": lambda ip="": json.dumps(ttl_stats(job_id, str(ip or "")), default=str),
-            "connessioni": lambda ip, peer="", esito="tutte", porta=None: json.dumps(
-                connections_of(job_id, str(ip), str(peer or ""), str(esito or "tutte"), int(porta) if str(porta or "").isdigit() else None), default=str)}
+            "ttl": lambda ip="": ttl_text(job_id, str(ip or "")),
+            "arp": lambda ip="": arp_text(job_id, str(ip or "")),
+            "connessioni": lambda ip, peer="", esito="tutte", porta=None: connections_text(
+                job_id, str(ip), str(peer or ""), str(esito or "tutte"), int(porta) if str(porta or "").isdigit() else None)}
 
 
 discover_state: dict[str, dict] = {}

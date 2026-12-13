@@ -1073,7 +1073,7 @@ async function perimeter() {
       }}, `+ ${text(r)}`)))];
   };
   const section = (n, title, what, effect, example, box, extra = []) => el("div", {className: "card perim"},
-    el("h3", {}, el("span", {className: "step", textContent: n}), title), el("p", {textContent: what}), el("small", {textContent: effect}), box, ...extra);
+    el("h3", {}, el("span", {className: "stepnum", textContent: n}), title), el("p", {textContent: what}), el("small", {textContent: effect}), box, ...extra);
   let effect = [];
   if (state.job && state.job.zeek === "pronto") {
     const d = await api(`/api/jobs/${state.job.id}/directions`).catch(() => null);
@@ -1104,7 +1104,7 @@ async function perimeter() {
       + "Di solito sono esterni e arrivano come inbound.",
       "I problemi che hanno questi IP come sorgente sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu.", "", trusted,
       chips(sug?.scanners, trusted, r => r.ip, r => `prova ${num(r.ports)} porte su ${num(r.hosts)} host (${num(r.n)} tentativi falliti): aggiungilo solo se è uno scanner tuo`)),
-    el("div", {className: "card perim"}, el("h3", {}, el("span", {className: "step", textContent: "5"}), "Quando segnalare una scansione"),
+    el("div", {className: "card perim"}, el("h3", {}, el("span", {className: "stepnum", textContent: "5"}), "Quando segnalare una scansione"),
       el("small", {textContent: "Soglia: una sorgente è una scansione solo se prova almeno questo numero di porte (o host) diversi senza riuscire a connettersi. "
         + "Consigliato 100–200. La gravità cresce con la dimensione: sotto 500 bassa, da 500 media, da 1000 alta, da 10000 critica; conta anche il numero di host e di tentativi."}),
       el("div", {className: "toolbar"}, el("label", {}, "Soglia minima ", scanMin)),
