@@ -21,6 +21,7 @@ con un'**IA locale opzionale** (LM Studio) per approfondire e fare domande. Ness
 - [Configurazione](#configurazione)
 - [Sicurezza e privacy](#sicurezza-e-privacy)
 - [Problemi comuni](#problemi-comuni)
+- [File e YARA](#file-e-yara-opzionale)
 - [Limiti](#limiti)
 - [Test e struttura](#test-e-struttura)
 - [Licenza](#licenza)
@@ -232,6 +233,13 @@ Nella scheda «Motore IA» puoi elencare (una per riga) nomi di aziende, persone
 
 Per controllare cosa non viene coperto, usa la finestra di conferma che compare prima di ogni invio: i valori censurati sono evidenziati con un colore per categoria (passando il mouse vedi l'originale) e i dati rimasti in chiaro in rosso. Con «Nascondi sempre e annulla» li aggiungi alle parole sempre anonimizzate.
 
+## File e YARA (opzionale)
+La scheda **Traffico → File** elenca i file trasferiti (da `files.log` di Zeek) con tipo, dimensione e hash, mettendo in testa eseguibili, script, documenti e archivi. L'analisi con YARA è **spenta di default**: attivala nella stessa scheda (serve `pip install yara-python`).
+- Quando la chiedi, l'app estrae i file di un flusso dal pcap (HTTP, SMB, email, FTP, TFTP) con `tshark`, li scansiona con le regole in `yara_rules/` e **cancella subito i file estratti**: restano solo nome, dimensione, hash e regole scattate.
+- **Limiti**: 64 MB per file (i malware tipici pesano meno di 5 MB; oltre il limite si scansionano comunque i primi 64 MB e il file è segnato «parziale», con hash del file intero) e 1 GB totale per scansione. Modificabili nella scheda.
+- Aggiungi le tue regole come file `.yar`/`.yara` in `yara_rules/` (anche in sottocartelle); una regola con errori viene segnalata e non blocca le altre. Nel blocco `meta` puoi mettere `description` e `severity` (critica|alta|media|bassa|info).
+- I riscontri compaiono tra i **Problemi** (id `Y1`, `Y2`…) e nel fascicolo. L'IA può chiedere i file con `file_trasferiti` e scansionare un flusso con `scansiona_file`; all'IA cloud non vanno mai i contenuti dei file.
+
 ## Limiti
 MAC solo su catture Ethernet (produttore non indicato); le mappe mostrano al massimo 400 collegamenti; nessun riassemblaggio completo dei flussi TCP; i frammenti IP successivi al primo non hanno porte; il dettaglio di un pacchetto è dissezionato isolato; Zeek è single-thread; nessuna firma di malware; IPv6 solo in parte sfruttato nelle regole.
 
@@ -251,6 +259,7 @@ settings.py   perimetro, host fidati  groups.py    regole di gruppo
 fascicolo.py  attori, ruoli, prove   dossier.py   dossier host
 timeline.py   cronologia host           payloads.py  payload di sessione
 ai.py         IA (LM Studio o cloud), chat
+yarascan.py   file trasferiti e YARA   yara_rules/  regole .yar
 cloud.py      IA cloud anonimizzata  anonymizer.py  motore di anonimizzazione        report.py    PDF
 static/       interfaccia            tests/       test automatici
 docs/img/     screenshot             CONTEXT.md   contesto tecnico completo

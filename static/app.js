@@ -15,7 +15,7 @@ const api = async (url, opts) => {
 };
 const SEV = ["critica", "alta", "media", "bassa"];
 const MENU = [["Analisi", ["Riepilogo", "Problemi", "Fascicolo"]],
-  ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "Flussi", "Log Zeek", "Pacchetti"]],
+  ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "Flussi", "File", "Log Zeek", "Pacchetti"]],
   ["Strumenti", ["Assistente IA", "Report", "Perimetro"]]];
 const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
@@ -207,7 +207,7 @@ async function draw() {
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
@@ -1252,7 +1252,7 @@ async function showPayload(target) {
   const id = state.job.id, box = $("#payload"), body = $("#payload div");
   const flow = typeof target === "object" ? target.flow : null;  // conversazione tra due host, anche senza problema o sessione
   const ref = flow ? "" : target, label = flow ? `${flow.ip} ↔ ${flow.peer}${flow.proto ? " " + flow.proto : ""}` : ref;
-  const pid = /^[PM]\d+$/i.test(ref) ? ref : "";
+  const pid = /^[PMY]\d+$/i.test(ref) ? ref : "";
   body.replaceChildren(el("p", {textContent: "Estraggo i payload…"}));
   box.showModal();
   try {
@@ -1592,3 +1592,56 @@ document.querySelectorAll("dialog").forEach(d => d.addEventListener("click", e =
   const r = d.getBoundingClientRect();
   if (e.target === d && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) d.close();  // solo fuori dal riquadro
 }));
+
+
+// ---- File trasferiti e analisi YARA (opzionale)
+const fmtSize = n => n == null || n === "" ? "?" : n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B";
+async function filesView() {
+  const id = state.job.id;
+  const d = await api(`/api/jobs/${id}/files`);
+  const y = d.yara, out = [];
+  const msg = msgLine();
+  const on = el("input", {type: "checkbox", id: "yara-on", checked: y.enabled, disabled: !y.installed});
+  on.onchange = async () => { await msg.run(() => put("/api/yara", {enabled: on.checked}), () => on.checked ? "YARA attivato." : "YARA disattivato."); draw(); };
+  const maxmb = el("input", {type: "number", value: y.max_mb, min: 1, max: 512, style: "width:5em"});
+  const totmb = el("input", {type: "number", value: y.total_mb, min: 64, max: 8192, style: "width:6em"});
+  const saveLimits = btn("Salva limiti", () => msg.run(() => put("/api/yara", {max_mb: +maxmb.value, total_mb: +totmb.value}), () => "Limiti salvati."));
+  out.push(el("div", {className: "card"}, el("h3", {textContent: "Analisi dei file con YARA"}),
+    el("p", {textContent: "Opzionale e spenta di default. I file vengono estratti dal pcap solo quando lo chiedi, scansionati e subito cancellati: restano solo nome, hash e regole scattate. Mai inviati all'IA cloud."}),
+    y.installed ? "" : el("p", {className: "warn", textContent: "Modulo yara-python non installato: esegui «pip install yara-python» e riavvia l'app."}),
+    el("div", {}, el("label", {htmlFor: "yara-on"}, on, " Attiva l'analisi dei file")),
+    el("div", {className: "row2"}, el("label", {textContent: "Massimo per file (MB) "}), maxmb, el("label", {textContent: " Tetto totale per scansione (MB) "}), totmb, saveLimits),
+    el("small", {textContent: "Oltre il massimo per file si scansionano comunque i primi MB e il file è segnato «parziale» (l'hash è sempre del file intero): nessun file viene saltato in silenzio. I malware tipici pesano meno di 5 MB."}),
+    el("small", {textContent: `Regole: ${y.rules_ok} file caricati da ${y.rules_dir}` + (y.rule_files.length ? ` (${y.rule_files.join(", ")})` : "")}),
+    ...y.errors.map(e => el("small", {className: "warn", textContent: e})), msg));
+  if (y.enabled) {
+    const st = el("span", {className: "note"});
+    const all = btn("Scansiona tutti i file", async () => {
+      await post(`/api/jobs/${id}/files/scan`);
+      const tick = async () => {
+        const s = await api(`/api/jobs/${id}/files/scan`);
+        st.textContent = s.status === "in corso" ? `Scansione… ${s.done}/${s.total}` : s.status === "pronto" ? `Fatto. ${s.note || ""}` : s.error || "";
+        if (s.status === "in corso") setTimeout(tick, 1500); else if (s.status === "pronto") draw();
+      };
+      tick();
+    });
+    out.push(el("div", {className: "toolbar"}, all, btn("Cancella risultati", async () => { await api(`/api/jobs/${id}/files/scan`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}); draw(); }), st,
+      el("span", {className: "note", textContent: `${d.scanned_flows} flussi già scansionati; i riscontri compaiono tra i Problemi (id Y…).`})));
+  }
+  const open = async uid => { try { openFlow(await api(`/api/jobs/${id}/flow/${uid}`)); } catch (e) { alert(e.message); } };
+  const head = ["Rischio", "Nome", "Tipo", "Dimensione", "SHA-256", "Flusso", "YARA", ""];
+  const trs = d.files.map(f => {
+    const uid = f.uids[0];
+    const res = el("td", {});
+    if (uid && y.enabled) res.append(btn(f.scanned ? "Riscansiona" : "Scansiona", async ev => {
+      ev.target.textContent = "…"; try { await post(`/api/jobs/${id}/files/scan/${uid}`); } catch (e) { alert(e.message); } draw(); }));
+    return el("tr", {}, el("td", {}, f.risk ? el("span", {className: "tag w-alta", textContent: f.risk}) : ""),
+      el("td", {textContent: f.filename || "-"}), el("td", {textContent: f.mime_type || "-"}), el("td", {textContent: fmtSize(f.total_bytes)}),
+      el("td", {title: f.sha256 || "", textContent: (f.sha256 || "-").slice(0, 16)}),
+      el("td", {}, uid ? el("a", {href: "#", textContent: uid, onclick: ev => { ev.preventDefault(); open(uid); }}) : "-"),
+      el("td", {}, f.matches.length ? el("span", {className: "tag w-critica", textContent: f.matches.join(", ")}) : f.scanned ? "nessun riscontro" : ""), res);
+  });
+  out.push(d.files.length ? el("div", {className: "tablewrap"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...trs)))
+    : el("p", {className: "note", textContent: "Nessun file registrato da Zeek (files.log) in questa analisi."}));
+  return out;
+}

@@ -640,7 +640,7 @@ function richText(text) {
     if (kind === "problema") return [chip(`⚠ ${value}`, `Apri il problema ${value}`, open.problema(value))];
     return [value];
   };
-  const re = /\[\[(flusso|pacchetto|payload|host|problema):([^\]\s]{1,80})\]\]|\b([CF][A-Za-z0-9]{14,17})\b|\b(?:[Ff]rame|[Pp]acchetto)\s+(?:n\.?\s*)?(\d{1,10})\b|\b([PM]\d{1,4})\b|\b((?:\d{1,3}\.){3}\d{1,3})\b/g;
+  const re = /\[\[(flusso|pacchetto|payload|host|problema):([^\]\s]{1,80})\]\]|\b([CF][A-Za-z0-9]{14,17})\b|\b(?:[Ff]rame|[Pp]acchetto)\s+(?:n\.?\s*)?(\d{1,10})\b|\b([PMY]\d{1,4})\b|\b((?:\d{1,3}\.){3}\d{1,3})\b/g;
   const out = [];
   let last = 0, m;
   while ((m = re.exec(text))) {

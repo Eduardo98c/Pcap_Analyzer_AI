@@ -332,7 +332,7 @@ TOOLS = [{"type": "function", "function": {
             "porta": {"type": "integer"}, "protocollo": {"type": "string", "description": "tcp, udp o icmp"}}}}}]
 
 
-TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni", "analizza_arp": "arp"}
+TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni", "analizza_arp": "arp", "file_trasferiti": "file", "scansiona_file": "yara"}
 CORRELATION_TOOLS = set(TOOL_KEY)
 TOOLS += [
     {"type": "function", "function": {
@@ -340,6 +340,14 @@ TOOLS += [
         "TTL iniziale stimato, numero di salti, sistema operativo probabile e anomalie (spoofing, NAT). Senza argomenti: i 15 host più attivi; "
         "con ip: solo quell'host. Usalo per ogni domanda su TTL, sistema operativo, distanza o IP falsificati.",
         "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "opzionale"}}}}},
+    {"type": "function", "function": {
+        "name": "file_trasferiti", "description": "File trasferiti sulla rete (da files.log di Zeek): nome, tipo, dimensione, hash, uid del flusso e riscontri YARA già disponibili; "
+        "i più rischiosi (eseguibili, script, documenti, archivi) per primi. Con ip: solo i file di quell'host.",
+        "parameters": {"type": "object", "properties": {"ip": {"type": "string", "description": "opzionale"}}}}},
+    {"type": "function", "function": {
+        "name": "scansiona_file", "description": "Estrae i file di un flusso dal pcap e li scansiona con le regole YARA (solo se l'utente ha attivato YARA). "
+        "Restituisce nome, dimensione, hash e regole scattate, mai il contenuto. Serve l'uid del flusso (da file_trasferiti o connessioni_host).",
+        "parameters": {"type": "object", "properties": {"uid": {"type": "string"}}, "required": ["uid"]}}},
     {"type": "function", "function": {
         "name": "analizza_arp", "description": "Analisi dei pacchetti ARP (richieste e RISPOSTE) dal file pcap: IP annunciati da più MAC (spoofing), MAC che rispondono "
         "per più IP, ARP gratuiti, risposte senza richiesta, MAC dichiarato diverso da quello Ethernet. Senza argomenti: tutta la cattura; con ip: solo quell'host. "
@@ -451,7 +459,7 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
     correlation = correlation or {}
     question0 = history[-1]["content"]
     shown = rules.pick(findings, max(8, int(30 * scale)))
-    for ref in re.findall(r"\b[PM]\d+\b", question0, re.I):  # i problemi citati ci sono sempre
+    for ref in re.findall(r"\b[PMY]\d+\b", question0, re.I):  # i problemi citati ci sono sempre
         extra_f = next((f for f in findings if f["id"].upper() == ref.upper()), None)
         if extra_f and extra_f not in shown:
             shown.append(extra_f)
@@ -478,13 +486,13 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                "ricevuti dagli strumenti: uid Zeek del flusso (es. CxYz1AbC2dEf3GhI4j), «frame N» per un pacchetto, ID del problema (P3) e, per un payload, "
                "[[payload:UID]] oppure [[payload:P3]]. L'app li trasforma in link che aprono flusso, pacchetti e payload: non inventare mai un identificativo." +
                ("\nPer TTL, sistema operativo, distanza in salti o IP falsificati usa analizza_ttl; per ARP e ARP reply usa analizza_arp (non esistono tabelle ARP da cercare); per sapere quali connessioni di un host sono riuscite "
-                "o fallite usa connessioni_host (dà gli uid)." if correlation else "") +
+                "o fallite usa connessioni_host (dà gli uid); per file, eseguibili o malware trasferiti usa file_trasferiti e poi scansiona_file(uid) (YARA), citando il flusso come [[flusso:UID]]." if correlation else "") +
                ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip o MAC): riassume ruolo, problemi in ordine di "
                 "tempo, contatti ed esito delle connessioni." if dossier else ""))
     messages = [{"role": "system", "content": context}, *history[-max(2, int(8 * scale)):]]
     # Se la domanda parla di payload e cita un ID, si allega subito: vale anche senza tool calling.
     question = history[-1]["content"]
-    refs = re.findall(r"\b[PM]\d+\b", question, re.I)
+    refs = re.findall(r"\b[PMY]\d+\b", question, re.I)
     attached = []
     if refs and re.search(r"payload|contenut", question, re.I):
         attached.append(f"payload: {refs[0].upper()}")
@@ -544,6 +552,12 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 elif c["function"]["name"] == "analizza_arp" and correlation.get("arp"):
                     queries.append(f"arp: {args.get('ip') or 'tutta la cattura'}")
                     result = correlation["arp"](str(args.get("ip") or ""))[:int(5000 * scale)]
+                elif c["function"]["name"] == "file_trasferiti" and correlation.get("file"):
+                    queries.append(f"file: {args.get('ip') or 'tutti'}")
+                    result = correlation["file"](str(args.get("ip") or ""))[:int(5000 * scale)]
+                elif c["function"]["name"] == "scansiona_file" and correlation.get("yara"):
+                    queries.append(f"yara: {args.get('uid')}")
+                    result = correlation["yara"](str(args.get("uid") or ""))[:int(4000 * scale)]
                 elif c["function"]["name"] == "connessioni_host" and correlation.get("connessioni"):
                     queries.append(f"connessioni: {args.get('ip')} {args.get('peer') or ''} {args.get('esito') or ''}".strip())
                     result = correlation["connessioni"](str(args.get("ip") or ""), args.get("peer") or "", args.get("esito") or "tutte",

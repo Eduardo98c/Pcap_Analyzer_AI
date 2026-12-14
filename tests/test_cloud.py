@@ -479,7 +479,7 @@ class Links(unittest.TestCase):
     def test_new_tools_exist_only_when_the_app_provides_them(self):
         names = {t["function"]["name"] for t in ai.TOOLS}
         self.assertTrue({"analizza_ttl", "connessioni_host"} <= names)
-        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp"})
+        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp", "file", "yara"})
 
     def test_flow_endpoint_rejects_bad_uid(self):
         c = TestClient(app.app, base_url="http://127.0.0.1")

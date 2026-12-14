@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -38,6 +39,7 @@ import report
 import settings
 import timeline
 import triage
+import yarascan
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "analisi"
@@ -365,7 +367,7 @@ def get_findings(job_id: str) -> dict:
                         pass
         stored_rules = groups.load()
         base = cache[job_id][2]
-        extra = fascicolo.manual_items(job_dir(job_id))
+        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id)) if yara_cfg()["enabled"] else [])
         if extra:  # problemi segnalati dall'analista: dopo la cache, come le regole di gruppo
             rank = {s: i for i, s in enumerate(fascicolo.SEVERITIES)}
             base = {**base, "items": sorted(base["items"] + extra, key=lambda f: rank.get(f["severity"], 9))}
@@ -1515,6 +1517,191 @@ def connections_of(job_id: str, ip: str, peer: str = "", outcome: str = "tutte",
                     f"Mostrate al massimo {limit} righe.", "connessioni": lines}
 
 
+# ---- file trasferiti e YARA (opzionale)
+YARA_CONFIG = ai.MODE_FILE.parent / "yara_config.json"
+yara_jobs: dict[str, dict] = {}
+
+
+def yara_cfg() -> dict:
+    return yarascan.load_config(YARA_CONFIG)
+
+
+@app.get("/api/yara")
+def yara_status():
+    return yarascan.status(yara_cfg())
+
+
+@app.put("/api/yara")
+def yara_set(request: Request, body: dict):
+    require_header(request)
+    cfg = yarascan.save_config(YARA_CONFIG, body)
+    return yarascan.status(cfg)
+
+
+def transferred_files(job_id: str, ip: str = "") -> list[dict]:
+    """File visti da Zeek (files.log), con i tipi più a rischio in testa. Non estrae nulla."""
+    try:
+        db = database(job_id, "zeek")
+    except HTTPException:
+        return []
+    with db:
+        if "zeek_files" not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+            return []
+        cols = [r[0] for r in db.execute("DESCRIBE zeek_files").fetchall()]
+        want = [c for c in ("ts", "fuid", "source", "mime_type", "filename", "total_bytes", "seen_bytes", "md5", "sha1", "sha256",
+                            "conn_uids", "uid", "tx_hosts", "rx_hosts", "id.orig_h", "id.resp_h") if c in cols]
+        if not want:
+            return []
+        data = rows(db.execute("SELECT " + ", ".join(f'"{c}"' for c in want) + " FROM zeek_files ORDER BY ts LIMIT 5000"))
+    out = []
+    for r in data:
+        r = {k: (v if isinstance(v, (int, float, type(None))) else str(v)) for k, v in r.items()}
+        r["uids"] = yarascan.uids_of(r.get("conn_uids") or r.get("uid"))
+        r["risk"] = yarascan.risk_kind(r.get("mime_type") or "", r.get("filename") or "")
+        hosts = " ".join(str(r.get(k) or "") for k in ("tx_hosts", "rx_hosts", "id.orig_h", "id.resp_h"))
+        if ip and ip not in hosts:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: (not r["risk"], r.get("ts") or 0))
+    return out[:500]
+
+
+@app.get("/api/jobs/{job_id}/files")
+def files_list(job_id: str, ip: str = ""):
+    job_dir(job_id)
+    if ip:
+        ip = valid_host(ip)
+    results = yarascan.load_results(job_dir(job_id))["flows"]
+    files = transferred_files(job_id, ip)
+    for f in files:
+        f["scanned"] = any(u in results for u in f["uids"])
+        f["matches"] = sorted({m["rule"] for u in f["uids"] for x in results.get(u, {}).get("files", []) for m in x["matches"]
+                               if x["sha256"] == f.get("sha256")} if f.get("sha256") else set())
+    return {"files": files, "yara": yarascan.status(yara_cfg()), "scanned_flows": len(results)}
+
+
+def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
+    """Estrae i file di un flusso dal pcap e li scansiona con YARA; salva solo hash e riscontri."""
+    cfg = yara_cfg()
+    if not cfg["enabled"]:
+        raise HTTPException(409, "L'analisi dei file con YARA è disattivata: attivala nelle impostazioni")
+    if not re.fullmatch(r"[A-Za-z0-9]{6,40}", uid):
+        raise HTTPException(400, "uid non valido")
+    with database(job_id, "zeek") as db:
+        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    if not found:
+        raise HTTPException(404, "Flusso non presente in conn.log")
+    c = found[0]
+    a, b, pa, pb, proto = c.get("id.orig_h"), c.get("id.resp_h"), c.get("id.orig_p"), c.get("id.resp_p"), str(c.get("proto") or "")
+    cond, params = ["((src_ip = ? AND dst_ip = ?) OR (src_ip = ? AND dst_ip = ?))"], [a, b, b, a]
+    if proto in ("tcp", "udp") and pa is not None and pb is not None:
+        cond.append("((src_port = ? AND dst_port = ?) OR (src_port = ? AND dst_port = ?))")
+        params += [pa, pb, pb, pa]
+        cond.append("transport = ?")
+        params.append(proto)
+    with database(job_id, "packets") as db:
+        pk = db.execute("SELECT ts, length, file_offset, caplen, linktype FROM packets WHERE " + " AND ".join(cond) + " ORDER BY frame", params).fetchall()
+    if not pk:
+        raise HTTPException(404, "Nessun pacchetto di questo flusso nell'indice")
+    work = Path(tempfile.mkdtemp(prefix="pcapflow_"))
+    try:
+        mini = work / "flow.pcap"
+        try:
+            reader.write_subset(job_dir(job_id) / "capture.pcap", pk, mini)
+            res = yarascan.extract_and_scan(mini, engine.find_tshark(), cfg, budget)
+        except (reader.CaptureError, RuntimeError, OSError) as exc:
+            raise HTTPException(500, str(exc))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    entry = {"files": res["files"], "notes": res["notes"], "src": a, "dst": b, "first": c.get("ts"), "packets": len(pk), "when": time.time()}
+    with lock:
+        data = yarascan.load_results(job_dir(job_id))
+        data["flows"][uid] = entry
+        data["signature"] = yarascan.status(cfg)["signature"]
+        yarascan.save_results(job_dir(job_id), data)
+    return entry
+
+
+@app.post("/api/jobs/{job_id}/files/scan/{uid}")
+def files_scan_flow(job_id: str, uid: str, request: Request):
+    require_header(request)
+    job_dir(job_id)
+    entry = scan_flow(job_id, uid)
+    return {"uid": uid, **entry, "text": yarascan.summary_text(entry, uid)}
+
+
+def run_scan_all(job_id: str) -> None:
+    state = yara_jobs[job_id]
+    cfg = yara_cfg()
+    budget = [cfg["total_mb"] * yarascan.MB]
+    try:
+        uids = list(dict.fromkeys(u for f in transferred_files(job_id) for u in f["uids"]))
+        state.update(total=len(uids), done=0)
+        for n, uid in enumerate(uids, 1):
+            if budget[0] <= 0:
+                state["note"] = "tetto totale di scansione raggiunto: i flussi rimanenti non sono stati scansionati"
+                break
+            try:
+                scan_flow(job_id, uid, budget)
+            except HTTPException as exc:
+                state["note"] = f"{uid}: {exc.detail}"
+            state["done"] = n
+        state["status"] = "pronto"
+    except Exception as exc:
+        state.update(status="errore", error=str(exc))
+
+
+@app.post("/api/jobs/{job_id}/files/scan")
+def files_scan_all(job_id: str, request: Request):
+    require_header(request)
+    job_dir(job_id)
+    if not yara_cfg()["enabled"]:
+        raise HTTPException(409, "L'analisi dei file con YARA è disattivata: attivala nelle impostazioni")
+    with lock:
+        if yara_jobs.get(job_id, {}).get("status") == "in corso":
+            return yara_jobs[job_id]
+        yara_jobs[job_id] = {"status": "in corso", "done": 0, "total": 0}
+    threading.Thread(target=run_scan_all, args=(job_id,), daemon=True).start()
+    return yara_jobs[job_id]
+
+
+@app.get("/api/jobs/{job_id}/files/scan")
+def files_scan_state(job_id: str):
+    job_dir(job_id)
+    return yara_jobs.get(job_id, {"status": "assente"})
+
+
+@app.delete("/api/jobs/{job_id}/files/scan")
+def files_scan_clear(job_id: str, request: Request):
+    require_header(request)
+    with lock:
+        yarascan.save_results(job_dir(job_id), {"flows": {}})
+    return {"ok": True}
+
+
+def files_text(job_id: str, ip: str = "") -> str:
+    files = transferred_files(job_id, ip)
+    if not files:
+        return "Nessun file trasferito registrato da Zeek (files.log) per questa richiesta."
+    results = yarascan.load_results(job_dir(job_id))["flows"]
+    lines = [f"{len(files)} file trasferiti (i più rischiosi per primi); uid = flusso da aprire con [[flusso:UID]]:"]
+    for f in files[:25]:
+        hit = sorted({m["rule"] for u in f["uids"] for x in results.get(u, {}).get("files", []) for m in x["matches"]})
+        lines.append(f"- {str(f.get('filename') or '-')[:50]} | {f.get('mime_type') or '?'} | {f.get('total_bytes') or '?'} byte | "
+                     f"uid {','.join(f['uids']) or '-'} | sha256 {str(f.get('sha256') or '-')[:16]}"
+                     + (f" | YARA: {', '.join(hit)}" if hit else (" | non ancora scansionato" if f["uids"] and not any(u in results for u in f["uids"]) else "")))
+    return "\n".join(lines)
+
+
+def yara_text(job_id: str, uid: str) -> str:
+    uid = uid.strip()
+    if not yara_cfg()["enabled"]:
+        return "L'analisi YARA dei file è disattivata nelle impostazioni: chiedi all'utente di attivarla."
+    saved = yarascan.load_results(job_dir(job_id))["flows"].get(uid)
+    return yarascan.summary_text(saved if saved else scan_flow(job_id, uid), uid)
+
+
+
 @app.get("/api/jobs/{job_id}/flow/{uid}")
 def flow_row(job_id: str, uid: str):
     """Riga di conn.log di un flusso (serve ai link nelle risposte dell'IA)."""
@@ -1603,10 +1790,12 @@ def correlation_tools(job_id: str) -> dict:
     try:
         panorama = overview_text()
     except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
-        return {"ttl": lambda ip="": ttl_text(job_id, str(ip or "")), "arp": lambda ip="": arp_text(job_id, str(ip or ""))}
+        return {"ttl": lambda ip="": ttl_text(job_id, str(ip or "")), "arp": lambda ip="": arp_text(job_id, str(ip or "")),
+                "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or ""))}
     return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
             "ttl": lambda ip="": ttl_text(job_id, str(ip or "")),
             "arp": lambda ip="": arp_text(job_id, str(ip or "")),
+            "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or "")),
             "connessioni": lambda ip, peer="", esito="tutte", porta=None: connections_text(
                 job_id, str(ip), str(peer or ""), str(esito or "tutte"), int(porta) if str(porta or "").isdigit() else None)}
 
