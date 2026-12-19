@@ -479,7 +479,7 @@ class Links(unittest.TestCase):
     def test_new_tools_exist_only_when_the_app_provides_them(self):
         names = {t["function"]["name"] for t in ai.TOOLS}
         self.assertTrue({"analizza_ttl", "connessioni_host"} <= names)
-        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp", "file", "yara"})
+        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp", "sequenze", "file", "yara", "catalogo", "query", "payload_l7", "cerca_payload", "cerca_livelli", "riassunto_livello"})
 
     def test_flow_endpoint_rejects_bad_uid(self):
         c = TestClient(app.app, base_url="http://127.0.0.1")
@@ -519,3 +519,48 @@ class WebEnumeration(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual((found[0]["src"], found[0]["severity"], found[0]["category"]), ("192.168.10.5", "alta", "Ricognizione"))
         self.assertIn("19 URI", found[0]["title"])
+
+
+class BigCaptureSpeed(unittest.TestCase):
+    def test_install_many_hosts_is_fast_and_correct(self):
+        import duckdb, time, settings
+        db = duckdb.connect()
+        db.execute('CREATE TABLE zeek_conn ("id.orig_h" VARCHAR, "id.resp_h" VARCHAR)')
+        db.execute("INSERT INTO zeek_conn SELECT '192.168.10.5', '10.' || (i // 65536) || '.' || ((i // 256) % 256) || '.' || (i % 256) FROM range(150000) t(i)")
+        st = settings.State(settings.defaults() if hasattr(settings, "defaults") else settings.state().data)
+        t = time.time()
+        st.install(db)
+        self.assertLess(time.time() - t, 10)
+        self.assertEqual(db.execute("SELECT count(*) FROM ipclass").fetchone()[0], 150001)
+        self.assertTrue(db.execute("SELECT mine FROM ipclass WHERE ip = '192.168.10.5'").fetchone()[0])
+
+    def test_icmp_sweep_rule(self):
+        import duckdb, findings
+        db = duckdb.connect()
+        db.execute("CREATE TABLE packets (frame BIGINT, ts DOUBLE, src_ip VARCHAR, dst_ip VARCHAR, transport VARCHAR, icmp_type INTEGER)")
+        db.execute("INSERT INTO packets SELECT i, i * 0.001, '192.168.10.5', '8.' || (i // 250) || '.1.' || (i % 250 + 1), 'icmp', 8 FROM range(300) t(i)")
+        db.execute("INSERT INTO packets SELECT 1000 + i, i * 0.001, '192.168.10.9', '192.168.10.1', 'icmp', 8 FROM range(50) t(i)")
+        db.execute("ATTACH ':memory:' AS pk")
+        db.execute("CREATE TABLE pk.packets AS SELECT * FROM packets")
+        found = list(findings.icmp_sweep(db))
+        self.assertEqual([(f["src"], f["category"]) for f in found], [("192.168.10.5", "Ricognizione")])
+
+    def test_icmp_sweep_from_zeek_only_without_packet_index(self):
+        import duckdb, findings
+        db = duckdb.connect()
+        db.execute('CREATE TABLE zeek_conn (ts DOUBLE, uid VARCHAR, "id.orig_h" VARCHAR, "id.orig_p" INT, "id.resp_h" VARCHAR, "id.resp_p" INT, proto VARCHAR, conn_state VARCHAR)')
+        db.execute("INSERT INTO zeek_conn SELECT i, 'C' || i, '192.168.10.5', 8, '9.' || (i // 250) || '.0.' || (i % 250 + 1), 0, 'icmp', 'OTH' FROM range(400) t(i)")
+        found = findings.detect(db)["items"]
+        self.assertEqual([(f["category"], f["src"]) for f in found], [("Ricognizione", "192.168.10.5")])
+
+
+class FrontendNames(unittest.TestCase):
+    def test_no_duplicate_global_names(self):
+        """app.js, aiui.js e layers.js sono script classici: una funzione con lo stesso nome ne sovrascrive un'altra (è successo con rulesCard)."""
+        import re
+        seen = {}
+        for f in ("app.js", "aiui.js", "layers.js", "behaviors.js"):
+            src = (Path(__file__).resolve().parent.parent / "static" / f).read_text(encoding="utf-8")
+            for m in re.finditer(r"^(?:async\s+)?function\s+([A-Za-z0-9_$]+)|^(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=", src, re.M):
+                seen.setdefault(m.group(1) or m.group(2), []).append(f)
+        self.assertEqual({k: v for k, v in seen.items() if len(v) > 1}, {})

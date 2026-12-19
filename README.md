@@ -17,6 +17,7 @@ con un'**IA locale opzionale** (LM Studio) per approfondire e fare domande. Ness
 - [Gravità e regole](#gravità-e-regole)
 - [IA locale (opzionale)](#ia-locale-opzionale)
 - [Autotest completo](#autotest-completo-selftestpy)
+- [Modalità a livelli](#modalità-a-livelli-alternativa-a-completa)
 - [Velocità di Zeek](#velocità-di-zeek)
 - [Configurazione](#configurazione)
 - [Sicurezza e privacy](#sicurezza-e-privacy)
@@ -100,7 +101,7 @@ Per l'IA installa [LM Studio](https://lmstudio.ai/), carica un modello e avvia i
 
    ![Livello 2](docs/img/04-livello2.png)
 
-7. **Flussi / Log Zeek:** tabelle con ricerca e ordinamento; un clic su un flusso apre i suoi pacchetti, un clic su un IP la cronologia di quell'host. Nei Flussi puoi filtrare per direzione (inbound, outbound, interne, esterne, incerta) e vedi la colonna `direzione`.
+7. **Log Zeek:** (i flussi sono il log «conn (flussi)», quello mostrato di default; gli altri log si scelgono dal menu a tendina) tabelle con ricerca e ordinamento; un clic su un flusso apre i suoi pacchetti, un clic su un IP la cronologia di quell'host. Nei Flussi puoi filtrare per direzione (inbound, outbound, interne, esterne, incerta) e vedi la colonna `direzione`.
 
    ![Flussi](docs/img/05-flussi.png)
 
@@ -161,17 +162,46 @@ L'IA e il report escludono falsi positivi e host fidati e non prendono "i primi 
 - Il testo dell'IA è un aiuto da verificare sulle evidenze, mai una prova. **Senza IA tutto il resto funziona.**
 - **Payload:** vengono estratte solo le sessioni collegate al problema; password, cookie e `Authorization` sono oscurati (non garantito); TLS/SSH non sono leggibili; il payload è trattato come dato non fidato.
 
-## Autotest completo (`selftest.py`)
-Per verificare tutto sul tuo PC (con Docker/Zeek e, se vuoi, LM Studio) e avere un rapporto da passare a Claude:
+## Autotest unico (`selftest.py`)
+Un solo file prova tutta l'app in cartelle temporanee (le tue analisi, impostazioni, chiave cloud e regole YARA non si toccano).
 ```powershell
-pip install scapy httpx
-python selftest.py                  # tutto; l'IA solo se LM Studio risponde
-python selftest.py --no-ai          # senza IA
-python selftest.py --ui             # in più apre l'interfaccia con Playwright (pip install playwright; playwright install chromium)
-python selftest.py --pcap file.pcap # usa il tuo pcap (niente controlli sugli scenari noti)
+pip install scapy httpx yara-python playwright
+playwright install chromium
+
+python selftest.py                                  # scenari sintetici (Zeek vero via Docker)
+python selftest.py --simulate-zeek                  # scenari sintetici senza Docker
+python selftest.py --pcap .\mio.pcap --only-pcap     # solo il tuo pcap
+# il più completo:
+python selftest.py --pcap .\4SICS-GeekLounge-151022.pcap --ai-deep --ai-all-models --ai-all-suggestions --ai-timeout 3600 --timeout 7200 --probe-timeout 3600 --crawl-buttons 40 --tests --keep
 ```
-Genera un pcap sintetico con scenari noti (scansioni, SYN flood, Land, smurf, ARP spoofing, FTP/HTTP/Telnet in chiaro, Modbus, beaconing, DNS lungo…), lo analizza con Zeek vero in una cartella temporanea (le tue analisi e `settings.json` non si toccano) e prova ogni endpoint: dati, log, pacchetti, problemi ed evidenze, **tutte le domande rapide**, cronologia host, fascicolo, dossier, regole di gruppo, valutazione, perimetro e host fidati, report PDF e, con LM Studio, analisi IA, chat (libera, suggerita, su un problema, a più turni), payload e cambio modello.
-Risultato: `selftest_report/report.md` (errori con traccia, avvisi, tempi, ambiente, risposte dell'IA) e `report.json`. **Invia `report.md` a Claude** per far correggere i problemi. Altre opzioni: `--ai-deep`, `--ai-all-models`, `--ai-all-suggestions`, `--tests`, `--keep` (`--help` per l'elenco).
+**Sui tuoi pcap** (uno o più): pipeline vera, controlli di dati/problemi/domande rapide/host/report, **«Cosa si perde»** (passata indipendente di tshark contro l'app: pacchetti persi dall'indice, IPv6, pacchetti troncati, malformati, tunnel, TTL anomali non segnalati, protocolli senza log Zeek, flussi persi da Zeek, protocolli non analizzati, `weird`/`analyzer` di Zeek), **«Cosa non trova»** (scansioni, ping sweep, enumerazione web, ARP anomalo, credenziali in chiaro, eseguibili, NXDOMAIN, Telnet/SNMP/SMBv1/TFTP, TLS vecchio, scritture Modbus/S7/DNP3: ogni schema presente nel pcap e non segnalato è un avviso «NON TROVATO» con esempio e dove guardare, più la copertura «X su Y»), IA vera (LM Studio: analisi, report, chat, domande suggerite, payload) e **clic su ogni pulsante di ogni scheda** (errori JS, risposte 5xx/4xx, messaggi d'errore).
+**Scenari sintetici** (sempre, salvo `--only-pcap`): regole attese, anonimizzazione (nessun dato vero verso il cloud), conferma d'invio, instradamento IA locale/cloud, YARA, sicurezza, prestazioni (100.000 host), interfaccia.
+Opzioni: `--no-ai --real-ai --ai-deep --ai-all-models --ai-all-suggestions --ai-timeout --no-ui --no-base --no-loss --no-blindspots --no-crawl --tests --probe-timeout --crawl-buttons --timeout --keep --out` (`--help` per l'elenco).
+Risultato: `selftest_report/report.md` (+ `report.json`, `ai_risposte.md`, `screens/`). **Invia `report.md` a Claude.**
+
+## Modalità a livelli (alternativa a «completa»)
+Alla creazione dell'analisi, il selettore sotto «Nuova analisi» offre **due modalità**: *completa* (come sempre: Zeek + indice, tutto automatico) e *a livelli*. Il selettore vale per i **nuovi** file; per un file già caricato usa il pulsante **«Passa a …»** accanto ai chip di stato in alto (il pcap non va reinviato; indice, Zeek e livelli calcolati si rifanno, valutazioni e fascicolo restano). Nella modalità a livelli **non si carica nulla** finché non lo chiedi tu.
+
+- **Livelli** (scheda «Livelli»): L2 (MAC, tipo frame, VLAN, ARP, Wi-Fi), L3 (IP, protocollo, TTL, ICMP), L4 (porte, flag TCP, flussi), L7 (lunghezza payload, primi 64 byte, hash, entropia, attacchi web; il payload intero si legge a richiesta). Ogni livello legge **tutti i pacchetti** (nessun campionamento) con il lettore interno, senza strumenti esterni. Si caricano da soli, in qualsiasi ordine, con stima di tempo e dimensione prima; si scaricano quando vuoi.
+- **Memoria:** il misuratore mostra RAM usata dall'app, tetto (di default 60% della RAM del PC; `LAYERS_MEM_LIMIT_MB` per cambiarlo) e dati su disco. Se un caricamento supera il tetto l'app avvisa e chiede conferma. «Persistente» per livello/strumento: i dati non persistenti vengono scartati al prossimo avvio. *Nota onesta:* i dati sono file DuckDB nella cartella dell'analisi, scartati al riavvio se non persistenti (la RAM pura richiederebbe un RAM disk). «Esporta in Parquet» per usarli con Grafana, Superset, Python.
+- **Strumenti opzionali** sopra i livelli, su tutto o su un sottoinsieme (host, intervallo di tempo): **Zeek** (preset «completo» o «flussi», più leggero), **tshark** (tabella `tshark_pkts`), **Suricata** (Docker, `suricata_alerts`). Quelli non adatti o non disponibili sono disattivati con il motivo.
+- **Regole non eseguite:** una regola che richiede dati non caricati è elencata in «Problemi» come *non eseguita*; mai un falso «nessun problema».
+- **Grafici:** sezione con sottoschede L2, L3, L4, L7; in L2 c'è anche la mappa dei dispositivi (MAC), in L3 la mappa degli host (IP) e la tabella del TTL per host (stessi grafici della modalità completa dove i dati ci sono, altrimenti un messaggio su cosa caricare).
+- **Payload:** si leggono a gradini (primi 1.500 caratteri, poi 8.000, 40.000, 200.000, fino a «tutto»): «Carica altri dati» e «Carica tutto» valgono ovunque si apra un payload (problemi, pacchetti, conversazioni, fascicolo). I blocchi base64 trovati si decodificano con «Decodifica base64» (testo o binario con anteprima esadecimale); credenziali e intestazioni di autenticazione restano oscurate.
+- **Pattern (comportamenti nel tempo, in entrambe le modalità):** linea del tempo di tutto il traffico con una riga complessiva e una corsia per host; ogni tratto colorato è un *episodio* (es. «molti SYN e poi RST», raffica ICMP, scansione di porte/host, smurf, flag anomali, ARP scan…). Lo stesso comportamento ripetuto nel tempo o da host diversi dà più tratti dello stesso colore; clic sul tratto = dettagli e pacchetti dell'episodio. 16 regole incluse, soglie e finestre modificabili con «Usa come modello», regole tue senza SQL. Una regola gira solo se i livelli che richiede sono caricati. In modalità a livelli restano anche le «Ripetizioni a cadenza»: regole di comportamento ripetuto (beaconing, scansioni ripetute, DNS/SNI periodici, URI/User-Agent/payload su più host…), grafico a sovrapposizione e mappa host × pattern; puoi creare regole tue (dichiarative: sorgente, chiave, modalità, soglia; niente SQL libero).
+- **IA:** vede solo i dati caricati. Strumenti in più: `catalogo_dati`, `cerca_nei_livelli` (IP, MAC, porta, flag, protocollo o testo in tutti i livelli caricati, senza SQL), `riassunto_livello`, `interroga_dati` (solo SELECT), `leggi_pacchetto`, `cerca_nei_payload`. Anonimizzazione e conferma d'invio del cloud invariate.
+- **Non verificato dagli autori:** Zeek con preset «flussi», Suricata e prestazioni su pcap da centinaia di MB (provati solo su pcap sintetici e senza Docker). Il test qui sotto serve anche a questo.
+
+### Autotest della modalità a livelli (`selftest_livelli.py`)
+```powershell
+python selftest_livelli.py                      # pcap sintetico (Zeek simulato se manca Docker)
+python selftest_livelli.py --pcap .\4SICS-GeekLounge-151022.pcap --tests --keep
+python selftest_livelli.py --pcap .\mio.pcap --suricata --crawl-buttons 40 --probe-timeout 3600
+```
+Gruppi: Modalità, Livelli (righe = pacchetti di tshark, TTL identici), Memoria (tetto, scarico), Catalogo, Regole non eseguite, Strumenti (tshark per host, Zeek, Suricata con `--suricata`), IA (solo dati caricati, query sicure, payload, anonimizzazione cloud), **Equivalenza** (tabella `packets` e problemi identici tra modalità completa e a livelli), Grafici, Pattern, Persistenza (Parquet, riavvio), Sicurezza, Prestazioni, Interfaccia (Playwright + clic su ogni pulsante), «Cosa si perde» / «Cosa non trova» sul tuo pcap. Opzioni: `--no-ui --no-crawl --no-ai --no-loss --no-blindspots --no-equivalence --real-ai --only-pcap --timeout --out`. Risultato in `selftest_livelli_report/report.md`: **invia `report.md` a Claude.**
+
+### Caricamento del file
+Quando scegli un pcap compare una barra con percentuale, MB/s e tempo residuo. L'invio è una copia dal browser all'app (su disco locale dipende dalla velocità del disco); per cartelle di rete o chiavette conviene copiare prima il file in locale.
 
 ## Velocità di Zeek
 Predefinito: **un solo Zeek, risultati esatti** (~100 s su un pcap da 200 MB). Opzioni:
@@ -238,7 +268,12 @@ La scheda **Traffico → File** elenca i file trasferiti (da `files.log` di Zeek
 - Quando la chiedi, l'app estrae i file di un flusso dal pcap (HTTP, SMB, email, FTP, TFTP) con `tshark`, li scansiona con le regole in `yara_rules/` e **cancella subito i file estratti**: restano solo nome, dimensione, hash e regole scattate.
 - **Limiti**: 64 MB per file (i malware tipici pesano meno di 5 MB; oltre il limite si scansionano comunque i primi 64 MB e il file è segnato «parziale», con hash del file intero) e 1 GB totale per scansione. Modificabili nella scheda.
 - Aggiungi le tue regole come file `.yar`/`.yara` in `yara_rules/` (anche in sottocartelle); una regola con errori viene segnalata e non blocca le altre. Nel blocco `meta` puoi mettere `description` e `severity` (critica|alta|media|bassa|info).
+- **Selezione delle regole**: nella card «Regole YARA» (scheda File) vedi tutte le regole della cartella, raggruppate per file; con il filtro (nome, descrizione, gravità) e i pulsanti «Seleziona/Deseleziona visibili», «Tutte», «Nessuna» scegli quali usare, poi «Salva selezione»: la scelta resta salvata. Puoi anche caricare nuovi file `.yar` (si salvano solo se compilano) ed eliminarli. Disattivare una regola toglie anche i problemi `Y…` già generati.
 - I riscontri compaiono tra i **Problemi** (id `Y1`, `Y2`…) e nel fascicolo. L'IA può chiedere i file con `file_trasferiti` e scansionare un flusso con `scansiona_file`; all'IA cloud non vanno mai i contenuti dei file.
+- **Windows Defender**: se l'antivirus blocca la lettura di un file estratto (tipico del file di prova EICAR o di un malware vero), l'app non va in errore: segnala il file come «Bloccato_dal_sistema» (gravità alta, nessun hash). Il nome del file, se Zeek non lo scrive in `files.log`, si ricava dall'indirizzo richiesto in `http.log`.
+
+## Catture molto grandi di host
+Pcap con centinaia di migliaia di indirizzi diversi (ping a IP casuali, scansioni massive) si caricano senza bloccare l'app. La regola «Ping verso N indirizzi diversi» segnala le ricognizioni ICMP e i flood con sorgenti falsificate.
 
 ## Limiti
 MAC solo su catture Ethernet (produttore non indicato); le mappe mostrano al massimo 400 collegamenti; nessun riassemblaggio completo dei flussi TCP; i frammenti IP successivi al primo non hanno porte; il dettaglio di un pacchetto è dissezionato isolato; Zeek è single-thread; nessuna firma di malware; IPv6 solo in parte sfruttato nelle regole.
@@ -253,7 +288,10 @@ Servono `tshark` (e `tcpdump` per i test del filtro parallelo); Zeek e LM Studio
 ```
 app.py        web app e API          engine.py    Zeek + indice -> DuckDB
 reader.py     lettore pcap/pcapng    findings.py  regole e gravità
-selftest.py   autotest completo
+selftest.py   autotest unico (sintetico + tuoi pcap)
+selftest_livelli.py  autotest della modalità a livelli
+layers.py  livelli, strumenti, memoria  layers_api.py  API dei livelli
+charts_layers.py  grafici per livello   patterns.py  pattern comportamentali
 quick.py      domande rapide     triage.py    valutazione problemi
 settings.py   perimetro, host fidati  groups.py    regole di gruppo
 fascicolo.py  attori, ruoli, prove   dossier.py   dossier host
@@ -313,3 +351,30 @@ Dai payload delle richieste (URI, intestazioni, corpo POST) l'app segnala tentat
 
 ## Cerca problemi non rilevati
 In **Problemi** la scheda «Cerca problemi non rilevati» fa cercare all'app (e, se vuoi, all'IA) le conversazioni che le regole non hanno segnalato: molti dati verso l'esterno, porte insolite, User-Agent da strumento, DNS casuali, certificati non validi, sessioni lunghissime. Per ciascuna prepara una bozza di problema (gravità, categoria, spiegazione, cosa fare) e il motivo per cui è stata scelta. Tu confermi, modifichi o scarti: nulla viene salvato senza il tuo consenso. Le conferme diventano problemi M1, M2… come quelli inseriti a mano.
+
+### Nota sulla taratura dei problemi
+I rilevamenti ripetitivi sono raggruppati (un problema per sorgente e tipo di attacco web, un riepilogo unico per le anomalie Zeek, ICMP e TTL raggruppati per sorgente) e quelli poco significativi hanno importanza bassa. La scansione YARA dei file funziona anche in modalità a livelli con il solo livello 3 (i pacchetti del flusso sono cercati per indirizzi IP).
+
+### Zeek e livelli
+In modalità a livelli Zeek lavora solo su ciò che hai caricato: senza il livello 7 produce soltanto i log di connessione («solo flussi»); con L7 caricato è disponibile la preimpostazione «completo».
+
+### Pattern «singolari»
+Oltre alla cadenza regolare, i pattern cercano comportamenti strani condivisi da più IP o ripetuti: stessa porta di origine fissa, stessa porta insolita contattata da molti host, flussi con la stessa «forma», ICMP insoliti o periodici, stessa stringa d'attacco web da più sorgenti, stesse anomalie Zeek, URI HTTP periodici, stesso inizio di payload. Si possono aggiungere regole proprie con le stesse fonti.
+
+### Sequenze di comportamenti
+Nella pagina Pattern, ogni comportamento (raffica di SYN, scansione di porte, ping sweep, attacco web…) ha una lettera. Quando un host (o più host) compie la stessa successione di comportamenti più volte, compare una **sequenza** con codice (`Q-XXXX`), formula (`S → P → D`) e nome modificabile. Nel grafico «Durata del traffico» ogni occorrenza è una parentesi sotto la riga dell'host con il codice; un clic le evidenzia tutte. L'assistente IA può leggerle con lo strumento `sequenze_comportamenti`.
+
+### Problemi raggruppati
+In Problemi i problemi dello stesso tipo (da 3 in su) sono in una tendina con l'elenco completo sotto, ordinato per gravità.
+
+### Sequenze insolite e ricorrenti
+Le sequenze sono divise in **insolite** (contengono un passaggio raro rispetto al resto della cattura, o eventi rari come un host che compare tardi o una porta quasi mai usata) e **ricorrenti** (schemi che si ripetono, con cicli e frammenti riuniti). Ogni sequenza ha una frase in italiano, la sigla (P1… / I1…) e, se insolita, il motivo. Due grafici: «Dove si ripetono le sequenze» (una riga per sequenza) e «Comportamenti per host», che si apre sulla finestra con attività; la barra «Tutto il periodo» si trascina per cambiare finestra.
+
+### Grafici comportamentali
+Passando il mouse su un tratto o una riga, la barra in alto mostra subito di cosa si tratta (clic per fissarlo). Gli host sono paginati (10–500 per pagina). Puoi escludere host (campo IP o ✕), sequenze (✕) e pattern (legenda) per dare risalto al resto; i chip permettono di ripristinarli. Le descrizioni delle sequenze sono in una tendina chiusa in fondo alla pagina.
+
+### Payload e protocolli senza Zeek (modalità a livelli)
+Con il livello 7 caricato il payload di una conversazione TCP/UDP si ricostruisce direttamente dai pacchetti, anche se Zeek non è stato applicato. Nella pagina Pacchetti il filtro «servizio» offre anche i protocolli riconosciuti dal contenuto (http, ssh, ftp, smtp, smb…) usando solo L7. Riconoscono solo ciò che è leggibile all'inizio del pacchetto: il traffico cifrato o binario resta distinguibile solo per porta o con Zeek.
+
+### Pacchetti: protocolli
+La pagina Pacchetti ha due elenchi separati: i protocolli trovati con la scansione normale (porte e contenuto del livello 7) e, solo se Zeek è presente, quelli classificati da Zeek. La colonna «Protocollo L7» mostra il protocollo letto dal contenuto; con «?» è dedotto solo dalla porta.

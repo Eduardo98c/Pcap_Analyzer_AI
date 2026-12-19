@@ -22,7 +22,7 @@ except Exception:  # modulo assente: l'app funziona, solo senza YARA
 ROOT = Path(__file__).parent
 RULES_DIR = ROOT / "yara_rules"
 MB = 1024 * 1024
-DEFAULTS = {"enabled": False, "max_mb": 64, "total_mb": 1024}
+DEFAULTS = {"enabled": False, "max_mb": 64, "total_mb": 1024, "off_files": [], "off_rules": []}
 LIMITS = {"max_mb": (1, 512), "total_mb": (64, 8192)}
 EXPORT_PROTOCOLS = ("http", "smb", "imf", "ftp-data", "tftp")
 SEVERITIES = ("critica", "alta", "media", "bassa", "info")
@@ -47,6 +47,9 @@ def clean_config(raw) -> dict:
             out[k] = min(max(int(raw.get(k, DEFAULTS[k])), lo), hi)
         except (TypeError, ValueError):
             pass
+    for k in ("off_files", "off_rules"):  # elenchi di nomi: file (percorso relativo) e regole ("file::regola")
+        v = raw.get(k, [])
+        out[k] = sorted({str(x)[:200] for x in v if isinstance(x, str)})[:5000] if isinstance(v, list) else []
     return out
 
 
@@ -63,41 +66,96 @@ def save_config(path: Path, raw: dict) -> dict:
     return cfg
 
 
-_cache: dict = {"sig": None, "rules": None, "errors": [], "files": []}
+_cache: dict = {"sig": None, "rules": None, "errors": [], "inventory": {}}
 EXTERNALS = {"filename": "", "filepath": "", "extension": "", "filetype": "", "owner": ""}
 
 
 def rule_files() -> list[Path]:
     if not RULES_DIR.is_dir():
         return []
-    return sorted(p for p in RULES_DIR.rglob("*") if p.is_file() and p.suffix.lower() in (".yar", ".yara") and p.stat().st_size < 5 * MB)
+    return sorted(p for p in RULES_DIR.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() in (".yar", ".yara") and p.stat().st_size < 5 * MB)
 
 
-def compile_rules() -> dict:
-    """Compila ogni file separatamente: una regola rotta viene segnalata per nome e non blocca le altre."""
+def rel(p: Path) -> str:
+    return p.relative_to(RULES_DIR).as_posix()
+
+
+def compile_rules(cfg: dict | None = None) -> dict:
+    """Compila ogni file separatamente (una regola rotta è segnalata per nome e non blocca le altre) e salta i file disattivati.
+    L'inventario elenca tutte le regole di ogni file, anche quelle spente."""
+    cfg = cfg or DEFAULTS
     files = rule_files()
-    sig = hashlib.sha1("|".join(f"{p}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in files).encode()).hexdigest()[:12]
-    if _cache["sig"] == sig and _cache["rules"] is not None:
+    off = set(cfg.get("off_files", []))
+    sig = hashlib.sha1(("|".join(f"{p}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in files) + "#" + ",".join(sorted(off))).encode()).hexdigest()[:12]
+    if _cache["sig"] == sig:
         return _cache
-    errors, good = [], {}
     if yara is None:
-        _cache.update(sig=sig, rules=None, errors=["Modulo yara-python non installato: pip install yara-python"], files=[p.name for p in files])
+        _cache.update(sig=sig, rules=None, errors=["Modulo yara-python non installato: pip install yara-python"],
+                      inventory={rel(p): {"rules": [], "error": ""} for p in files}, ok=0)
         return _cache
+    errors, good, inventory = [], {}, {}
     for p in files:
+        name = rel(p)
         try:
-            yara.compile(filepath=str(p), externals=EXTERNALS)
-            good[f"r{len(good)}_{p.stem}"[:60]] = str(p)
+            one = yara.compile(filepath=str(p), externals=EXTERNALS)
+            info = []
+            for r in one:
+                meta = {str(k): v for k, v in (r.meta or {}).items()}
+                info.append({"name": r.identifier, "description": str(meta.get("description", ""))[:160], "severity": str(meta.get("severity", "media")).lower(),
+                             "tags": list(r.tags)[:4]})
+            inventory[name] = {"rules": info, "error": ""}
+            if name not in off:
+                good[name] = str(p)
         except Exception as exc:
-            errors.append(f"{p.name}: {str(exc)[:160]}")
+            inventory[name] = {"rules": [], "error": str(exc)[:160]}
+            errors.append(f"{name}: {str(exc)[:160]}")
     rules = yara.compile(filepaths=good, externals=EXTERNALS) if good else None
-    _cache.update(sig=sig, rules=rules, errors=errors, files=[p.name for p in files], ok=len(good))
+    _cache.update(sig=sig, rules=rules, errors=errors, inventory=inventory, ok=len(good))
     return _cache
 
 
 def status(cfg: dict) -> dict:
-    c = compile_rules() if yara else {"errors": ["Modulo yara-python non installato: pip install yara-python"], "files": [p.name for p in rule_files()], "sig": None}
-    return {**cfg, "installed": yara is not None, "rules_dir": str(RULES_DIR), "rule_files": c.get("files", []), "rules_ok": c.get("ok", 0) if yara else 0,
-            "errors": c.get("errors", []), "signature": c.get("sig")}
+    c = compile_rules(cfg)
+    off_rules = set(cfg["off_rules"])
+    files = []
+    for name, info in c["inventory"].items():
+        rules = [{**r, "on": f"{name}::{r['name']}" not in off_rules} for r in info["rules"]]
+        files.append({"file": name, "on": name not in cfg["off_files"], "error": info["error"], "rules": rules})
+    active = sum(1 for f in files if f["on"] and not f["error"] for r in f["rules"] if r["on"])
+    return {**cfg, "installed": yara is not None, "rules_dir": str(RULES_DIR), "files": files, "rules_ok": c.get("ok", 0), "rules_active": active,
+            "rules_total": sum(len(f["rules"]) for f in files), "errors": c["errors"], "signature": c["sig"]}
+
+
+def valid_rule_name(name: str) -> bool:
+    return bool(re.fullmatch(r"[\w][\w .\-]{0,80}\.(yar|yara)", name)) and ".." not in name
+
+
+def add_rule_file(name: str, content: bytes) -> dict:
+    """Carica un file di regole nella cartella (solo se si compila). Restituisce {'file', 'rules'} o solleva ValueError."""
+    if yara is None:
+        raise ValueError("yara-python non installato")
+    if not valid_rule_name(name):
+        raise ValueError("Nome non valido: usa lettere, numeri, spazi, punti, trattini ed estensione .yar o .yara")
+    if len(content) > 2 * MB:
+        raise ValueError("File troppo grande (massimo 2 MB)")
+    try:
+        text = content.decode("utf-8")
+        compiled = yara.compile(source=text, externals=EXTERNALS)
+    except UnicodeDecodeError:
+        raise ValueError("Il file non è testo UTF-8")
+    except Exception as exc:
+        raise ValueError(f"Regole non valide: {str(exc)[:200]}")
+    RULES_DIR.mkdir(exist_ok=True)
+    (RULES_DIR / name).write_text(text, encoding="utf-8")
+    _cache["sig"] = None
+    return {"file": name, "rules": sum(1 for _ in compiled)}
+
+
+def delete_rule_file(name: str) -> None:
+    if not valid_rule_name(name) or not (RULES_DIR / name).is_file():
+        raise ValueError("File non trovato")
+    (RULES_DIR / name).unlink()
+    _cache["sig"] = None
 
 
 def sniff(head: bytes) -> str:
@@ -111,35 +169,71 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^\w.\- ()\[\]]", "_", str(name))[:120] or "senza nome"
 
 
+def cleanup(path: Path, tries: int = 6) -> None:
+    """Cancella una cartella temporanea. Su Windows l'antivirus può tenere un file per qualche istante (EICAR, malware): si riprova."""
+    for i in range(tries):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(0.3)
+
+
+def blocked_result(path: Path, exc: OSError) -> dict:
+    """Il sistema operativo ha rifiutato di aprire il file (tipico di Windows Defender su un file riconosciuto come malevolo)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    why = "Il sistema operativo ha impedito la lettura del file: di solito è l'antivirus che l'ha riconosciuto come malevolo e bloccato"
+    return {"name": safe_name(path.name), "size": size, "sha256": "", "type": "", "partial": False, "scanned": 0, "blocked": True,
+            "error": f"{why} ({str(exc)[:80]})", "matches": [{"rule": "Bloccato_dal_sistema", "namespace": "sistema", "tags": ["antivirus"], "severity": "alta",
+                                                            "description": why, "strings": []}]}
+
+
 def scan_data(path: Path, cfg: dict, budget: list | None = None) -> dict:
     """Hash, dimensione e riscontri YARA di un file. Oltre il limite si leggono i primi max_mb e si segnala 'parziale'."""
-    size = path.stat().st_size
-    limit = cfg["max_mb"] * MB
-    take = min(size, limit)
-    if budget is not None:
-        take = min(take, max(budget[0], 0))
-    with path.open("rb") as f:
-        data = f.read(take)
-    h = hashlib.sha256()
-    if take < size:  # l'hash deve riguardare il file intero anche se la scansione è parziale
+    try:
+        size = path.stat().st_size
+        limit = cfg["max_mb"] * MB
+        take = min(size, limit)
+        if budget is not None:
+            take = min(take, max(budget[0], 0))
         with path.open("rb") as f:
-            while chunk := f.read(4 * MB):
-                h.update(chunk)
-    else:
-        h.update(data)
+            data = f.read(take)
+        h = hashlib.sha256()
+        if take < size:  # l'hash deve riguardare il file intero anche se la scansione è parziale
+            with path.open("rb") as f:
+                while chunk := f.read(4 * MB):
+                    h.update(chunk)
+        else:
+            h.update(data)
+    except OSError as exc:
+        return blocked_result(path, exc)
     if budget is not None:
         budget[0] -= take
     out = {"name": safe_name(path.name), "size": size, "sha256": h.hexdigest(), "type": sniff(data[:16]), "partial": take < size, "scanned": take, "matches": []}
-    comp = compile_rules()
+    return match_data(out, data, path.suffix, cfg)
+
+
+def scan_bytes(data: bytes, name: str, cfg: dict) -> dict:
+    """Come scan_data ma su dati già in memoria (nessun file su disco: utile ai test, e dove l'antivirus bloccherebbe il file)."""
+    take = data[: cfg["max_mb"] * MB]
+    out = {"name": safe_name(name), "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "type": sniff(take[:16]), "partial": len(take) < len(data), "scanned": len(take), "matches": []}
+    return match_data(out, take, Path(name).suffix, cfg)
+
+
+def match_data(out: dict, data: bytes, suffix: str, cfg: dict) -> dict:
+    comp = compile_rules(cfg)
     if comp["rules"] is None or not data:
         return out
-    ext = path.suffix.lstrip(".").lower()[:10]
+    ext = suffix.lstrip(".").lower()[:10]
     try:
         hits = comp["rules"].match(data=data, timeout=30, externals={"filename": out["name"], "filepath": "", "extension": ext, "filetype": out["type"], "owner": ""})
     except Exception as exc:
         out["error"] = str(exc)[:160]
         return out
-    for m in hits[:20]:
+    off = set(cfg.get("off_rules", []))
+    for m in [h for h in hits if f"{h.namespace}::{h.rule}" not in off][:20]:
         meta = {str(k): v for k, v in (m.meta or {}).items()}
         sev = str(meta.get("severity", "media")).lower()
         strings = []
@@ -177,7 +271,7 @@ def extract_and_scan(pcap: Path, tshark: str, cfg: dict, budget: list | None = N
                 files.append(res)
         return {"files": files, "notes": notes}
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        cleanup(work)
 
 
 def risk_kind(mime: str, name: str = "") -> str:
@@ -209,7 +303,7 @@ def save_results(folder: Path, data: dict) -> None:
     results_file(folder).write_text(json.dumps(data), encoding="utf-8")
 
 
-def problems(folder: Path) -> list[dict]:
+def problems(folder: Path, cfg: dict | None = None) -> list[dict]:
     """Riscontri YARA come problemi (id Y1, Y2…), nello stesso formato delle regole."""
     import hashlib as _h
     out = []
@@ -218,8 +312,10 @@ def problems(folder: Path) -> list[dict]:
         src, dst, first = entry.get("src"), entry.get("dst"), entry.get("first")
         for f in entry.get("files", []):
             for m in f.get("matches", []):
+                if cfg and (f"{m.get('namespace')}::{m['rule']}" in cfg["off_rules"] or m.get("namespace") in cfg["off_files"]):
+                    continue
                 n = len(out) + 1
-                key = _h.sha1(f"yara|{uid}|{f['sha256']}|{m['rule']}".encode()).hexdigest()[:12]
+                key = _h.sha1(f"yara|{uid}|{f['sha256'] or f['name']}|{m['rule']}".encode()).hexdigest()[:12]
                 what = m["description"] or "Il contenuto del file corrisponde a una regola YARA."
                 out.append({"id": f"Y{n}", "severity": m["severity"], "category": "File", "title": f"Regola YARA «{m['rule']}» sul file {f['name']}",
                             "meaning": f"{what} File di {f['size']} byte (sha256 {f['sha256'][:16]}…), trasferito via {f.get('protocol', '?')}"

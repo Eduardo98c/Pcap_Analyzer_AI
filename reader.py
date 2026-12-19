@@ -209,6 +209,81 @@ def _records_pcapng(f):
         offset += size
 
 
+_count_cache: dict = {}
+
+
+def count_packets(path) -> int:
+    """Numero esatto di pacchetti: salta da un'intestazione all'altra senza decodificare (pcap classico: ~2 s per 2 milioni); 0 se il formato non lo permette (pcapng)."""
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key in _count_cache:
+        return _count_cache[key]
+    n = 0
+    with path.open("rb", buffering=1 << 20) as f:
+        magic = f.read(4)
+        if magic in PCAP_MAGIC:
+            endian = PCAP_MAGIC[magic][0]
+            f.seek(24)
+            while True:
+                head = f.read(16)
+                if len(head) < 16:
+                    break
+                incl = struct.unpack(endian + "IIII", head)[2]
+                if incl > 0x4000000:
+                    n = 0
+                    break
+                f.seek(incl, 1)
+                n += 1
+    _count_cache.clear()
+    _count_cache[key] = n
+    return n
+
+
+def chunk_starts(path, parts: int):
+    """Pcap classico: [(offset del record, numero del primo pacchetto, pacchetti del blocco)] per dividere il file in `parts` blocchi; None se non è un pcap classico."""
+    with path.open("rb", buffering=1 << 20) as f:
+        magic = f.read(4)
+        if magic not in PCAP_MAGIC:
+            return None
+        endian = PCAP_MAGIC[magic][0]
+        f.seek(24)
+        offsets, pos = [], 24
+        while True:
+            head = f.read(16)
+            if len(head) < 16:
+                break
+            incl = struct.unpack(endian + "IIII", head)[2]
+            if incl > MAX_CAPLEN:
+                return None
+            offsets.append(pos)
+            f.seek(incl, 1)
+            pos += 16 + incl
+    total = len(offsets)
+    if total < parts * 2:
+        return None
+    step = -(-total // parts)
+    return [(offsets[i], i + 1, min(step, total - i)) for i in range(0, total, step)]
+
+
+def records_range(path, offset: int, count: int):
+    """Come records(), ma solo `count` pacchetti a partire dal record che inizia a `offset` (pcap classico)."""
+    with path.open("rb", buffering=1 << 20) as f:
+        magic = f.read(4)
+        endian, unit = PCAP_MAGIC[magic]
+        f.seek(20)
+        linktype = struct.unpack(endian + "I", f.read(4))[0] & 0xFFFF
+        record = struct.Struct(endian + "IIII")
+        f.seek(offset)
+        for _ in range(count):
+            head = f.read(16)
+            if len(head) < 16:
+                return
+            sec, frac, caplen, length = record.unpack(head)
+            data = f.read(caplen)
+            yield sec + frac * unit, length, offset + 16, linktype, data
+            offset += 16 + caplen
+
+
 def records(f):
     magic = f.read(4)
     if magic in PCAP_MAGIC:

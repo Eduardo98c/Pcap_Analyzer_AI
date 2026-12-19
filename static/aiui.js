@@ -532,7 +532,7 @@ function sendDialog({title, note, warnings = [], texts = [], subs = [], actions,
           el("small", {textContent: w.contesto || ""}),
           onHide ? btn("Nascondi sempre e annulla", () => onHide(w.valore)) : "")))
     : el("p", {className: "pronto", textContent: "✔ Nessun dato riconoscibile rimasto in chiaro."});
-  const dlg = el("div", {className: "sendgate"}, el("div", {className: "gate-box"},
+  const dlg = el("dialog", {className: "sendgate"}, el("div", {className: "gate-box"},
     el("h3", {textContent: title}), note ? el("p", {className: "note", textContent: note}) : "", warn,
     el("b", {textContent: "Testo che uscirebbe dal PC (già anonimizzato)"}),
     legendEl(subs, warnings),
@@ -542,7 +542,9 @@ function sendDialog({title, note, warnings = [], texts = [], subs = [], actions,
     subs.length ? el("details", {className: "sec"}, el("summary", {textContent: `Cosa è stato sostituito (${subs.length}) — valori veri visibili solo qui`}),
       ...subs.map(x => el("div", {className: "pre", textContent: `${x.categoria}: ${x.vero}  →  ${x.falso}`}))) : "",
     el("div", {className: "gate-actions"}, ...actions)));
+  dlg.addEventListener("cancel", ev => ev.preventDefault());  // Esc non deve chiudere senza una decisione
   document.body.append(dlg);
+  dlg.showModal();  // finestra modale: sta sopra anche ai pannelli già aperti (payload, pacchetto…), che con un semplice div la coprivano
   return dlg;
 }
 

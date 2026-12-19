@@ -300,17 +300,33 @@ def notices(db):
 
 
 def weird(db):
-    rows = db.execute(f"SELECT name, count(*), min(ts), max(ts), {uids_of(db, 'zeek_weird')} "
-                      "FROM zeek_weird GROUP BY name ORDER BY 2 DESC").fetchall()
-    for name, count, first, last, uids in rows:
-        f = finding("bassa", "Anomalie di protocollo", f"{name}: {count}",
-                    "Comportamento inatteso segnalato da Zeek; spesso dovuto a catture parziali o stack non standard.",
-                    "Controlla se si concentra su pochi host.", (None, None, count, first, last, uids), "zeek_weird")
-        f["search"] = name
-        yield f
+    """Un problema per tipo di anomalia di Zeek; nei Problemi sono raggruppati sotto «Anomalia di protocollo» (a tendina)."""
+    for name, count, first, last, uids in db.execute(f"SELECT name, count(*), min(ts), max(ts), {uids_of(db, 'zeek_weird')} "
+                                                      "FROM zeek_weird GROUP BY name ORDER BY 2 DESC LIMIT 100").fetchall():
+        yield finding("bassa", "Anomalie di protocollo", f"Anomalia di protocollo: {name} ×{count}",
+                      f"Zeek ha segnalato «{name}» {count} volte: comportamento inatteso (spesso catture parziali o stack non standard, raramente attacchi).",
+                      "Apri «Log Zeek → weird» e controlla se si concentra su pochi host; ignorala se la cattura è parziale.",
+                      (None, None, count, first, last, uids or []), "zeek_weird")
 
 
-RULES = [("zeek_conn", scans), ("zeek_conn", unlisted_inbound), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
+def icmp_sweep_zeek(db):
+    """Come icmp_sweep, ma dai log di Zeek: serve quando l'indice dei pacchetti manca o è di una versione vecchia."""
+    try:
+        if "icmp_type" in {r[0] for r in db.execute("DESCRIBE pk.packets").fetchall()}:
+            return  # ci pensa la regola sui pacchetti
+    except Exception:
+        pass
+    for src, n, tries, a, b, uids in db.execute(
+            f"SELECT {SRC}, count(DISTINCT {DST}), count(*), min(ts), max(ts), list(uid)[1:5] FROM zeek_conn WHERE proto = 'icmp' "
+            f"AND NOT regexp_matches({DST}, '" + BROADCAST + f"') GROUP BY 1 HAVING count(DISTINCT {DST}) >= 200 ORDER BY 2 DESC LIMIT 20").fetchall():
+        yield finding("alta" if n >= 1000 else "media", "Ricognizione", f"Ping verso {n} indirizzi diversi da {src}",
+                      f"{src} ha aperto {tries} flussi ICMP verso {n} destinatari distinti: è lo schema di una scansione di rete (ping sweep), "
+                      "oppure di traffico generato con indirizzi casuali.",
+                      "Verifica se l'host è uno strumento di monitoraggio autorizzato; altrimenti isolalo e controllalo.",
+                      (src, None, tries, a, b, uids), "zeek_conn")
+
+
+RULES = [("zeek_conn", scans), ("zeek_conn", icmp_sweep_zeek), ("zeek_conn", unlisted_inbound), ("zeek_conn", telnet), ("zeek_conn", ot_exposed),
          ("zeek_conn", large_upload), ("zeek_conn", beaconing), ("zeek_ssh", ssh_bruteforce),
          ("zeek_ftp", ftp_bruteforce), ("zeek_ftp", ftp_clear), ("zeek_http", http_clear), ("zeek_http", http_enumeration),
          ("zeek_modbus", modbus_write), ("zeek_modbus", modbus_errors), ("zeek_dnp3", dnp3_control),
@@ -380,6 +396,24 @@ def icmp_flood(db):
                        "Moltissime richieste ping in poco tempo verso lo stesso host.",
                        "Verifica carico e disponibilità del bersaglio e limita ICMP sul perimetro.",
                        (src, dst, n, a, b, []), ip=src, peer=dst, proto="icmp")
+
+
+def icmp_sweep(db):
+    """Ping a moltissimi destinatari diversi (ricognizione di rete) o echo da moltissime sorgenti diverse verso un solo host
+    (di solito sorgenti falsificate). Soglia: almeno 200 indirizzi distinti."""
+    q = (f"SELECT {{a}}, count(DISTINCT {{b}}) n, count(*) pk, min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 "
+         "AND NOT regexp_matches(dst_ip, '" + BROADCAST + "') GROUP BY 1 HAVING count(DISTINCT {b}) >= 200 ORDER BY 2 DESC LIMIT 20")
+    for src, n, pk, a, b in db.execute(q.format(a="src_ip", b="dst_ip")).fetchall():
+        yield pfinding("alta" if n >= 1000 else "media", "Ricognizione", f"Ping verso {n} indirizzi diversi da {src}",
+                       f"{src} ha inviato {pk} richieste echo ICMP a {n} destinatari distinti: è lo schema di una scansione di rete (ping sweep), "
+                       "oppure di traffico generato con indirizzi casuali.",
+                       "Verifica se l'host è uno strumento di monitoraggio autorizzato; altrimenti isolalo e controllalo.",
+                       (src, None, pk, a, b, []), ip=src, proto="icmp")
+    for dst, n, pk, a, b in db.execute(q.format(a="dst_ip", b="src_ip")).fetchall():
+        yield pfinding("media", "Denial of service", f"Echo ICMP da {n} sorgenti diverse verso {dst}",
+                       f"{dst} riceve {pk} richieste echo da {n} indirizzi sorgente distinti: tipico di un flood con sorgenti falsificate (spoofing).",
+                       "Verifica sul router il filtro anti-spoofing (BCP 38) e limita ICMP verso questo host.",
+                       (None, dst, pk, a, b, []), ip=dst, proto="icmp")
 
 
 def icmp_large(db):
@@ -499,15 +533,17 @@ def web_attacks(db):
     if not db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'webhits'").fetchone()[0]:
         return
     import webattacks
-    for src, dst, port, kind, n, a, b, sample, frames in db.execute(
-            "SELECT src_ip, dst_ip, dst_port, kind, count(*), min(ts), max(ts), any_value(sample), list(frame)[1:5] "
-            "FROM pk.webhits GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC, 1, 2, 3, 4 LIMIT 200").fetchall():
+    # un problema per ogni sorgente, bersaglio, porta e tipo: nei Problemi sono raggruppati per tipo in una tendina
+    for src, dst, port, kind, n, a, b, sample in db.execute(
+            "SELECT src_ip, dst_ip, dst_port, kind, count(*), min(ts), max(ts), any_value(sample) FROM pk.webhits GROUP BY 1, 2, 3, 4 "
+            "ORDER BY 5 DESC, 1, 2, 3, 4 LIMIT 400").fetchall():
         name, base, what = webattacks.KIND[kind]
-        level = ASCENDING.index(base) + (1 if n >= 20 else 0)
+        level = ASCENDING.index(base) + (1 if n >= 40 else 0)
         exfil = kind == "cookieexfil"
         who = (f"{src} (probabile vittima: il suo browser ha eseguito uno script) invia dati a {dst}:{port} (probabile server dell'attaccante)"
                if exfil else f"{src} invia a {dst}:{port}")
-        f = pfinding(ASCENDING[min(level, 2)], "Attacchi web", f"{name}: {n} richieste da {src} verso {dst}:{port}",
+        title = f"{name}: {n} richieste da {src} verso {dst}:{port}"
+        f = pfinding(ASCENDING[min(level, 2)], "Attacchi web", title,
                        f"{who}: {what}. " + ("Un cookie che esce così indica che lo script iniettato è già girato; verifica se il cookie è stato poi riusato per accedere. "
                        if exfil else "Il rilevamento indica un tentativo, non che sia riuscito: controlla la risposta del server "
                        "(codice HTTP, contenuto riflesso) e i log dell'applicazione. ") + f"Esempio: «{sample}»",
@@ -518,8 +554,65 @@ def web_attacks(db):
         yield f
 
 
-PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_large, arp_spoof, arp_multi_ip, arp_scan, syn_flood, syn_only,
-                land_attack, odd_flags]
+def _has_l3(db) -> bool:
+    """Le regole su TTL e ICMP leggono la tabella l3 della modalità a livelli (nell'indice completo il TTL non c'è)."""
+    try:
+        cols = {r[0] for r in db.execute("DESCRIBE pk.l3").fetchall()}
+        return {"ttl", "icmp_type", "src_ip"} <= cols
+    except Exception:
+        return False
+
+
+def ttl_anomaly(db):
+    """TTL che tradiscono traceroute, sorgenti falsificate o più dispositivi dietro lo stesso IP (solo con il livello 3)."""
+    if not _has_l3(db):
+        return
+    low = db.execute("SELECT l.src_ip, count(*), count(DISTINCT l.ttl), min(b.ts), max(b.ts) FROM pk.l3 l JOIN pk.base b USING (frame) "
+                     "WHERE l.ttl BETWEEN 1 AND 8 AND l.src_ip IS NOT NULL GROUP BY 1 HAVING count(*) >= 10 AND count(DISTINCT l.ttl) >= 3 ORDER BY 2 DESC LIMIT 30").fetchall()
+    for src, n, kinds, a, b in low:
+        yield pfinding("media", "Ricognizione", f"TTL molto bassi da {src}: {n} pacchetti con {kinds} valori diversi",
+                       "Pacchetti con TTL 1, 2, 3… in sequenza sono lo schema di un traceroute: chi lo fa sta mappando i router tra sé e il bersaglio.",
+                       "Verifica se l'host è uno strumento di diagnostica autorizzato; altrimenti è ricognizione della rete.",
+                       (src, None, n, a, b, []), ip=src)
+    mixed = db.execute("""
+        WITH t AS (SELECT l.src_ip, l.ttl, count(*) c, min(b.ts) a, max(b.ts) z FROM pk.l3 l JOIN pk.base b USING (frame)
+                   WHERE l.ttl > 8 AND l.src_ip IS NOT NULL GROUP BY 1, 2)
+        SELECT src_ip, count(*) kinds, max(ttl) - min(ttl) spread, sum(c) total, arg_max(ttl, c) main, arg_min(ttl, c) rare, min(c) rare_n, min(a), max(z)
+        FROM t GROUP BY 1 HAVING count(*) >= 2 AND max(ttl) - min(ttl) > 20 ORDER BY sum(c) DESC LIMIT 30""").fetchall()
+    for src, kinds, spread, total, main, rare, rare_n, a, b in mixed:  # nei Problemi sono raggruppati sotto «TTL incoerenti» (tendina)
+        yield pfinding("bassa", "Anomalie", f"TTL incoerenti da {src}: TTL {main} e {rare}",
+                       f"{src} manda pacchetti con TTL molto diversi ({main} per lo più, {rare} {rare_n} volte): un secondo dispositivo o sistema operativo dietro lo stesso indirizzo, "
+                       "una sorgente falsificata o un percorso diverso. Spesso è innocuo (es. risposte generate dal router con TTL 255).",
+                       "Guarda i pacchetti con il TTL raro e verifica se l'indirizzo è usato da più apparati.",
+                       (src, None, total, a, b, []), ip=src)
+
+
+def icmp_unusual(db):
+    """ICMP che non dovrebbe comparire in una rete in ordine: redirect, timestamp, maschera, e molti «irraggiungibile» (segno di scansione)."""
+    if not _has_l3(db):
+        return
+    names = {5: "redirect", 13: "richiesta timestamp", 14: "risposta timestamp", 17: "richiesta maschera di rete", 18: "risposta maschera di rete", 4: "source quench"}
+    for src, t, n, hosts, dst, a, b in db.execute(
+            "SELECT l.src_ip, l.icmp_type, count(*), 1, l.dst_ip, min(b.ts), max(b.ts) FROM pk.l3 l JOIN pk.base b USING (frame) "
+            "WHERE l.transport = 'icmp' AND l.icmp_type IN (4, 5, 13, 14, 17, 18) GROUP BY 1, 2, 5 ORDER BY 3 DESC LIMIT 300").fetchall():
+        red = t == 5
+        yield pfinding("alta" if red else "bassa", "Anomalie" if not red else "Ricognizione",
+                       f"ICMP {names[t]} da {src} verso {hosts} host: {n}" if hosts > 1 else f"ICMP {names[t]} da {src} verso {dst}: {n}",
+                       ("Un redirect ICMP chiede a un host di cambiare router: è una tecnica di man-in-the-middle." if red else
+                        "Messaggio ICMP raro, usato per ricognizione (orologio, maschera di rete) o ormai obsoleto."),
+                       "Verifica se la sorgente è un router legittimo e se l'host ha poi cambiato percorso." if red else "Controlla se la sorgente è uno strumento di scansione.",
+                       (src, dst if hosts == 1 else None, n, a, b, []), ip=src, peer=dst if hosts == 1 else None, proto="icmp")
+    for src, n, hosts, a, b in db.execute(
+            "SELECT l.src_ip, count(*), count(DISTINCT l.dst_ip), min(b.ts), max(b.ts) FROM pk.l3 l JOIN pk.base b USING (frame) "
+            "WHERE l.transport = 'icmp' AND l.icmp_type = 3 AND l.src_ip IS NOT NULL GROUP BY 1 HAVING count(*) >= 100 ORDER BY 2 DESC LIMIT 20").fetchall():
+        yield pfinding("media" if n < 1000 else "alta", "Ricognizione", f"{n} messaggi «destinazione irraggiungibile» da {src}",
+                       f"{src} risponde molte volte con ICMP «irraggiungibile» a {hosts} host: tipico di chi riceve scansioni UDP/di porte su servizi chiusi, o di una destinazione sparita.",
+                       "Cerca chi ha mandato i pacchetti originali (Pacchetti → ICMP tipo 3) e se sono scansioni.",
+                       (src, None, n, a, b, []), ip=src, proto="icmp")
+
+
+PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_sweep, icmp_large, arp_spoof, arp_multi_ip, arp_scan, syn_flood, syn_only,
+                land_attack, odd_flags, ttl_anomaly, icmp_unusual]
 
 
 def stable_key(f) -> str:
@@ -684,7 +777,10 @@ def detect(db, packets_path=None) -> dict:
                 has_wifi = db.execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = 'pk' AND table_name = 'wifi'").fetchone()[0]
                 for rule in PACKET_RULES + (WIFI_RULES if has_wifi else []):
                     try:
-                        items += list(rule(db))
+                        found = list(rule(db))
+                        for f in found:
+                            f.setdefault("rule", rule.__name__)
+                        items += found
                     except Exception as exc:
                         skipped.append(f"{rule.__name__}: {str(exc).splitlines()[0]}")
         except Exception as exc:

@@ -1008,7 +1008,7 @@ class Tests(unittest.TestCase):
         db.execute("INSERT INTO zeek_weird VALUES (1, 'dns_unmatched_msg'), (2, 'dns_unmatched_msg')")
         db.execute("CREATE TABLE zeek_notice (ts DOUBLE, note VARCHAR, msg VARCHAR)")
         db.execute("INSERT INTO zeek_notice VALUES (1, 'Scan::Port_Scan', 'x')")
-        self.assertEqual([f["title"] for f in findings.weird(db)], ["dns_unmatched_msg: 2"])
+        self.assertEqual([f["title"] for f in findings.weird(db)], ["Anomalia di protocollo: dns_unmatched_msg ×2"])
         self.assertEqual(len(list(findings.notices(db))), 1)
 
     def test_charts_with_bytes(self):

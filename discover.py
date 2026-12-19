@@ -146,6 +146,9 @@ def tls_candidates(db, names: set, done: set, cands: dict) -> None:
 def l2_candidates(db, limit: int) -> list[dict]:
     """Catture senza IP (Wi-Fi/Ethernet puro): le coppie di MAC che parlano di più."""
     try:
+        # solo catture davvero senza IP: con traffico IP la coppia di MAC più rumorosa è quasi sempre il gateway, non un sospetto
+        if db.execute("SELECT count(*) FROM (SELECT 1 FROM pk.packets WHERE src_ip IS NOT NULL LIMIT 1)").fetchone()[0]:
+            return []
         rows = db.execute("SELECT eth_src, eth_dst, count(*) n, min(ts), max(ts) FROM pk.packets WHERE eth_src IS NOT NULL AND eth_dst IS NOT NULL "
                           "AND eth_dst NOT LIKE 'ff:ff:%' AND eth_dst NOT LIKE '01:%' AND eth_dst NOT LIKE '33:33:%' GROUP BY 1, 2 ORDER BY n DESC LIMIT ?", [limit]).fetchall()
     except Exception:

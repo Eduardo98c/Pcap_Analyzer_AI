@@ -1,4 +1,5 @@
 """Web app locale. Avvio: python app.py  ->  http://127.0.0.1:8000"""
+import sys
 import contextlib
 import hashlib
 import ipaddress
@@ -34,6 +35,12 @@ import findings
 import groups
 import quick
 import payloads
+import layers
+import layers_api
+import behaviors_api
+
+if __name__ == "__main__":  # avviato con «python app.py»: i router fanno «import app», che senza questa riga creerebbe una SECONDA copia del modulo
+    sys.modules.setdefault("app", sys.modules["__main__"])  # con un proprio elenco di analisi, fermo a quelle presenti all'avvio («Analisi non trovata»)
 import reader
 import report
 import settings
@@ -47,6 +54,8 @@ PAGE = 100
 FLOW_LIMIT = 5000
 
 app = FastAPI(title="Pcap_Analyzer_AI")
+app.include_router(layers_api.router)
+app.include_router(behaviors_api.router)
 
 
 @app.exception_handler(Exception)
@@ -56,6 +65,17 @@ async def unexpected_error(request: Request, exc: Exception):
     traceback.print_exception(exc)
     return JSONResponse({"detail": f"Errore interno ({type(exc).__name__}): {str(exc)[:300]}"}, status_code=500)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+
+@app.middleware("http")
+async def slow_log(request: Request, call_next):
+    """Scrive sul terminale le richieste lente (> 3 s): aiuta a capire cosa rallenta con catture molto grandi."""
+    start = time.perf_counter()
+    response = await call_next(request)
+    took = time.perf_counter() - start
+    if took > 3 and request.url.path.startswith("/api/"):
+        print(f"[lento] {took:.1f}s {request.method} {request.url.path}", flush=True)
+    return response
 jobs: dict[str, dict] = {}
 lock = threading.Lock()
 db_lock = threading.RLock()  # ATTACH di "pk" vale per tutta l'istanza DuckDB: va fatto da un solo thread alla volta
@@ -79,6 +99,14 @@ def load_jobs() -> None:
         if job.get("status") == "in corso":
             job.update(status="errore", warnings=["Analisi interrotta: ricarica il file"])
         jobs[meta.parent.name] = job
+        if job.get("mode") == "livelli":  # i livelli e gli strumenti non persistenti non sopravvivono al riavvio
+            try:
+                layers.cleanup(meta.parent / job.get("sha256", "-")[:16])
+                job["index"] = "pronto" if layers.loaded(meta.parent / job.get("sha256", "-")[:16]) else "non caricato"
+                if "zeek" not in layers.read_state(meta.parent / job.get("sha256", "-")[:16])["tools"]:
+                    job.update(zeek="non eseguito", zeek_tables={})
+            except Exception:
+                pass
 
 
 def run_job(job_id: str, digest: str) -> None:
@@ -97,8 +125,9 @@ def run_job(job_id: str, digest: str) -> None:
 def database(job_id: str, name: str) -> duckdb.DuckDBPyConnection:
     folder = job_dir(job_id)
     path = folder / jobs[job_id].get("sha256", "-")[:16] / f"{name}.duckdb"
-    if jobs[job_id].get("index" if name == "packets" else "zeek") != "pronto" or not path.exists():
-        raise HTTPException(409, "Dati non ancora disponibili")
+    layered = jobs[job_id].get("mode") == "livelli" and (name == "zeek" or bool(layers.loaded(path.parent)))
+    if (jobs[job_id].get("index" if name == "packets" else "zeek") != "pronto" and not layered) or not path.exists():
+        raise HTTPException(409, "Dati non ancora disponibili" if jobs[job_id].get("mode") != "livelli" else "Dati non caricati: apri «Livelli» e carica il livello o applica lo strumento richiesto")
     return duckdb.connect(str(path), read_only=True)
 
 
@@ -108,7 +137,7 @@ def rows(cursor) -> list[dict]:
 
 
 @app.post("/api/jobs")
-async def create_job(request: Request, name: str = "capture.pcap"):
+async def create_job(request: Request, name: str = "capture.pcap", mode: str = "completa"):
     # L'header personalizzato impedisce ad altri siti di inviare file a localhost.
     if request.headers.get("x-pcap-analyzer") != "1":
         raise HTTPException(403, "Richiesta non valida")
@@ -117,10 +146,20 @@ async def create_job(request: Request, name: str = "capture.pcap"):
     folder.mkdir(parents=True)
     digest = hashlib.sha256()
     try:
-        with (folder / "capture.pcap").open("wb") as out:
+        # blocchi grandi: scrivere e calcolare l'hash a pezzi da 64 KB, uno per volta nel threadpool, rallentava molto i file grandi
+        with (folder / "capture.pcap").open("wb", buffering=0) as out:
+            def flush(data: bytes):
+                digest.update(data)
+                out.write(data)
+            pending, size = [], 0
             async for chunk in request.stream():
-                digest.update(chunk)
-                await run_in_threadpool(out.write, chunk)
+                pending.append(chunk)
+                size += len(chunk)
+                if size >= 16_000_000:
+                    await run_in_threadpool(flush, b"".join(pending))
+                    pending, size = [], 0
+            if pending:
+                await run_in_threadpool(flush, b"".join(pending))
         with (folder / "capture.pcap").open("rb") as f:
             if f.read(4) not in (*reader.PCAP_MAGIC, b"\n\r\r\n"):
                 raise HTTPException(400, "Il file non è un pcap o pcapng")
@@ -129,8 +168,49 @@ async def create_job(request: Request, name: str = "capture.pcap"):
         raise
     jobs[job_id] = {"id": job_id, "name": name[:200], "status": "in corso",
                     "size": (folder / "capture.pcap").stat().st_size}
+    if mode == "livelli":  # nessuna analisi automatica: si carica ciò che serve da Livelli
+        work = folder / digest.hexdigest()[:16]
+        layers.ensure_stub(work)
+        jobs[job_id].update(mode="livelli", status="completato", sha256=digest.hexdigest(), index="non caricato", zeek="non eseguito", zeek_tables={}, packets=0)
+        save(job_id)
+        return jobs[job_id]
     save(job_id)
     threading.Thread(target=run_job, args=(job_id, digest.hexdigest()), daemon=True).start()
+    return jobs[job_id]
+
+
+@app.post("/api/jobs/{job_id}/mode")
+def change_mode(job_id: str, body: dict, request: Request):
+    """Passa un'analisi già creata da «completa» a «a livelli» o viceversa, riusando il pcap già salvato (niente nuovo invio).
+    I dati derivati (indice, Zeek, livelli) si scartano e si rifanno; restano pcap, valutazioni, fascicolo e regole dei pattern."""
+    require_header(request)
+    folder = job_dir(job_id)
+    job = jobs[job_id]
+    new = "livelli" if body.get("mode") == "livelli" else "completa"
+    if (job.get("mode") or "completa") == new:
+        return job
+    if job["status"] == "in corso" or layers.running.get(job_id, {}).get("status") == "in corso":
+        raise HTTPException(409, "Operazione in corso su questa analisi: attendi la fine")
+    digest = job.get("sha256")
+    if not digest:
+        with (folder / "capture.pcap").open("rb") as f:
+            h = hashlib.sha256()
+            while block := f.read(16_000_000):
+                h.update(block)
+        digest = h.hexdigest()
+    shutil.rmtree(folder / digest[:16], ignore_errors=True)
+    cache.pop(job_id, None)
+    for key in [k for k in memo if len(k) > 1 and k[1] == job_id]:
+        del memo[key]
+    layers.running.pop(job_id, None)
+    for k in ("warnings", "total_s", "zeek_s", "zeek_info", "index_s", "index_info", "progress", "layers_rev", "wifi"):
+        job.pop(k, None)
+    if new == "livelli":
+        layers.ensure_stub(folder / digest[:16])
+        save(job_id, mode="livelli", status="completato", sha256=digest, index="non caricato", zeek="non eseguito", zeek_tables={}, packets=0)
+    else:
+        save(job_id, mode="completa", status="in corso", sha256=digest, index="in attesa", zeek="in attesa", zeek_tables={}, packets=0)
+        threading.Thread(target=run_job, args=(job_id, digest), daemon=True).start()
     return jobs[job_id]
 
 
@@ -142,6 +222,14 @@ def list_jobs():
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     job_dir(job_id)
+    job = jobs[job_id]
+    if job.get("mode") == "livelli" and job.get("sha256"):  # l'indice «pronto» dipende da ciò che è davvero caricato, non da un valore rimasto indietro
+        work = job_dir(job_id) / job["sha256"][:16]
+        job["index"] = "pronto" if layers.loaded(work) else "non caricato"
+        real = layers.zeek_real(work)  # lo stesso vale per Zeek: conta il contenuto di zeek.duckdb, non lo stato scritto in job.json
+        if real is not None and job.get("zeek") not in ("in corso", "errore"):
+            job["zeek"] = "pronto" if real else "non eseguito"
+            job["zeek_tables"] = real
     return jobs[job_id]
 
 
@@ -223,10 +311,63 @@ def logs(job_id: str, table: str, q: str = "", page: int = 0, sort: str = "", de
         return {"columns": cols, "rows": data, "total": total, "page_size": PAGE}
 
 
+# Servizi noti per porta: il filtro «servizio» dei pacchetti (non è un'analisi del contenuto: una porta dice cosa ci si aspetta, non cosa c'è dentro)
+SERVICES = {"http": (80, 8080, 8000, 8008, 8888, 3128), "https": (443, 8443), "dns": (53, 5353), "ssh": (22,), "telnet": (23,), "ftp": (21, 20), "smtp": (25, 465, 587),
+            "pop3": (110, 995), "imap": (143, 993), "smb": (445, 139), "rdp": (3389,), "ntp": (123,), "snmp": (161, 162), "dhcp": (67, 68), "tftp": (69,), "ldap": (389, 636),
+            "syslog": (514,), "sip": (5060, 5061), "ipsec/ike": (500, 4500), "mqtt": (1883, 8883), "modbus": (502,), "s7comm": (102,), "dnp3": (20000,),
+            "enip": (44818, 2222), "bacnet": (47808,), "opcua": (4840,)}
+
+
+# Protocolli riconosciuti dal CONTENUTO del payload (livello 7), senza Zeek: schema sulle prime byte stampabili del pacchetto
+CONTENT = {"http": r"^(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT|TRACE) \S+ HTTP/|^HTTP/[0-9.]+ [0-9]{3}",
+           "ssh": r"^SSH-[0-9.]+-", "ftp": r"^(220[ -]|USER |PASS |PASV|RETR |STOR |230 |331 |530 )", "smtp": r"^(EHLO |HELO |MAIL FROM:|RCPT TO:|DATA\r?$|250[ -]|220 .*(SMTP|ESMTP))",
+           "smb": r"^.SMB", "telnet-testo": r"^(login:|Password:|Username:)", "sip": r"^(INVITE|REGISTER|OPTIONS|SIP/2.0) ", "pop3/imap": r"^(\+OK|\* OK|A[0-9]+ (LOGIN|OK)|USER |PASS )"}
+
+
+@app.get("/api/services")
+def services_list():
+    return {"services": list(SERVICES), "extra": ["con payload (livello 7)"], "content": list(CONTENT)}
+
+
+@app.get("/api/jobs/{job_id}/services-found")
+def services_found(job_id: str):
+    """Protocolli presenti nella cattura, in due elenchi separati: «scan» (porte + contenuto del livello 7, senza Zeek) e «zeek» (campo service di conn.log; None se Zeek non c'è)."""
+    scan: list[dict] = []
+    try:
+        with database(job_id, "packets") as db:
+            have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+            if "src_port" in have:
+                sel = ", ".join(f"count(*) FILTER (WHERE src_port IN ({','.join(str(int(p)) for p in (v if isinstance(v, tuple) else (v,)))}) "
+                                f"OR dst_port IN ({','.join(str(int(p)) for p in (v if isinstance(v, tuple) else (v,)))}))" for v in SERVICES.values())
+                counts = db.execute(f"SELECT {sel} FROM packets").fetchone()
+                scan += [{"value": k, "label": f"{k} (porta)", "n": n} for k, n in zip(SERVICES, counts) if n]
+            if db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'l7'").fetchone()[0]:
+                for name, rx in CONTENT.items():
+                    n = db.execute("SELECT count(*) FROM l7 WHERE payload_len > 0 AND regexp_matches(payload_head, ?)", [rx]).fetchone()[0]
+                    if n:
+                        scan.append({"value": "payload:" + name, "label": f"{name} (contenuto)", "n": n})
+                scan.append({"value": "payload", "label": "con payload", "n": db.execute("SELECT count(*) FROM l7 WHERE payload_len > 0").fetchone()[0]})
+    except HTTPException:
+        pass
+    zeek = None
+    try:
+        with database(job_id, "zeek") as db:
+            cols = conn_columns(db)
+            if cols and "service" in cols:
+                found: dict[str, int] = {}
+                for value, n in db.execute("SELECT service, count(*) FROM zeek_conn WHERE service IS NOT NULL AND service <> '' GROUP BY 1").fetchall():
+                    for part in str(value).split(","):
+                        found[part] = found.get(part, 0) + n
+                zeek = [{"value": k, "label": k, "n": n} for k, n in sorted(found.items(), key=lambda kv: -kv[1])]
+    except HTTPException:
+        zeek = None
+    return {"scan": scan, "zeek": zeek}
+
+
 @app.get("/api/jobs/{job_id}/packets")
 def packets(job_id: str, ip: str = "", port: int | None = None, peer: str = "",
             sport: int | None = None, proto: str = "", start: float | None = None,
-            end: float | None = None, mac: str = "", mac_peer: str = "", page: int = 0):
+            end: float | None = None, mac: str = "", mac_peer: str = "", page: int = 0, service: str = "", zeek_service: str = ""):
     """Con ip+peer filtra una conversazione nei due sensi; altrimenti filtri liberi."""
     try:
         ip, peer = (str(ipaddress.ip_address(v)) if v else "" for v in (ip.strip(), peer.strip()))
@@ -258,21 +399,96 @@ def packets(job_id: str, ip: str = "", port: int | None = None, peer: str = "",
         else:
             cond.append("(eth_src = ? OR eth_dst = ?)")
             params += [mac or mac_peer] * 2
+    if service:
+        if service == "payload":
+            cond.append("frame IN (SELECT frame FROM l7 WHERE payload_len > 0)")
+        elif service.startswith("payload:") and service[8:] in CONTENT:
+            cond.append("frame IN (SELECT frame FROM l7 WHERE payload_len > 0 AND regexp_matches(payload_head, ?))")
+            params.append(CONTENT[service[8:]])
+        elif service in SERVICES:
+            ports = tuple(SERVICES[service]) if isinstance(SERVICES[service], tuple) else (SERVICES[service],)
+            marks = ",".join("?" * len(ports))
+            cond.append(f"(src_port IN ({marks}) OR dst_port IN ({marks}))")
+            params += list(ports) * 2
+        else:
+            raise HTTPException(400, "Servizio sconosciuto")
+    if zeek_service:  # pacchetti delle connessioni che Zeek ha classificato con quel servizio (richiede Zeek)
+        with database(job_id, "zeek") as zdb:
+            zc = conn_columns(zdb)
+            if not zc or "service" not in zc:
+                raise HTTPException(409, "Zeek non ha prodotto il registro delle connessioni")
+            tuples = zdb.execute('SELECT DISTINCT "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p" FROM zeek_conn '
+                                 "WHERE list_contains(string_split(service, ','), ?) LIMIT 3000", [zeek_service]).fetchall()
+        vals = []
+        for a, ap, b, bp in tuples:  # dati non fidati: si validano prima di scriverli nella query
+            try:
+                vals.append(f"('{ipaddress.ip_address(a)}', {int(ap)}, '{ipaddress.ip_address(b)}', {int(bp)})")
+            except (ValueError, TypeError):
+                continue
+        if not vals:
+            cond.append("1 = 0")
+        else:
+            lst = ", ".join(vals)
+            cond.append(f"((src_ip, src_port, dst_ip, dst_port) IN (VALUES {lst}) OR (dst_ip, dst_port, src_ip, src_port) IN (VALUES {lst}))")
+    if proto in layers.NO_L4:  # senza livello 4 i pacchetti TCP/UDP si chiamano ip/6, ip/17: il filtro «tcp» li trova comunque
+        cond.append("transport IN (?, ?)")
+        params += [proto, layers.NO_L4[proto]]
+        proto = None
     for clause, value in (("transport = ?", proto), ("ts >= ?", start), ("ts <= ?", end)):
         if value not in (None, ""):
             cond.append(clause)
             params.append(value)
     where = "WHERE " + " AND ".join(cond) if cond else ""
     with database(job_id, "packets") as db:
-        has_eth = "eth_src" in {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        has_eth = "eth_src" in have
         if (mac or mac_peer) and not has_eth:
             raise HTTPException(409, "Indice creato da una versione precedente: ricarica il PCAP")
+        if service.startswith("payload") and not db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'l7'").fetchone()[0]:
+            raise HTTPException(409, "Il filtro «con payload» usa il livello 7: caricalo da «Livelli»")
+        if service and not service.startswith("payload") and "src_port" not in have:
+            raise HTTPException(409, "Il filtro per servizio usa le porte (livello 4 o 7)")
         total = db.execute(f"SELECT count(*) FROM packets {where}", params).fetchone()[0]
         data = rows(db.execute(
             "SELECT frame, ts, length, src_ip, src_port, dst_ip, dst_port, transport, tcp_flags, icmp_type, arp_op"
-            + (", eth_src, eth_dst " if has_eth else " ") +
+            + (", eth_src, eth_dst" if has_eth else "") + ", file_offset, caplen, linktype " +
             f"FROM packets {where} ORDER BY frame LIMIT {PAGE} OFFSET ?", params + [max(page, 0) * PAGE]))
-    return {"rows": data, "total": total, "page_size": PAGE, "limit": FLOW_LIMIT}
+        layered = jobs[job_id].get("mode") == "livelli"
+        if layered:  # a livelli il TTL è un dato del livello 3: senza L3 caricato la colonna resta vuota
+            ttls = {}
+            if db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'l3'").fetchone()[0] and data:
+                ttls = dict(db.execute("SELECT frame, ttl FROM l3 WHERE frame BETWEEN ? AND ?", [data[0]["frame"], data[-1]["frame"]]).fetchall())
+            for p in data:
+                p["ttl"] = ttls.get(p["frame"])
+    with database(job_id, "packets") as db3:  # protocollo di livello 7 delle righe della pagina: dal contenuto (se L7 caricato), altrimenti dalla porta
+        heads = {}
+        if data and db3.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'l7'").fetchone()[0]:
+            marks = ",".join("?" * len(data))
+            heads = dict(db3.execute(f"SELECT frame, payload_head FROM l7 WHERE payload_len > 0 AND frame IN ({marks})", [p["frame"] for p in data]).fetchall())
+    for p in data:
+        label = ""
+        head = heads.get(p["frame"])
+        if head:
+            label = next((n for n, rx in CONTENT.items() if re.search(rx, head)), "")
+        if not label and p.get("src_port") is not None:
+            label = next((f"{n}?" for n, v in SERVICES.items() if p["src_port"] in (v if isinstance(v, tuple) else (v,)) or p["dst_port"] in (v if isinstance(v, tuple) else (v,))), "")
+        p["l7"] = label
+    try:  # il TTL non è nell'indice: si legge dal pcap solo per le righe della pagina
+        with (job_dir(job_id) / "capture.pcap").open("rb") as f:
+            for p in ([] if layered else data):
+                if p.get("file_offset") is not None and p.get("transport") != "arp":
+                    f.seek(p["file_offset"])
+                    p["ttl"] = reader.ip_ttl(f.read(min(p.get("caplen") or 80, 80)), p.get("linktype"))
+    except OSError:
+        pass
+    for p in data:
+        for k in ("file_offset", "caplen", "linktype"):
+            p.pop(k, None)
+    present = {}
+    if not total:  # nessun risultato: si dice quali protocolli ci sono davvero nel file, così non sembra che manchino dati
+        with database(job_id, "packets") as db2:
+            present = dict(db2.execute("SELECT coalesce(transport, '(non IP)'), count(*) FROM packets GROUP BY 1 ORDER BY 2 DESC LIMIT 8").fetchall())
+    return {"rows": data, "total": total, "page_size": PAGE, "limit": FLOW_LIMIT, "present": present}
 
 
 @app.get("/api/jobs/{job_id}/wifi")
@@ -344,12 +560,27 @@ def current_settings() -> settings.State:
     return st
 
 
+def data_sig(job_id: str) -> tuple:
+    """Firma dei file di dati (dimensione e data di packets.duckdb e zeek.duckdb): se cambia, i risultati in cache sono vecchi.
+    Serve in modalità a livelli: un livello caricato mentre un calcolo era in corso non deve lasciare problemi vecchi in cache."""
+    folder = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16]
+    out = []
+    for n in ("packets", "zeek"):
+        try:
+            stt = (folder / f"{n}.duckdb").stat()
+            out.append((stt.st_mtime_ns, stt.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
 def get_findings(job_id: str) -> dict:
     ready = jobs[job_id].get("index") == "pronto"
     with db_lock:
         st = current_settings()
+        sig = data_sig(job_id)
         entry = cache.get(job_id)
-        if entry is None or entry[0] != ready or entry[1] != st.version:  # i pacchetti e il perimetro cambiano i risultati
+        if entry is None or entry[0] != ready or entry[1] != st.version or (len(entry) > 3 and entry[3] != sig):  # i pacchetti, Zeek e il perimetro cambiano i risultati
             path = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16] / "packets.duckdb" if ready else None
             if path:
                 try:  # analisi vecchie: aggiunge i riscontri sugli attacchi web
@@ -359,7 +590,7 @@ def get_findings(job_id: str) -> dict:
             with database(job_id, "zeek") as db:
                 st.install(db)
                 try:
-                    cache[job_id] = (ready, st.version, findings.detect(db, path))
+                    cache[job_id] = (ready, st.version, findings.detect(db, path), sig)
                 finally:
                     try:
                         db.execute("DETACH DATABASE IF EXISTS pk")
@@ -367,14 +598,29 @@ def get_findings(job_id: str) -> dict:
                         pass
         stored_rules = groups.load()
         base = cache[job_id][2]
-        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id)) if yara_cfg()["enabled"] else [])
+        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id), yara_cfg()) if yara_cfg()["enabled"] else [])
         if extra:  # problemi segnalati dall'analista: dopo la cache, come le regole di gruppo
             rank = {s: i for i, s in enumerate(fascicolo.SEVERITIES)}
             base = {**base, "items": sorted(base["items"] + extra, key=lambda f: rank.get(f["severity"], 9))}
         result = triage.apply(base, triage.load(job_dir(job_id)), st.is_trusted,
                               lambda f: groups.find(stored_rules, findings.kind(f), f.get("src")))
+    for f in result["items"]:
+        f.setdefault("kind", findings.kind(f))  # la pagina Problemi raggruppa a tendina i problemi dello stesso tipo
     result["settings"] = st.data
+    if jobs[job_id].get("mode") == "livelli":
+        try:
+            result["not_run"] = layers.not_run(job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16])
+        except Exception:
+            result["not_run"] = []
     return result
+
+
+def _sequences_text(job_id: str) -> str:
+    import behaviors_api
+    try:
+        return behaviors_api.sequences_text(sys.modules[__name__], job_id)
+    except Exception as exc:  # senza dati dei pacchetti: lo si dice all'IA invece di fallire
+        return f"Sequenze non disponibili: {getattr(exc, 'detail', exc)}"
 
 
 def active_items(job_id: str) -> list[dict]:
@@ -403,11 +649,29 @@ def search_rows(job_id: str, table: str, text: str, limit: int = 15) -> list[dic
     return logs(job_id, table, q=text)["rows"][:limit]
 
 
+def need_l7(job_id: str) -> None:
+    """In modalità a livelli il payload è il livello 7: finché non lo carichi non si legge (nemmeno da Zeek o dal pcap)."""
+    job = jobs.get(job_id) or {}
+    if job.get("mode") == "livelli" and "L7" not in layers.loaded(job_dir(job_id) / job.get("sha256", "-")[:16]):
+        raise HTTPException(409, "Il payload è il livello 7: apri «Livelli» e caricalo (nel livello 4 ci sono porte e flag, non il contenuto)")
+
+
+def zeek_conn_row(job_id: str, uid: str) -> dict | None:
+    """Riga di zeek_conn per uid; None se Zeek non c'è, non ha prodotto conn.log o non conosce quel flusso (niente errori interni)."""
+    try:
+        with database(job_id, "zeek") as db:
+            if not conn_columns(db):
+                return None
+            found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    except (HTTPException, duckdb.Error):
+        return None
+    return found[0] if found else None
+
+
 def session_payload(job_id: str, uid: str) -> dict:
-    with database(job_id, "zeek") as db:
-        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    found = [c] if (c := zeek_conn_row(job_id, uid)) else []
     if not found:
-        raise HTTPException(404, "Sessione non presente in conn.log")
+        raise HTTPException(404, "Sessione non presente in conn.log (Zeek non applicato o non ha visto questo flusso)")
     with database(job_id, "packets") as db:
         try:
             return payloads.extract(db, job_dir(job_id) / "capture.pcap", found[0])
@@ -418,29 +682,49 @@ def session_payload(job_id: str, uid: str) -> dict:
 def flow_payload(job_id: str, ip: str, peer: str, proto: str = "", port: int | None = None) -> list[dict]:
     """Payload di una conversazione tra due host, per qualsiasi protocollo: TCP/UDP dalle sessioni di Zeek
     (le tre più grandi), ICMP direttamente dai pacchetti (compresi i frammenti IP)."""
+    need_l7(job_id)
     proto = (proto or "").lower()
     out: list[dict] = []
     if proto in ("", "tcp", "udp"):
-        with database(job_id, "zeek") as db:
-            cols = conn_columns(db)
-            if cols:
-                cond = ['((("id.orig_h" = ? AND "id.resp_h" = ?) OR ("id.orig_h" = ? AND "id.resp_h" = ?)))', "proto IN ('tcp', 'udp')"]
-                params = [ip, peer, peer, ip]
-                if proto:
-                    cond[1] = "proto = ?"
-                    params.append(proto)
-                if port is not None:
-                    cond.append('("id.orig_p" = ? OR "id.resp_p" = ?)')
-                    params += [port, port]
-                uids = [r[0] for r in db.execute(f"SELECT uid FROM zeek_conn WHERE {' AND '.join(cond)} "
-                                                 f"ORDER BY {bytes_sql(cols)} DESC LIMIT 3", params).fetchall()]
-            else:
-                uids = []
+        uids: list = []
+        try:
+            zdb = database(job_id, "zeek")
+        except HTTPException:
+            zdb = None  # Zeek non applicato (o non pronto)
+        if zdb is not None:
+            with zdb as db:
+                cols = conn_columns(db)
+                if cols:
+                    cond = ['((("id.orig_h" = ? AND "id.resp_h" = ?) OR ("id.orig_h" = ? AND "id.resp_h" = ?)))', "proto IN ('tcp', 'udp')"]
+                    params = [ip, peer, peer, ip]
+                    if proto:
+                        cond[1] = "proto = ?"
+                        params.append(proto)
+                    if port is not None:
+                        cond.append('("id.orig_p" = ? OR "id.resp_p" = ?)')
+                        params += [port, port]
+                    uids = [r[0] for r in db.execute(f"SELECT uid FROM zeek_conn WHERE {' AND '.join(cond)} "
+                                                     f"ORDER BY {bytes_sql(cols)} DESC LIMIT 3", params).fetchall()]
         for uid in uids:
             try:
                 out.append(session_payload(job_id, uid))
             except HTTPException as exc:
                 out.append({"uid": uid, "notes": [str(exc.detail)], "streams": [], "industrial": []})
+        if not uids:  # senza Zeek (o senza quella sessione nei suoi log) il payload si ricostruisce dai pacchetti del livello 7
+            try:
+                with database(job_id, "packets") as pdb:
+                    for conn in payloads.conns_from_packets(pdb, ip, peer, proto, port):
+                        try:
+                            item = payloads.extract(pdb, job_dir(job_id) / "capture.pcap", conn)
+                        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                            item = {"uid": conn["uid"], "notes": [str(exc)], "streams": [], "industrial": []}
+                        item.setdefault("notes", []).append("Sessione ricostruita direttamente dai pacchetti (non serve Zeek).")
+                        out.append(item)
+            except HTTPException as exc:
+                if zdb is None:
+                    out.append({"uid": "-", "notes": [str(exc.detail)], "streams": [], "industrial": []})
+            except (OSError, duckdb.Error) as exc:
+                out.append({"uid": "-", "notes": [f"Lettura dei pacchetti non riuscita: {exc}"], "streams": [], "industrial": []})
     if proto in ("", "icmp"):
         try:
             with database(job_id, "packets") as db:
@@ -469,7 +753,8 @@ def flow_args(ip: str, peer: str, proto: str, port) -> tuple:
 
 
 @app.get("/api/jobs/{job_id}/flow-payload")
-def flow_payload_api(job_id: str, ip: str, peer: str, proto: str = "", port: str = ""):
+def flow_payload_api(job_id: str, ip: str, peer: str, proto: str = "", port: str = "", depth: int = 0):
+    payloads.depth_var.set(max(0, min(depth, payloads.MAX_DEPTH)))  # quanto in profondità leggere: «carica altri» aumenta il livello
     return flow_payload(job_id, *flow_args(ip, peer, proto, port))
 
 
@@ -516,6 +801,7 @@ def l2_payload(job_id: str, mac: str, peer: str = "") -> list[dict]:
 
 def read_payload(job_id: str, reference: str) -> list[dict]:
     """reference = ID di un problema (P3, M1) oppure uid Zeek."""
+    need_l7(job_id)
     if isinstance(reference, dict):  # l'IA indica una conversazione: ip + peer (+ porta, protocollo)
         port = reference.get("porta")
         return flow_payload(job_id, reference["ip"], reference["peer"], str(reference.get("protocollo") or "").lower(),
@@ -540,14 +826,21 @@ def read_payload(job_id: str, reference: str) -> list[dict]:
         try:
             out.append(session_payload(job_id, uid))
         except HTTPException as exc:
-            out.append({"uid": uid, "notes": [str(exc.detail)], "streams": [], "industrial": []})
+            saved = yarascan.load_results(job_dir(job_id))["flows"].get(uid) or {}
+            conn = saved.get("conn") or {}
+            if saved.get("src") and saved.get("dst"):  # senza Zeek: la conversazione si rilegge dai pacchetti (L7), con le porte salvate dal riscontro se ci sono
+                p = conn.get("resp_p")
+                out += flow_payload(job_id, saved["src"], saved["dst"], str(conn.get("proto") or ""), int(p) if isinstance(p, int) else None)
+            else:
+                out.append({"uid": uid, "notes": [str(exc.detail)], "streams": [], "industrial": []})
     if not out:
         out.append({"uid": "-", "notes": ["Questo problema non ha sessioni collegate."], "streams": [], "industrial": []})
     return out
 
 
 @app.get("/api/jobs/{job_id}/payload")
-def payload_api(job_id: str, ref: str):
+def payload_api(job_id: str, ref: str, depth: int = 0):
+    payloads.depth_var.set(max(0, min(depth, payloads.MAX_DEPTH)))
     return read_payload(job_id, ref)
 
 
@@ -1140,7 +1433,12 @@ def make_draft(job_id: str, body: dict) -> dict:
     if proto not in fascicolo.PROTOS:
         raise HTTPException(400, "Protocollo non valido")
     flt = {"ip": ip, "peer": peer, **({"proto": proto} if proto else {}), **({"port": port} if port is not None else {})}
-    flow = flow_payload(job_id, ip, peer, proto, port)
+    try:
+        flow = flow_payload(job_id, ip, peer, proto, port)
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        flow = [{"uid": "-", "notes": [str(exc.detail)], "streams": [], "industrial": []}]  # senza L7 la bozza usa solo le statistiche dei pacchetti
     stats = conversation_stats(job_id, flt)
     result = {"draft": fascicolo.draft(flow, stats, ip, peer, proto), "source": "regole", "stats": stats}
     result["draft"]["filter"] = {**result["draft"]["filter"], **({"port": port} if port is not None else {})}
@@ -1538,6 +1836,30 @@ def yara_set(request: Request, body: dict):
     return yarascan.status(cfg)
 
 
+@app.post("/api/yara/rules")
+async def yara_upload(request: Request, name: str):
+    """Carica un file di regole (.yar/.yara, testo) nella cartella yara_rules; si salva solo se si compila."""
+    require_header(request)
+    body = await request.body()
+    try:
+        added = yarascan.add_rule_file(name.strip(), body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {**added, "yara": yarascan.status(yara_cfg())}
+
+
+@app.delete("/api/yara/rules")
+def yara_remove(request: Request, name: str):
+    require_header(request)
+    try:
+        yarascan.delete_rule_file(name.strip())
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    cfg = yarascan.save_config(YARA_CONFIG, {"off_files": [x for x in yara_cfg()["off_files"] if x != name],
+                                             "off_rules": [x for x in yara_cfg()["off_rules"] if not x.startswith(name + "::")]})
+    return yarascan.status(cfg)
+
+
 def transferred_files(job_id: str, ip: str = "") -> list[dict]:
     """File visti da Zeek (files.log), con i tipi più a rischio in testa. Non estrae nulla."""
     try:
@@ -1553,10 +1875,21 @@ def transferred_files(job_id: str, ip: str = "") -> list[dict]:
         if not want:
             return []
         data = rows(db.execute("SELECT " + ", ".join(f'"{c}"' for c in want) + " FROM zeek_files ORDER BY ts LIMIT 5000"))
+        uris: dict[str, str] = {}
+        if any(not d.get("filename") or d.get("filename") == "-" for d in data) and "zeek_http" in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+            wanted = list({u for d in data for u in yarascan.uids_of(d.get("conn_uids") or d.get("uid"))})[:2000]
+            if wanted:
+                marks = ",".join("?" * len(wanted))
+                for u, uri in db.execute(f"SELECT uid, uri FROM zeek_http WHERE uid IN ({marks}) AND uri IS NOT NULL", wanted).fetchall():
+                    uris.setdefault(str(u), str(uri))
     out = []
     for r in data:
         r = {k: (v if isinstance(v, (int, float, type(None))) else str(v)) for k, v in r.items()}
         r["uids"] = yarascan.uids_of(r.get("conn_uids") or r.get("uid"))
+        if not r.get("filename") or r.get("filename") == "-":  # Zeek spesso non scrive il nome nel files.log: si ricava dall'indirizzo richiesto (http.log)
+            guess = next((uris[u].split("?")[0].rstrip("/").rsplit("/", 1)[-1] for u in r["uids"] if u in uris), "")
+            r["filename"] = guess[:120] or None
+            r["filename_from"] = "http" if guess else ""
         r["risk"] = yarascan.risk_kind(r.get("mime_type") or "", r.get("filename") or "")
         hosts = " ".join(str(r.get(k) or "") for k in ("tx_hosts", "rx_hosts", "id.orig_h", "id.resp_h"))
         if ip and ip not in hosts:
@@ -1587,11 +1920,13 @@ def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
         raise HTTPException(409, "L'analisi dei file con YARA è disattivata: attivala nelle impostazioni")
     if not re.fullmatch(r"[A-Za-z0-9]{6,40}", uid):
         raise HTTPException(400, "uid non valido")
-    with database(job_id, "zeek") as db:
-        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
-    if not found:
-        raise HTTPException(404, "Flusso non presente in conn.log")
-    c = found[0]
+    c = zeek_conn_row(job_id, uid)
+    if not c:
+        saved = yarascan.load_results(job_dir(job_id))["flows"].get(uid) or {}
+        sc_ = saved.get("conn")  # Zeek non c'è più: si riusano i dati del flusso salvati dalla scansione precedente
+        if not sc_:
+            raise HTTPException(404, "Flusso non presente in conn.log (Zeek non applicato): la scansione YARA parte da un flusso di Zeek")
+        c = {"id.orig_h": sc_["orig_h"], "id.orig_p": sc_["orig_p"], "id.resp_h": sc_["resp_h"], "id.resp_p": sc_["resp_p"], "proto": sc_["proto"], "ts": saved.get("first")}
     a, b, pa, pb, proto = c.get("id.orig_h"), c.get("id.resp_h"), c.get("id.orig_p"), c.get("id.resp_p"), str(c.get("proto") or "")
     cond, params = ["((src_ip = ? AND dst_ip = ?) OR (src_ip = ? AND dst_ip = ?))"], [a, b, b, a]
     if proto in ("tcp", "udp") and pa is not None and pb is not None:
@@ -1600,9 +1935,13 @@ def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
         cond.append("transport = ?")
         params.append(proto)
     with database(job_id, "packets") as db:
-        pk = db.execute("SELECT ts, length, file_offset, caplen, linktype FROM packets WHERE " + " AND ".join(cond) + " ORDER BY frame", params).fetchall()
+        q = "SELECT ts, length, file_offset, caplen, linktype FROM packets WHERE "
+        pk = db.execute(q + " AND ".join(cond) + " ORDER BY frame", params).fetchall()
+        if not pk and len(cond) > 1:
+            # senza il livello 4 porte e protocollo non sono nell'indice: si prendono tutti i pacchetti fra i due indirizzi
+            pk = db.execute(q + cond[0] + " ORDER BY frame", params[:4]).fetchall()
     if not pk:
-        raise HTTPException(404, "Nessun pacchetto di questo flusso nell'indice")
+        raise HTTPException(404, "Nessun pacchetto di questo flusso nell'indice: in modalità a livelli carica almeno il livello 3")
     work = Path(tempfile.mkdtemp(prefix="pcapflow_"))
     try:
         mini = work / "flow.pcap"
@@ -1612,8 +1951,9 @@ def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
         except (reader.CaptureError, RuntimeError, OSError) as exc:
             raise HTTPException(500, str(exc))
     finally:
-        shutil.rmtree(work, ignore_errors=True)
-    entry = {"files": res["files"], "notes": res["notes"], "src": a, "dst": b, "first": c.get("ts"), "packets": len(pk), "when": time.time()}
+        yarascan.cleanup(work)
+    entry = {"files": res["files"], "notes": res["notes"], "src": a, "dst": b, "first": c.get("ts"), "packets": len(pk), "when": time.time(),
+             "conn": {"orig_h": a, "orig_p": pa, "resp_h": b, "resp_p": pb, "proto": proto}}
     with lock:
         data = yarascan.load_results(job_dir(job_id))
         data["flows"][uid] = entry
@@ -1707,14 +2047,13 @@ def flow_row(job_id: str, uid: str):
     """Riga di conn.log di un flusso (serve ai link nelle risposte dell'IA)."""
     if not re.fullmatch(r"[A-Za-z0-9]{6,40}", uid):
         raise HTTPException(400, "uid non valido")
-    with database(job_id, "zeek") as db:
-        found = rows(db.execute("SELECT * FROM zeek_conn WHERE uid = ? LIMIT 1", [uid]))
+    found = zeek_conn_row(job_id, uid)
     if not found:
-        raise HTTPException(404, "Flusso non presente in conn.log")
-    return found[0]
+        raise HTTPException(404, "Flusso non presente in conn.log (Zeek non applicato o non ha visto questo flusso)")
+    return found
 
 
-def correlation_tools(job_id: str) -> dict:
+def _correlation_full(job_id: str) -> dict:
     """Strumenti di correlazione per la chat: panoramica, incidenti, cronologia di un host, ricerca in tutti i log."""
     box: dict = {}
 
@@ -1794,10 +2133,92 @@ def correlation_tools(job_id: str) -> dict:
                 "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or ""))}
     return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
             "ttl": lambda ip="": ttl_text(job_id, str(ip or "")),
+            "sequenze": lambda: _sequences_text(job_id),
             "arp": lambda ip="": arp_text(job_id, str(ip or "")),
             "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or "")),
             "connessioni": lambda ip, peer="", esito="tutte", porta=None: connections_text(
                 job_id, str(ip), str(peer or ""), str(esito or "tutte"), int(porta) if str(porta or "").isdigit() else None)}
+
+
+def correlation_tools(job_id: str) -> dict:
+    """Strumenti per la chat. Nella modalità a livelli solo quelli i cui dati sono caricati, più catalogo, interrogazione e payload."""
+    if jobs[job_id].get("mode") != "livelli":
+        return _correlation_full(job_id)
+    work = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16]
+    have = set(layers.loaded(work))
+    zt = jobs[job_id].get("zeek_tables") or {}
+    pcap = job_dir(job_id) / "capture.pcap"
+    out: dict = {}
+    if zt.get("zeek_conn"):
+        full = _correlation_full(job_id)
+        out.update(full)
+        for key, lvl in (("ttl", "L3"), ("arp", "L2")):  # leggono i pacchetti: senza quel livello caricato non vanno offerti (darebbero solo errore)
+            if lvl not in have:
+                out.pop(key, None)
+    if "L3" in have:
+        out["ttl"] = lambda ip="": ttl_text(job_id, str(ip or ""))
+    if "L2" in have:
+        out["arp"] = lambda ip="": arp_text(job_id, str(ip or ""))
+    if zt.get("zeek_files"):
+        out["file"] = lambda ip="": files_text(job_id, str(ip or ""))
+        out["yara"] = lambda uid="": yara_text(job_id, str(uid or ""))
+
+    def describe() -> str:
+        cat = layers.catalog(work)
+        lines = [f"{c['table']} ({c['rows']} righe): {c['doc']}. Colonne: {', '.join(c['columns'][:30])}" for c in cat]
+        miss = [lv for lv in layers.LEVELS if lv not in have]
+        return ("Dati caricati dall'analista (solo questi esistono):\n" + "\n".join(lines) if lines else "Nessun dato caricato.") + \
+               (f"\nLivelli NON caricati: {', '.join(miss)}: non puoi rispondere su ciò che contengono, dillo all'utente." if miss else "") + \
+               "\nPer cercare un IP, MAC, porta, protocollo, flag TCP o testo nei livelli caricati usa cerca_nei_livelli(valore) (niente SQL); per una panoramica di un livello usa riassunto_livello(livello); interroga_dati solo per conteggi particolari."
+    out["catalogo"] = describe
+
+    def rules_state() -> str:
+        """Cosa hanno trovato le regole per livello, e cosa NON è stato eseguito: serve a rispondere a «dammi i problemi di livello 3»."""
+        items = active_items(job_id)
+        lines = ["PROBLEMI PER LIVELLO (sono i risultati delle regole, NON tabelle: per «problemi di livello N» elencali da qui o con cerca_problemi, mai dal catalogo dei dati):"]
+        for lv in layers.LEVELS:
+            rules_lv = [r for r, need in layers.RULE_NEEDS.items() if lv in need]
+            if not rules_lv:
+                continue
+            found = [f for f in items if f.get("rule") in rules_lv]
+            if lv not in have:
+                lines.append(f"- {lv}: livello NON caricato, le sue regole non sono state eseguite ({', '.join(rules_lv)}).")
+            elif found:
+                lines.append(f"- {lv}: {len(found)} problemi: " + "; ".join(f"{f['id']} [{f['severity']}] {f['title']}" for f in found[:12]))
+            else:
+                lines.append(f"- {lv}: caricato, regole eseguite ({', '.join(rules_lv)}): nessun problema trovato.")
+        miss = [n for n in layers.not_run(work) if n["kind"] == "strumento"]
+        if miss:
+            lines.append("- Regole sui log di Zeek: NON eseguite (Zeek non applicato).")
+        return "\n".join(lines)
+    out["regole"] = rules_state
+    out["query"] = lambda sql, limit=100: json.dumps(ai.safe_rows(layers.query(work, str(sql), min(int(limit or 100), 200))["rows"]), default=str)[:6000]
+    out["cerca_livelli"] = lambda valore, livello="": json.dumps(ai.safe_rows([layers.search_levels(work, pcap, str(valore), str(livello or ""))])[0], default=str)
+    def level_report(livello: str) -> str:
+        """Riassunto di un livello + problemi rilevati dalle sue regole + coppie di host più attive: i dati già correlati tra loro."""
+        lv = str(livello).upper()
+        text = layers.summarize_level(work, lv)
+        rules_lv = [r for r, need in layers.RULE_NEEDS.items() if lv in need]
+        found = [f for f in active_items(job_id) if f.get("rule") in rules_lv]
+        if lv not in have:
+            return text
+        text += f"\nPROBLEMI RILEVATI dalle regole di {lv} ({', '.join(rules_lv) or 'nessuna regola'}): " + (
+            "; ".join(f"{f['id']} [{f['severity']}] {f['title']} ({f.get('src') or '?'} -> {f.get('dst') or '?'})" for f in found[:12]) if found else "nessuno")
+        if lv == "L3":
+            with database(job_id, "packets") as db:
+                pairs = db.execute("SELECT src_ip, dst_ip, transport, count(*) FROM packets WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL "
+                                   "GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 6").fetchall()
+            text += "\nCOPPIE DI HOST PIÙ ATTIVE (mittente -> destinatario, protocollo, pacchetti): " + "; ".join(f"{a} -> {b} {t} {n}" for a, b, t, n in pairs)
+            involved = {ip for f in found for ip in (f.get("src"), f.get("dst")) if ip}
+            hot = [f"{a} -> {b}" for a, b, _t, _n in pairs if a in involved or b in involved]
+            if hot:
+                text += "\nCORRELAZIONE: le coppie più attive coinvolte nei problemi sono " + ", ".join(hot) + "."
+        return text
+    out["riassunto_livello"] = level_report
+    if "L7" in have:
+        out["payload_l7"] = lambda frame: json.dumps(layers.read_packet(work, pcap, int(frame)), default=str)
+        out["cerca_payload"] = lambda testo, ip="", porta=None: json.dumps(layers.search_payload(work, pcap, str(testo), str(ip or ""), int(porta) if str(porta or "").isdigit() else None), default=str)
+    return out
 
 
 discover_state: dict[str, dict] = {}
@@ -1997,6 +2418,12 @@ def chat_api(job_id: str, body: dict, request: Request):
     if focus:  # domanda su un problema: si allegano subito log, pacchetti e payload
         attach = json.dumps({"problema": ai.brief(focus), "prove": ai.safe_rows(evidence_for(job_id, focus, True))},
                             default=str)[:6000]
+    if jobs[job_id].get("mode") == "livelli":  # «che problemi ci sono a livello 3?»: i dati del livello si allegano subito, un modello piccolo non deve scegliere lo strumento giusto
+        asked = {m for t in re.findall(r"(?i)\bliv\w*\s*([2347])\b|\bL([2347])\b", history[-1]["content"]) for m in t if m}
+        tools = correlation_tools(job_id)
+        for lv in sorted(asked)[:2]:
+            with contextlib.suppress(Exception):
+                attach += f"\n[DATI GIÀ RACCOLTI — livello {lv}]\n" + tools["riassunto_livello"]("L" + lv)[:3500]
     try:
         reply = ai.chat(history, items, list(jobs[job_id].get("zeek_tables", {})),
                        lambda table, text: search_rows(job_id, table, text),
@@ -2128,7 +2555,7 @@ def unknown_traffic(job_id: str):
 
 @app.get("/api/jobs/{job_id}/charts")
 def charts(job_id: str):
-    key = ("charts", job_id)
+    key = ("charts", job_id, data_sig(job_id))
     if key not in memo:
         out = {"bytes": False, "hosts": [], "services": [], "protocols": [], "durations": [], "sizes": []}
         with database(job_id, "zeek") as db:
@@ -2234,6 +2661,13 @@ def timeline_api(job_id: str, start: float | None = None, end: float | None = No
 
 @app.get("/api/jobs/{job_id}/network")
 def network(job_id: str, limit: int = 100, host: str = "", problems: bool = False):
+    key = ("network", job_id, data_sig(job_id), limit, host, problems)  # stessa mappa finché i dati e le valutazioni non cambiano (memo si svuota con le valutazioni)
+    if key not in memo:
+        memo[key] = _network(job_id, limit, host, problems)
+    return memo[key]
+
+
+def _network(job_id: str, limit: int, host: str, problems: bool):
     """Mappa degli host: archi principali per byte (o per connessioni se Zeek non li ha)."""
     limit = min(max(limit, 10), 400)
     try:
@@ -2249,6 +2683,8 @@ def network(job_id: str, limit: int = 100, host: str = "", problems: bool = Fals
     with database(job_id, "zeek") as db:
         cols = conn_columns(db)
         if cols is None:
+            if jobs[job_id].get("mode") == "livelli":
+                return network_from_packets(job_id, limit, host, worst)
             return empty
         size = bytes_sql(cols)
         where, params = "", []
@@ -2276,9 +2712,38 @@ def network(job_id: str, limit: int = 100, host: str = "", problems: bool = Fals
     return {"nodes": list(nodes.values()), "edges": list(edges.values()), "total": total, "bytes": size != "0"}
 
 
+def network_from_packets(job_id: str, limit: int, host: str, worst: dict) -> dict:
+    """Mappa degli host dai pacchetti (livello 3) quando Zeek non è stato applicato: i «collegamenti» sono pacchetti."""
+    empty = {"nodes": [], "edges": [], "total": 0, "bytes": True}
+    try:
+        db = database(job_id, "packets")
+    except HTTPException:
+        return empty
+    with db:
+        if "src_ip" not in {r[0] for r in db.execute("DESCRIBE packets").fetchall()}:
+            return empty
+        where, params = "WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL", []
+        if host:
+            where += " AND (src_ip = ? OR dst_ip = ?)"
+            params = [host, host]
+        total = db.execute(f"SELECT count(*) FROM (SELECT 1 FROM packets {where} GROUP BY src_ip, dst_ip)", params).fetchone()[0]
+        pairs = db.execute(f"SELECT src_ip, dst_ip, count(*), sum(length) FROM packets {where} GROUP BY 1, 2 ORDER BY 4 DESC, 3 DESC LIMIT ?", params + [limit]).fetchall()
+    edges, nodes = {}, {}
+    for a, c, n, volume in pairs:
+        pair = tuple(sorted((a, c)))
+        e = edges.setdefault(pair, {"source": pair[0], "target": pair[1], "conns": 0, "bytes": 0})
+        e["conns"] += n
+        e["bytes"] += int(volume or 0)
+        for ip in (a, c):
+            v = nodes.setdefault(ip, {"id": ip, "conns": 0, "bytes": 0, "internal": current_settings().is_mine(ip), "severity": worst.get(ip)})
+            v["conns"] += n
+            v["bytes"] += int(volume or 0)
+    return {"nodes": list(nodes.values()), "edges": list(edges.values()), "total": total, "bytes": True, "unit": "pacchetti"}
+
+
 @app.get("/api/jobs/{job_id}/matrix")
 def matrix(job_id: str):
-    key = ("matrix", job_id)
+    key = ("matrix", job_id, data_sig(job_id))
     if key not in memo:
         out = {"labels": [], "cells": [], "bytes": False}
         with database(job_id, "zeek") as db:
@@ -2312,6 +2777,13 @@ def matrix(job_id: str):
 
 @app.get("/api/jobs/{job_id}/l2")
 def layer2(job_id: str, limit: int = 120):
+    key = ("l2", job_id, data_sig(job_id), limit)
+    if key not in memo:
+        memo[key] = _layer2(job_id, limit)
+    return memo[key]
+
+
+def _layer2(job_id: str, limit: int):
     """Mappa dei MAC Ethernet e associazioni MAC-IP (dall'indice dei pacchetti)."""
     limit = min(max(limit, 10), 300)
     with database(job_id, "packets") as db:

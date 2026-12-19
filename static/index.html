@@ -9,6 +9,7 @@
   <div class="brand">Pcap_Analyzer_AI</div>
   <label id="drop" class="btn primary">+ Nuova analisi<small>trascina qui un PCAP</small>
     <input id="file" type="file" accept=".pcap,.pcapng,.cap" hidden></label>
+  <select id="mode" title="Modalità del file aperto e dei nuovi file: cambiandola, il file aperto passa all'altra modalità (con conferma)"><option value="completa">Modalità completa (carica tutto)</option><option value="livelli">Modalità a livelli (carico io)</option></select>
   <p id="upload" role="status"></p>
   <nav id="menu"></nav>
   <h4>Analisi salvate</h4>
@@ -22,5 +23,7 @@
 <dialog id="payload"><form method="dialog"><button class="btn">Chiudi</button></form><div></div></dialog>
 <script src="/static/app.js"></script>
   <script src="/static/aiui.js"></script>
+  <script src="/static/layers.js"></script>
+  <script src="/static/behaviors.js"></script>
 </body>
 </html>

@@ -187,7 +187,9 @@ class State:
                        if r[0]]
         db.execute("CREATE OR REPLACE TEMP TABLE ipclass(ip VARCHAR, mine BOOLEAN, ext BOOLEAN)")
         if ips:
-            db.executemany("INSERT INTO ipclass VALUES (?, ?, ?)", [(ip, self.is_mine(ip), self.is_external(ip)) for ip in ips])
+            # Un solo INSERT con liste: executemany riga per riga con centinaia di migliaia di IP richiede decine di secondi.
+            db.execute("INSERT INTO ipclass SELECT unnest(?::VARCHAR[]), unnest(?::BOOLEAN[]), unnest(?::BOOLEAN[])",
+                       [ips, [self.is_mine(ip) for ip in ips], [self.is_external(ip) for ip in ips]])
 
     def direction_where(self, value: str, cols: set | None = None, o='"id.orig_h"', r='"id.resp_h"') -> str | None:
         if value == "incerta":

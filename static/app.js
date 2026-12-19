@@ -14,8 +14,8 @@ const api = async (url, opts) => {
   return body;
 };
 const SEV = ["critica", "alta", "media", "bassa"];
-const MENU = [["Analisi", ["Riepilogo", "Problemi", "Fascicolo"]],
-  ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "Flussi", "File", "Log Zeek", "Pacchetti"]],
+const MENU = [["Analisi", ["Riepilogo", "Problemi", "Fascicolo", "Pattern"]],
+  ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "File", "Log Zeek", "Pacchetti"]],
   ["Strumenti", ["Assistente IA", "Report", "Perimetro"]]];
 const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
@@ -58,12 +58,21 @@ const pin = (label, kind, title, text, ref = "", ips = []) => {
 const savedModelName = () => { try { return localStorage.getItem("model") || ""; } catch { return ""; } };
 
 // la chat si salva sul PC (cartella dell'analisi, una per motore) e si ricarica alla riapertura
-const chatSaveTimers = {};
+const chatSaveTimers = {}, chatPending = {};
+function chatPut(id, engine, keepalive = false) {
+  const key = id + ":" + engine;
+  delete chatPending[key];
+  return fetch(`/api/jobs/${id}/chat-history?engine=${engine}`, {method: "PUT", keepalive,
+    headers: {"x-pcap-analyzer": "1", "content-type": "application/json"}, body: JSON.stringify({messages: state.chats[key] || []})}).catch(() => {});
+}
 function saveChat(id, engine) {
   const key = id + ":" + engine;
   clearTimeout(chatSaveTimers[key]);
-  chatSaveTimers[key] = setTimeout(() => put(`/api/jobs/${id}/chat-history?engine=${engine}`, {messages: state.chats[key] || []}).catch(() => {}), 300);
+  chatPending[key] = [id, engine];
+  chatSaveTimers[key] = setTimeout(() => chatPut(id, engine), 300);
 }
+// chiudendo o ricaricando la pagina subito dopo una risposta, il salvataggio ancora in attesa parte comunque
+addEventListener("pagehide", () => { for (const [id, engine] of Object.values(chatPending)) chatPut(id, engine, true); });
 async function loadChat(id, engine) {
   const key = id + ":" + engine, done = state.chatLoaded ||= {};
   if (done[key]) return;
@@ -72,6 +81,15 @@ async function loadChat(id, engine) {
     const r = await api(`/api/jobs/${id}/chat-history?engine=${engine}`);
     if (!(state.chats[key] || []).length) state.chats[key] = r.messages;
   } catch { done[key] = false; }
+}
+
+// Domande all'IA da pulsanti fuori dall'Assistente: usano il motore scelto in alto («Locale / Cloud») e aprono la scheda corrispondente.
+function askAssistant(text, focus = "") {
+  const cloud = state.aiDefault === "cloud" && state.cloudReady;
+  state.aiEngine = cloud ? "cloud" : "locale";
+  state.aiTab = cloud ? "IA cloud" : "IA locale";
+  state.tab = "Assistente IA";
+  return sendChat(text, focus);
 }
 
 async function sendChat(text, focus = "") {
@@ -113,7 +131,7 @@ async function refreshList() {
 
 async function openJob(id) {
   clearTimeout(state.timer);
-  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: "", problemDraft: null});
+  Object.assign(state, {job: {id}, tab: "Riepilogo", seen: "", pk: {page: 0}, log: freshLog(), findings: null, filter: "", draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: "", problemDraft: null, lvInit: ""});
   await poll(id);
   refreshList();
 }
@@ -122,28 +140,60 @@ async function poll(id) {
   const job = await api(`/api/jobs/${id}`);
   if (state.job.id !== id) return;
   state.job = job;
+  if (job.mode === "livelli" && state.lvInit !== id) { state.lvInit = id; if (state.tab === "Riepilogo") state.tab = "Livelli"; }
   $("#title").textContent = job.name;
   $("#sub").textContent = `${(job.size / 1e6).toFixed(1)} MB` + (job.packets ? ` · ${num(job.packets)} pacchetti` : "");
   const chip = (label, v, extra = "") => el("span", {className: `chip ${v || ""}`, textContent: `${label}: ${v || "in attesa"}${extra}`});
   const secs = s => s ? ` (${s.toFixed(0)} s)` : "";
   $("#status").replaceChildren(
+    ...(job.mode === "livelli" ? [chip("Modalità", "pronto", " a livelli")] : []),
     chip("Zeek", job.zeek, secs(job.zeek_s) + ((job.zeek_info || {}).parts > 1 ? ` · ${job.zeek_info.parts} parti` : "")+ ((job.zeek_info || {}).fallback ? " · parallelo non riuscito, usato Zeek singolo" : "")),
     chip("Pacchetti", job.index, job.index === "in corso" ? ` ${job.progress || 0}%` : secs(job.index_s)),
-    ...(job.warnings || []).map(w => el("div", {className: "warn", textContent: w})));
-  const ready = `${job.zeek}|${job.index}`;
+    ...(job.warnings || []).map(w => el("div", {className: "warn", textContent: w})),
+    el("button", {className: "btn mini", type: "button", disabled: job.status === "in corso", textContent: job.mode === "livelli" ? "Passa a «completa»" : "Passa a «a livelli»",
+      title: "Cambia modalità di QUESTO file (il pcap resta, i dati calcolati si rifanno)", onclick: () => switchMode(job)}));
+  if ($("#mode") && job.status !== undefined) $("#mode").value = job.mode === "livelli" ? "livelli" : "completa";  // il selettore mostra la modalità del file aperto
+  const ready = `${job.zeek}|${job.index}|${job.layers_rev || ""}`;
   if (ready !== state.seen) { state.seen = ready; state.findings = null; draw(); }
   if (job.status === "in corso") state.timer = setTimeout(() => poll(id).catch(showError), 1500);
   else refreshList();
 }
+
+async function switchMode(job, confirmed = false) {
+  const toLevels = job.mode !== "livelli";
+  const warn = toLevels
+    ? "Passare alla modalità a livelli scarta l'indice e l'analisi Zeek già calcolati di questo file (si possono rifare da «Livelli»). Il pcap, le valutazioni e il fascicolo restano. Continuare?"
+    : "Passare alla modalità completa scarta i livelli caricati e avvia l'analisi completa (Zeek + indice), che può richiedere tempo. Il pcap resta. Continuare?";
+  if (!confirmed && !confirm(warn)) return;
+  try {
+    state.job = await post(`/api/jobs/${job.id}/mode`, {mode: toLevels ? "livelli" : "completa"});
+    state.findings = null; state.seen = ""; state.tab = toLevels ? "Livelli" : "Riepilogo"; state.lvInit = job.id;
+    await openJob(job.id);
+  } catch (e) { alert(e.message); }
+}
+
+// cambiando il selettore con un file aperto, si propone di convertire anche quel file (altrimenti vale solo per i prossimi)
+document.addEventListener("DOMContentLoaded", () => {
+  const sel = $("#mode");
+  if (!sel) return;
+  sel.addEventListener("change", () => {
+    const job = state.job;
+    if (!job?.id || !job.name || job.status === "in corso" || (job.mode || "completa") === sel.value) return;
+    if (confirm(`Vuoi passare anche «${job.name}» alla modalità ${sel.value === "livelli" ? "a livelli (vuota, carichi tu i livelli)" : "completa (analisi automatica)"}?\n\nOK = converti questo file (indice, Zeek e livelli calcolati si rifanno, il pcap resta).\nAnnulla = la scelta vale solo per i prossimi file.`)) switchMode(job, true);
+  });
+});
 
 const showError = e => $("#view").replaceChildren(el("p", {className: "warn", textContent: e.message}));
 
 function menu() {
   const total = state.findings?.items.filter(f => !(((f.triage || {}).status === "falso_positivo") || (!(f.triage || {}).status && f.trusted))).length;
   const wifi = state.job?.index_info?.wifi_frames;
-  $("#menu").replaceChildren(...MENU.flatMap(([group, tabs]) => [el("h4", {textContent: group}),
+  // a livelli: la mappa dei MAC e la mappa di rete stanno in Grafici (L2 e L3)
+  const groups = state.job?.mode === "livelli"
+    ? [["Modalità a livelli", ["Livelli", "Grafici", "Pattern"]], ...MENU.map(([g, tabs]) => [g, tabs.filter(t => !["Livello 2", "Rete", "Pattern"].includes(t))])] : MENU;
+  $("#menu").replaceChildren(...groups.flatMap(([group, tabs]) => [el("h4", {textContent: group}),
     ...tabs.filter(t => t !== "Wi-Fi" || wifi).map(t => el("button", {className: t === state.tab ? "active" : "",
-      onclick: () => { if (t === "Flussi") state.log = freshLog(); if (t === "Problemi") { state.only = ""; state.range = null; } go(t); }},
+      onclick: () => { if (t === "Problemi") { state.only = ""; state.range = null; } go(t); }},
       el("span", {textContent: t}), el("span", {className: "count", textContent: t === "Problemi" && total != null ? total : t === "Wi-Fi" ? num(wifi) : ""})))]));
 }
 
@@ -153,7 +203,7 @@ const NAV_KEYS = ["tab", "log", "pk", "filter", "status", "caseIp", "host", "net
 function navSig() {
   const t = state.tab, base = [t, state.caseIp, state.only, state.range];
   if (t === "Problemi") base.push(state.filter, state.status);
-  if (t === "Flussi" || t === "Log Zeek") { const l = state.log; base.push(l.table, l.q, l.start, l.end, l.dir); }
+  if (t === "Log Zeek") { const l = state.log; base.push(l.table, l.q, l.start, l.end, l.dir); }
   if (t === "Pacchetti") { const {page, ...rest} = state.pk; base.push(rest); }
   if (t === "Host") base.push(state.host.ip);
   if (t === "Rete") base.push(state.net.host, state.net.problems);
@@ -198,7 +248,14 @@ async function draw() {
   document.body.classList.toggle("ai-compact", state.tab === "Assistente IA");  // intestazione ridotta: più spazio alla chat
   if (state.job) navTrack();
   menu();
-  const need = state.tab === "Perimetro" ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi"].includes(state.tab) ? state.job.index : state.job.zeek;
+  if (window.lvDraw && state.job?.mode === "livelli") {  // modalità a livelli: schede proprie e messaggi per i dati non ancora caricati
+    try {
+      const nodes = await lvDraw();
+      if (nodes) { if (ticket === state.render) $("#view").replaceChildren(...nodes); return; }
+    } catch (e) { if (ticket === state.render) showError(e); return; }
+  }
+  const layered = state.job.mode === "livelli";
+  const need = state.tab === "Perimetro" ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi", "Pattern"].includes(state.tab) ? (layered ? "pronto" : state.job.index) : layered ? "pronto" : state.job.zeek;
   if (need !== "pronto") return $("#view").replaceChildren(el("p", {textContent: need === "errore" ? "Questa fase è fallita: vedi gli avvisi." : "Analisi in corso: la sezione compare appena pronta."}));
   try {
     if (!state.findings && state.tab !== "Perimetro") {
@@ -207,7 +264,7 @@ async function draw() {
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Flussi": logs, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Pattern": bhPage, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
@@ -283,8 +340,7 @@ function problemCard(f) {
         else { state.log = freshLog(f.table, f.search); go("Log Zeek"); }
       }),
       btn(aiText("Chiedi all'IA"), () => {
-        state.tab = "Assistente IA";
-        sendChat(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
+        askAssistant(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
       }),
       ...[hostBtn(f.src), f.dst !== f.src ? hostBtn(f.dst) : null].filter(Boolean),
       ...(f.manual ? [btn("Elimina problema manuale", async () => {
@@ -408,7 +464,7 @@ function industrialCard(all, tables) {
     const q = r.detected ? r.key : String(r.port);
     return el("tr", {}, el("td", {}, el("b", {textContent: r.name})),
       el("td", {}, el("div", {className: "actions"}, portButton("tcp", r.port, head.length),
-        btn("Connessioni", () => { state.log = Object.assign(freshLog("zeek_conn", q)); go("Flussi"); }),
+        btn("Connessioni", () => { state.log = Object.assign(freshLog("zeek_conn", q)); go("Log Zeek"); }),
         ...(log ? [btn(`Log ${log.slice(5)}`, () => { state.log = freshLog(log); go("Log Zeek"); })] : []))),
       el("td", {textContent: num(r.conns)}), el("td", {textContent: human(r.bytes)}), el("td", {textContent: num(r.clients)}), el("td", {textContent: num(r.servers)}),
       el("td", {textContent: num(r.detected)}), el("td", {textContent: num(r.inferred)}), el("td", {textContent: num(r.attempts)}),
@@ -659,7 +715,7 @@ function graphView(nodes, edges, o) {
   const lines = edges.map(e => {
     const a = byId.get(e.source), b = byId.get(e.target);
     return sv("line", {x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: "#94a3b8", "stroke-opacity": "0.55",
-      "stroke-width": (0.6 + 3.2 * Math.log1p(o.weight(e)) / Math.log1p(maxWeight)).toFixed(2)}, sv("title", {}, o.edgeTitle(e)));
+      "stroke-width": (0.6 + 3.2 * Math.log1p(o.weight(e)) / Math.log1p(maxWeight)).toFixed(2), style: o.edgePanel ? "cursor:pointer" : ""}, sv("title", {}, o.edgeTitle(e)));
   });
   const panel = el("div", {className: "card"}, el("p", {textContent: "Clicca un nodo per i dettagli. Rotella per ingrandire, trascina per spostare."}));
   const top = new Set([...nodes].sort((a, b) => o.size(b) - o.size(a)).slice(0, 12).map(v => v.id));
@@ -676,6 +732,7 @@ function graphView(nodes, edges, o) {
     c.dataset.base = c.getAttribute("style");
     return c;
   });
+  if (o.edgePanel) lines.forEach((ln, i) => ln.addEventListener("click", () => panel.replaceChildren(...o.edgePanel(edges[i]))));
   const labels = nodes.filter(v => top.has(v.id) || o.always(v)).map(v => sv("text", {x: v.x + 9, y: v.y - 8}, o.label(v)));
   svg.append(...lines, ...circles, ...labels);
   // Vista iniziale adattata ai nodi, con lo stesso rapporto d'aspetto dell'area.
@@ -728,7 +785,7 @@ async function network() {
       el("p", {textContent: `${v.internal ? "Indirizzo locale o privato" : "Indirizzo esterno"} · ${num(v.conns)} connessioni${data.bytes ? " · " + human(v.bytes) : ""}`}),
       ...(v.severity ? [el("p", {}, el("span", {className: `sev ${v.severity}`, textContent: v.severity}), " ha almeno un problema")] : []),
       el("div", {className: "toolbar"},
-        btn("Vedi i flussi", () => { state.log = freshLog("zeek_conn", v.id); go("Flussi"); }),
+        btn("Vedi i flussi", () => { state.log = freshLog("zeek_conn", v.id); go("Log Zeek"); }),
         btn("Cronologia host", () => openHost(v.id), "primary"),
         btn("Solo i vicini", () => { s.host = v.id; draw(); }),
         ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: v.id}; go("Pacchetti"); })] : []))],
@@ -815,8 +872,30 @@ async function discoverCard() {
           msg)));
     }
   }
-  return el("details", {className: "card report", open: r.status !== "assente" || !!inputs()["scopri.open"]},
+  return el("details", {className: "card report", open: !!inputs()["scopri.open"], ontoggle: ev => { inputs()["scopri.open"] = ev.target.open; }},
     el("summary", {textContent: "Cerca problemi non rilevati (automatico, con l'IA)"}), ...body);
+}
+
+// Problemi dello stesso tipo (3 o più): una tendina con tutti i singoli problemi elencati sotto, dal più grave; nessun riassunto al posto loro.
+const GROUP_MIN = 3;
+function groupedProblems(list) {
+  const byKind = new Map();
+  for (const x of list) { const k = x.kind || x.title; if (!byKind.has(k)) byKind.set(k, []); byKind.get(k).push(x); }
+  const sevIdx = s => { const i = SEV.indexOf(s); return i < 0 ? 9 : i; };
+  const out = [];
+  let shown = 0;
+  for (const [k, items] of byKind) {
+    if (items.length < GROUP_MIN) { items.forEach(x => { out.push([sevIdx(x.severity), -(x.count || 0), problemCard(x)]); shown++; }); continue; }
+    const rows = [...items].sort((a, b) => sevIdx(a.severity) - sevIdx(b.severity) || (b.count || 0) - (a.count || 0));
+    const top = rows[0].severity, key = "gruppo." + k;
+    const det = el("details", {className: "card report problemgroup", open: !!inputs()[key]},
+      el("summary", {}, el("span", {className: `sev ${top}`, textContent: top}), " ", el("b", {textContent: `${k} — ${items.length} problemi`})),
+      el("div", {}, ...rows.slice(0, 300).map(problemCard)));
+    det.addEventListener("toggle", () => { inputs()[key] = det.open; persistInputs(); });
+    out.push([sevIdx(top), -items.length, det]); shown += items.length;
+  }
+  out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return out.map(o => o[2]);
 }
 
 async function problems() {
@@ -844,8 +923,11 @@ async function problems() {
   }  // da una conversazione: bozza subito e si va al modulo
   const found = await discoverCard();
   return [...(notice ? [el("p", {className: "note", textContent: notice})] : []), ...(chips.length ? [el("div", {className: "toolbar"}, ...chips)] : []), found, report, el("p", {textContent: "La gravità è assegnata dalle regole dell'app (log Zeek e pacchetti): ogni voce va confermata. I falsi positivi non contano nei riepiloghi, nell'IA e nei grafici; restano consultabili e compaiono nel PDF."}), bar, statusBar,
-    ...(list.length ? list.slice(0, 300).map(problemCard) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
-    ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`}))];
+    ...(list.length ? groupedProblems(list) : [el("p", {textContent: "Nessun problema in questa categoria."})]),
+    ...f.skipped.map(x => el("small", {textContent: `Regola non eseguita: ${x}`})),
+    ...((f.not_run || []).length ? [el("div", {className: "card lverr"}, el("b", {textContent: "Attenzione: alcune regole NON sono state eseguite (modalità a livelli)"}),
+      el("p", {textContent: "L'assenza di problemi qui sopra non vale per queste regole: mancano i dati. Carica il livello o applica lo strumento da «Livelli»."}),
+      ...f.not_run.map(n => el("div", {textContent: `• ${n.rule}: serve ${n.needs}`, title: n.detail || ""})))] : [])];
 }
 
 function savedModel() {
@@ -972,7 +1054,7 @@ async function hostView() {
   const top = el("div", {className: "toolbar"}, input, btn("Mostra cronologia", () => openHost(input.value.trim()), "primary"));
   if (!h.ip) {
     const seen = [...new Set(state.findings.items.filter(f => !excluded(f)).flatMap(f => [f.src, f.dst]).filter(Boolean))].slice(0, 20);
-    return [top, el("p", {textContent: "Tutto ciò che un host ha fatto, in ordine di tempo: connessioni, DNS, HTTP, TLS, problemi. Scrivi un IP, oppure clicca un indirizzo in Problemi, Rete o Flussi."}),
+    return [top, el("p", {textContent: "Tutto ciò che un host ha fatto, in ordine di tempo: connessioni, DNS, HTTP, TLS, problemi. Scrivi un IP, oppure clicca un indirizzo in Problemi, Rete o Log Zeek."}),
       ...(seen.length ? [el("h3", {textContent: "Host con problemi"}), el("div", {className: "toolbar"}, ...seen.map(ip => btn(ip, () => openHost(ip))))] : [])];
   }
   const q = new URLSearchParams({types: h.types.join(","), offset: h.offset, limit: 200, desc: h.desc});
@@ -994,8 +1076,7 @@ async function hostView() {
       btn("Rete", () => { state.net.host = d.ip; go("Rete"); }),
       btn("Dossier", () => openDossier(d.ip), "primary"),
       btn(aiText("Chiedi all'IA"), () => {
-        state.tab = "Assistente IA";
-        sendChat(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
+        askAssistant(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
       })));
   const chips = el("div", {className: "toolbar"}, ...Object.entries(HOST_TYPES).filter(([k]) => d.counts[k]).map(([k, label]) => {
     const on = !h.types.length || h.types.includes(k);
@@ -1116,15 +1197,18 @@ async function perimeter() {
 
 async function logs() {
   const s = state.log;
-  if (state.tab === "Flussi") s.table = "zeek_conn";
   const tables = Object.keys(state.job.zeek_tables || {});
-  if (!tables.length || (state.tab === "Flussi" && !tables.includes("zeek_conn")))  // es. cattura Wi-Fi: Zeek non produce log
+  if (!tables.length)  // es. cattura Wi-Fi: Zeek non produce log
     return [el("h2", {textContent: state.tab}), el("p", {className: "note", textContent: "Zeek non ha prodotto log di connessione per questa cattura "
       + "(succede con il solo Wi-Fi 802.11 o con traffico senza IP). Usa le schede Wi-Fi, Livello 2 e Pacchetti, che leggono direttamente i pacchetti."})];
   if (!tables.includes(s.table)) s.table = tables.includes("zeek_conn") ? "zeek_conn" : tables[0];
   const query = new URLSearchParams({q: s.q, page: s.page, sort: s.sort, desc: s.desc, direction: s.table === "zeek_conn" ? s.dir || "" : ""});
   if (s.start != null) { query.set("start", s.start); query.set("end", s.end); }
-  const data = await api(`/api/jobs/${state.job.id}/logs/${s.table}?${query}`);
+  let data;
+  try { data = await api(`/api/jobs/${state.job.id}/logs/${s.table}?${query}`); }
+  catch (e) {  // es. modalità a livelli con Zeek rimosso o scartato: il log non c'è più
+    return [el("h2", {textContent: state.tab}), el("p", {className: "note", textContent: `Il log «${s.table}» non è disponibile (${e.message}). ${state.job.mode === "livelli" ? "In modalità a livelli applica Zeek da «Livelli»." : ""}`})];
+  }
   const cols = [...FIRST.filter(c => data.columns.includes(c)), ...data.columns.filter(c => !FIRST.includes(c))];
   const search = el("input", {value: s.q, placeholder: "Cerca (es. 10.0.0.1 S0) e premi Invio", size: 36,
     onkeydown: e => { if (e.key === "Enter") { s.q = search.value; s.page = 0; draw(); } }});
@@ -1135,9 +1219,9 @@ async function logs() {
     bar.prepend(el("select", {title: "Direzione rispetto al perimetro (scheda Perimetro)", onchange: ev => { s.dir = ev.target.value; s.page = 0; draw(); }},
       ...dirs.map(([v, t]) => el("option", {value: v, textContent: t, selected: (s.dir || "") === v}))));
   }
-  if (state.tab === "Log Zeek") {
+  {
     const pick = el("select", {onchange: () => { Object.assign(s, {table: pick.value, page: 0, sort: ""}); draw(); }},
-      ...Object.keys(state.job.zeek_tables).map(t => el("option", {value: t, textContent: t.slice(5), selected: t === s.table})));
+      ...Object.keys(state.job.zeek_tables).map(t => el("option", {value: t, textContent: t === "zeek_conn" ? "conn (flussi)" : t.slice(5), selected: t === s.table})));
     bar.prepend(pick);
   }
   const head = el("tr", {}, ...cols.map(c => el("th", {textContent: c + (s.sort === c ? (s.desc ? " ▼" : " ▲") : ""),
@@ -1189,8 +1273,16 @@ async function packets() {
   const peer = el("input", {value: s.peer || "", placeholder: "Altro host"});
   const mac = el("input", {value: s.mac || "", placeholder: "MAC A", size: 17}), macPeer = el("input", {value: s.mac_peer || "", placeholder: "MAC B", size: 17});
   const proto = el("select", {title: "Protocollo"}, ...["", "icmp", "tcp", "udp", "arp"].map(p => el("option", {value: p, textContent: p || "tutti i protocolli", selected: (s.proto || "") === p})));
+  const svc = el("select", {title: "Protocolli trovati con la scansione normale (porte e contenuto del livello 7): «?» = dedotto dalla porta, non dal contenuto"}, el("option", {value: "", textContent: "tutti i protocolli (scansione)"}));
+  const zsvc = el("select", {title: "Protocolli classificati da Zeek (conn.log)", style: "display:none"}, el("option", {value: "", textContent: "tutti i protocolli (Zeek)"}));
+  api(`/api/jobs/${state.job.id}/services-found`).then(r => {
+    for (const x of r.scan) svc.append(el("option", {value: x.value, textContent: `${x.label} · ${num(x.n)}`, selected: s.service === x.value}));
+    if (r.zeek) { zsvc.style.display = ""; for (const x of r.zeek) zsvc.append(el("option", {value: x.value, textContent: `${x.label} · ${num(x.n)}`, selected: s.zeek_service === x.value})); }
+  }).catch(() => {});
   const apply = () => {
     state.pk = {page: 0};
+    if (svc.value) state.pk.service = svc.value;
+    if (zsvc.value) state.pk.zeek_service = zsvc.value;
     if (ip.value) state.pk.ip = ip.value;
     if (peer.value) state.pk.peer = peer.value;
     if (proto.value) state.pk.proto = proto.value;
@@ -1202,21 +1294,24 @@ async function packets() {
   ip.onkeydown = peer.onkeydown = port.onkeydown = mac.onkeydown = macPeer.onkeydown = e => { if (e.key === "Enter") apply(); };
   const flow = s.ip && s.peer ? {ip: s.ip, peer: s.peer, proto: s.proto || "", port: s.port ?? ""} : null;
   const l2flow = !flow && (s.mac || s.mac_peer) ? {proto: s.proto || "", mac: s.mac || "", mac_peer: s.mac_peer || ""} : null;
-  const bar = el("div", {className: "toolbar"}, ip, peer, mac, macPeer, proto, port, el("button", {textContent: "Filtra", onclick: apply}),
+  const bar = el("div", {className: "toolbar"}, ip, peer, mac, macPeer, proto, svc, zsvc, port, el("button", {textContent: "Filtra", onclick: apply}),
     el("button", {textContent: "Azzera", onclick: () => { state.pk = {page: 0}; draw(); }}), ...pager(s, data));
   const note = s.peer ? el("p", {textContent: `Conversazione ${s.ip}${s.sport != null ? ":" + s.sport : ""} ↔ ${s.peer}${s.port != null ? ":" + s.port : ""}`})
     : s.mac && s.mac_peer ? el("p", {textContent: `Conversazione tra le interfacce ${s.mac} ↔ ${s.mac_peer}`})
     : s.mac || s.mac_peer ? el("p", {textContent: `Pacchetti del MAC ${s.mac || s.mac_peer}`}) : "";
+  const empty = !data.rows.length && data.present && Object.keys(data.present).length
+    ? el("p", {className: "note", textContent: `Nessun pacchetto corrisponde ai filtri. Nel file ci sono: ${Object.entries(data.present).map(([k, n]) => `${k} ${num(n)}`).join(", ")}`
+      + (state.job.mode === "livelli" ? ". In modalità a livelli le porte e i flag compaiono solo se il file contiene TCP/UDP e il livello 4 è caricato." : ".")}) : "";
   if (s.uid) bar.append(btn("Analizza payload", () => showPayload(s.uid), "primary"));
   else if (flow) bar.append(btn("Payload della conversazione", () => showPayload({flow}), "primary"),
     btn("Segnala come problema", () => openProblemForm(flow)));
   else if (l2flow) bar.append(btn("Segnala come problema", () => openProblemForm(l2flow)));
   const body = data.rows.map(p => el("tr", {className: "click", onclick: () => showPacket(p.frame)},
     ...[p.frame, when(p.ts), p.src_ip || p.eth_src, p.src_port, p.dst_ip || p.eth_dst, p.dst_port, p.transport,
-        info(p), p.length]
+        p.l7, info(p), p.ttl, p.length]
       .map(v => el("td", {textContent: v ?? ""}))));
-  const head = el("tr", {}, ...["#", "Orario (UTC)", "Sorgente", "Porta", "Destinazione", "Porta", "Proto", "Info", "Byte"].map(t => el("th", {textContent: t})));
-  return [bar, note, el("div", {className: "scroll"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...body)))];
+  const head = el("tr", {}, ...["#", "Orario (UTC)", "Sorgente", "Porta", "Destinazione", "Porta", "Proto", "Protocollo L7", "Info", "TTL", "Byte"].map(t => el("th", {textContent: t})));
+  return [bar, note, empty, el("div", {className: "scroll"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...body)))];
 }
 
 async function showPacket(frame) {
@@ -1229,14 +1324,10 @@ async function showPacket(frame) {
     pre.textContent = `Pacchetto ${frame}\n\n` + d.text;
     const ips = [i.src_ip, i.dst_ip].filter(Boolean);
     const answer = el("div", {className: "pre note"}), pinned = el("span");
-    const explain = btn(aiText("Spiega con l'IA"), async () => {
-      explain.disabled = true; answer.textContent = "L'IA sta leggendo il pacchetto…";
-      try {
-        answer.textContent = (await post(`/api/jobs/${state.job.id}/packets/${frame}/explain`, {model: savedModelName()})).answer;
-        pinned.replaceChildren(pin("Aggiungi la spiegazione al fascicolo", "ia", `Pacchetto ${frame}`, answer.textContent, "", ips));
-      } catch (e) { answer.textContent = e.message; }
-      explain.disabled = false;
-    }, "primary");
+    const explain = btn(aiText("Spiega con l'IA"), () => {}, "primary");
+    aiSlot(`pacchetto|${frame}`, `pacchetto ${frame}`, () => showPacket(frame), explain, answer,
+      async () => (await post(`/api/jobs/${state.job.id}/packets/${frame}/explain`, {model: savedModelName()})).answer,
+      text => pinned.replaceChildren(pin("Aggiungi la spiegazione al fascicolo", "ia", `Pacchetto ${frame}`, text, "", ips)));
     const flow = ips.length === 2 ? {ip: i.src_ip, peer: i.dst_ip, proto: ["icmp", "tcp", "udp"].includes(i.transport) ? i.transport : ""}
       : i.eth_src || i.eth_dst ? {mac: i.eth_src || "", mac_peer: i.eth_dst || ""} : null;
     tools.replaceChildren(el("div", {className: "toolbar"}, explain,
@@ -1248,41 +1339,59 @@ async function showPacket(frame) {
   } catch (e) { pre.textContent = e.message; }
 }
 
-async function showPayload(target) {
+async function showPayload(target, depth = 0) {
   const id = state.job.id, box = $("#payload"), body = $("#payload div");
   const flow = typeof target === "object" ? target.flow : null;  // conversazione tra due host, anche senza problema o sessione
   const ref = flow ? "" : target, label = flow ? `${flow.ip} ↔ ${flow.peer}${flow.proto ? " " + flow.proto : ""}` : ref;
   const pid = /^[PMY]\d+$/i.test(ref) ? ref : "";
-  body.replaceChildren(el("p", {textContent: "Estraggo i payload…"}));
+  body.replaceChildren(el("p", {textContent: depth ? "Carico altri dati…" : "Estraggo i payload…"}));
   box.showModal();
   try {
-    const flowQuery = () => new URLSearchParams(Object.fromEntries(Object.entries(flow).filter(([, v]) => v !== undefined && v !== "")));
-    const sessions = await api(flow ? `/api/jobs/${id}/flow-payload?${flowQuery()}` : `/api/jobs/${id}/payload?${new URLSearchParams({ref})}`);
+    const flowQuery = () => new URLSearchParams({...Object.fromEntries(Object.entries(flow).filter(([, v]) => v !== undefined && v !== "")), depth});
+    const sessions = await api(flow ? `/api/jobs/${id}/flow-payload?${flowQuery()}` : `/api/jobs/${id}/payload?${new URLSearchParams({ref, depth})}`);
     const answer = el("div", {className: "pre"}), pinned = el("span", {});
-    const ask = btn(aiText("Spiega con l'IA"), async () => {
-      ask.disabled = true;
-      answer.textContent = "L'IA sta leggendo…";
-      try {
-        answer.textContent = (await post(flow ? `/api/jobs/${id}/flow-payload/explain` : `/api/jobs/${id}/payload/explain`,
-          flow ? {...flow, model: savedModelName()} : {model: savedModelName(), ref})).answer;
-        pinned.replaceChildren(pin("Aggiungi al fascicolo", "payload", `Payload ${label}`, answer.textContent, pid, flow ? [flow.ip, flow.peer] : []));
-      }
-      catch (e) { answer.textContent = e.message; }
-      ask.disabled = false;
-    }, "primary");
+    const ask = btn(aiText("Spiega con l'IA"), () => {}, "primary");
+    aiSlot(`payload|${flow ? JSON.stringify(flow) : ref}`, `payload ${label}`, () => showPayload(target, depth), ask, answer,
+      async () => (await post(flow ? `/api/jobs/${id}/flow-payload/explain` : `/api/jobs/${id}/payload/explain`,
+        flow ? {...flow, model: savedModelName()} : {model: savedModelName(), ref})).answer,
+      text => pinned.replaceChildren(pin("Aggiungi al fascicolo", "payload", `Payload ${label}`, text, pid, flow ? [flow.ip, flow.peer] : [])));
     const plain = (pin("Salva i payload nel fascicolo", "payload", `Payload ${label}`, () => sessions.map(s =>
       `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}\n` + s.streams.map(st => `[${st.direction}] ${st.text}`.slice(0, 500)).join("\n")).join("\n\n"), pid, flow ? [flow.ip, flow.peer] : []));
     const report = flow ? btn("Segnala come problema", () => { box.close(); openProblemForm(flow); }) : "";
     body.replaceChildren(ask, plain, ...(report ? [report] : []), pinned, answer, ...sessions.flatMap(s => [
       el("h2", {textContent: `${s.client || s.uid} → ${s.server || ""} ${s.proto || ""}`}),
-      ...s.streams.flatMap(st => [
-        el("h3", {textContent: `Dal ${st.direction} · ${num(st.bytes)} byte · frame ${st.frames.slice(0, 8).join(", ")}`}),
-        ...(st.indicators.length ? [el("p", {className: "warn", textContent: `Indicatori: ${st.indicators.join("; ")}`})] : []),
-        el("pre", {className: "pre", textContent: st.text + (st.truncated ? "\n[troncato]" : "")})]),
+      ...s.streams.flatMap(st => payloadStream(st, target, depth)),
       ...(s.industrial.length ? [el("h3", {textContent: "Messaggi industriali"}),
         el("pre", {textContent: s.industrial.map(m => Object.entries(m).map(([k, v]) => `${k}=${v}`).join("  ")).join("\n")})] : []),
       ...s.notes.map(n => el("small", {textContent: n}))]));
   } catch (e) { body.replaceChildren(el("p", {className: "warn", textContent: e.message})); }
+}
+
+// Un flusso di payload: testo, indicatori, base64 decodificabile e pulsanti per caricarne altro a mano a mano (livelli 0-4, il 4 è «tutto»).
+const PAYLOAD_STEPS = ["primi 1.500 caratteri", "8.000", "40.000", "200.000", "tutto (fino a 2 milioni)"];
+function payloadStream(st, target, depth) {
+  const out = [el("h3", {textContent: `Dal ${st.direction} · ${num(st.bytes)} byte · frame ${st.frames.slice(0, 8).join(", ")}`}),
+    ...(st.indicators.length ? [el("p", {className: "warn", textContent: `Indicatori: ${st.indicators.join("; ")}`})] : []),
+    el("pre", {className: "pre", textContent: st.text + (st.more ? "\n[altri dati non caricati]" : "")})];
+  const bar = [];
+  if (st.more && depth < PAYLOAD_STEPS.length - 1) {
+    bar.push(btn(`Carica altri dati (${PAYLOAD_STEPS[depth + 1]})`, () => showPayload(target, depth + 1)),
+      ...(depth < PAYLOAD_STEPS.length - 2 ? [btn("Carica tutto", () => showPayload(target, PAYLOAD_STEPS.length - 1))] : []));
+    bar.push(el("small", {textContent: ` mostrati ${num(st.text.length)} di ${num(st.text_len)} caratteri`}));
+  } else if (st.more) bar.push(el("small", {textContent: "Limite massimo raggiunto per questa conversazione: per il resto usa il pcap in Wireshark."}));
+  if (bar.length) out.push(el("div", {className: "toolbar"}, ...bar));
+  if (st.b64?.length) {
+    const box = el("div", {className: "b64box"});
+    const toggle = btn(`Decodifica base64 (${st.b64.length} ${st.b64.length === 1 ? "blocco" : "blocchi"})`, () => {
+      if (box.childElementCount) { box.replaceChildren(); return; }
+      box.append(...st.b64.map((b, i) => el("div", {className: "b64item"},
+        el("b", {textContent: `Blocco ${i + 1} · posizione ${num(b.offset)} · ${num(b.encoded)} caratteri → ${num(b.bytes)} byte · ${b.kind}${b.repeat > 1 ? ` · ripetuto ${b.repeat} volte` : ""}`}),
+        el("pre", {className: "pre", textContent: b.text}),
+        ...(b.kind === "binario" ? [el("small", {textContent: "primi byte (hex): " + b.hex})] : []))));
+    });
+    out.push(el("div", {className: "toolbar"}, toggle), box);
+  }
+  return out;
 }
 
 
@@ -1483,7 +1592,7 @@ async function macDossierView(ip, d) {
     payloadBox.textContent = "Estraggo i payload…";
     try {
       const p = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}?payload=true`);
-      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text})]) : [el("p", {textContent: "Nessun problema con pacchetti da leggere."})]));
+      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text}), btn("Apri il payload e carica altri dati", () => showPayload(x.id))]) : [el("p", {textContent: "Nessun problema con pacchetti da leggere."})]));
     } catch (e) { payloadBox.textContent = e.message; }
   })));
   out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna."})])));
@@ -1539,7 +1648,7 @@ async function dossierView(ip) {
     payloadBox.textContent = "Estraggo i payload…";
     try {
       const p = await api(`/api/jobs/${id}/dossier/${encodeURIComponent(ip)}?payload=true`);
-      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text})]) : [el("p", {textContent: "Nessun problema con sessioni da leggere."})]));
+      payloadBox.replaceChildren(...(p.payload.length ? p.payload.flatMap(x => [el("h4", {textContent: `${x.id} · ${x.title}`}), el("pre", {className: "pre", textContent: x.text}), btn("Apri il payload e carica altri dati", () => showPayload(x.id))]) : [el("p", {textContent: "Nessun problema con sessioni da leggere."})]));
     } catch (e) { payloadBox.textContent = e.message; }
   })));
   out.push(section("6. Prove salvate", ...(d.evidence.length ? d.evidence.map(e => el("p", {}, el("b", {textContent: e.title || e.kind}), ": " + e.text.slice(0, 300))) : [el("p", {textContent: "Nessuna: usa «Aggiungi al fascicolo» sulle risposte dell'IA e sui payload."})])));
@@ -1570,14 +1679,42 @@ async function rulesCard() {
       btn("Elimina regola", () => save(data.rules.filter(x => x.id !== r.id))))) : [el("p", {textContent: "Nessuna regola."})])];
 }
 
+function sendFile(url, file, onProgress) {
+  // XMLHttpRequest: è l'unico modo del browser per avere l'avanzamento dell'invio (fetch non lo dà)
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", url);
+    x.setRequestHeader("x-pcap-analyzer", "1");
+    x.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded, e.total);
+    x.onload = () => {
+      let body = {};
+      try { body = JSON.parse(x.responseText); } catch (_) {}
+      x.status >= 200 && x.status < 300 ? resolve(body) : reject(new Error(body.detail || `Errore ${x.status}`));
+    };
+    x.onerror = () => reject(new Error("Invio interrotto: l'app è in esecuzione?"));
+    x.send(file);
+  });
+}
+
 async function upload(file) {
   if (!file) return;
-  $("#upload").textContent = "Caricamento e avvio…";
+  const box = $("#upload");
+  box.replaceChildren();
+  const bar = el("progress", {max: 100, value: 0}), txt = el("span", {textContent: "Invio del file…"});
+  box.append(bar, txt);
+  const t0 = performance.now();
+  const mb = n => (n / 1e6).toFixed(n > 1e8 ? 0 : 1);
   try {
-    const job = await api(`/api/jobs?name=${encodeURIComponent(file.name)}`, {method: "POST", headers: {"x-pcap-analyzer": "1"}, body: file});
-    $("#upload").textContent = "";
+    const mode = $("#mode")?.value === "livelli" ? "&mode=livelli" : "";
+    const job = await sendFile(`/api/jobs?name=${encodeURIComponent(file.name)}${mode}`, file, (done, total) => {
+      bar.value = 100 * done / total;
+      const secs = Math.max((performance.now() - t0) / 1000, 0.1), rate = done / secs;
+      txt.textContent = done >= total ? "Salvataggio e controllo del file…"
+        : `${Math.round(100 * done / total)}% · ${mb(done)} di ${mb(total)} MB · ${mb(rate)} MB/s · ancora ~${Math.ceil((total - done) / rate)} s`;
+    });
+    box.textContent = "";
     await openJob(job.id);
-  } catch (e) { $("#upload").textContent = e.message; }
+  } catch (e) { box.textContent = e.message; }
 }
 
 const drop = $("#drop");
@@ -1612,8 +1749,8 @@ async function filesView() {
     el("div", {}, el("label", {htmlFor: "yara-on"}, on, " Attiva l'analisi dei file")),
     el("div", {className: "row2"}, el("label", {textContent: "Massimo per file (MB) "}), maxmb, el("label", {textContent: " Tetto totale per scansione (MB) "}), totmb, saveLimits),
     el("small", {textContent: "Oltre il massimo per file si scansionano comunque i primi MB e il file è segnato «parziale» (l'hash è sempre del file intero): nessun file viene saltato in silenzio. I malware tipici pesano meno di 5 MB."}),
-    el("small", {textContent: `Regole: ${y.rules_ok} file caricati da ${y.rules_dir}` + (y.rule_files.length ? ` (${y.rule_files.join(", ")})` : "")}),
     ...y.errors.map(e => el("small", {className: "warn", textContent: e})), msg));
+  if (y.installed) out.push(yaraRulesCard(y));
   if (y.enabled) {
     const st = el("span", {className: "note"});
     const all = btn("Scansiona tutti i file", async () => {
@@ -1644,4 +1781,117 @@ async function filesView() {
   out.push(d.files.length ? el("div", {className: "tablewrap"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...trs)))
     : el("p", {className: "note", textContent: "Nessun file registrato da Zeek (files.log) in questa analisi."}));
   return out;
+}
+
+
+// Elenco delle regole nella cartella yara_rules: si attivano/disattivano per file o per singola regola e si salva la selezione.
+function yaraRulesCard(y) {
+  if (!Array.isArray(y.files)) return el("div", {className: "card"}, el("h3", {textContent: "Regole YARA"}),
+    el("p", {className: "warn", textContent: "Il server in esecuzione è una versione precedente (risposta senza l'elenco delle regole): chiudilo e riavvialo dopo aver sostituito TUTTI i file del progetto (yarascan.py e app.py compresi), non solo la cartella static."}));
+  const msg = msgLine();
+  const wanted = {};  // "file::regola" -> bool, oppure "file" -> bool
+  const fileBoxes = [], ruleBoxes = [];
+  const search = el("input", {type: "search", placeholder: "Filtra per nome, descrizione o gravità", size: 34});
+  const count = el("b", {});
+  const list = el("div", {className: "yararules"});
+  const refresh = () => {
+    const on = ruleBoxes.filter(r => r.box.checked && r.file.checked).length;
+    count.textContent = `${on} regole attive su ${ruleBoxes.length}`;
+    for (const f of fileBoxes) f.partial.textContent = f.rules.every(r => r.box.checked) ? "" : ` (${f.rules.filter(r => r.box.checked).length}/${f.rules.length})`;
+  };
+  for (const f of y.files) {
+    const fbox = el("input", {type: "checkbox", checked: f.on && !f.error, disabled: !!f.error});
+    const partial = el("small", {});
+    const rules = [];
+    const body = el("div", {className: "yarafile-body"});
+    for (const r of f.rules) {
+      const box = el("input", {type: "checkbox", checked: r.on});
+      box.onchange = () => { if (box.checked && !fbox.checked) fbox.checked = true; refresh(); };
+      const row = el("label", {className: "yararule", title: r.description},
+        box, el("b", {textContent: " " + r.name}), el("span", {className: `tag w-${r.severity}`, textContent: r.severity}),
+        el("small", {textContent: " " + r.description}));
+      row.dataset.q = `${r.name} ${r.description} ${r.severity} ${f.file}`.toLowerCase();
+      rules.push({box, row, file: fbox});
+      ruleBoxes.push({box, file: fbox, name: r.name, fname: f.file});
+      body.append(row);
+    }
+    fbox.onchange = () => { for (const r of rules) r.box.checked = fbox.checked; refresh(); };
+    const del = f.file === "esempi.yar" ? "" : btn("Elimina file", async () => {
+      if (!confirm(`Eliminare ${f.file} dalla cartella delle regole?`)) return;
+      await msg.run(() => api(`/api/yara/rules?name=${encodeURIComponent(f.file)}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}), () => "File eliminato.");
+      draw();
+    });
+    fileBoxes.push({rules, partial});
+    list.append(el("details", {className: "yarafile", open: y.files.length <= 3},
+      el("summary", {}, fbox, el("b", {textContent: " " + f.file}), el("small", {textContent: ` ${f.rules.length} regole`}), partial,
+        ...(f.error ? [el("small", {className: "warn", textContent: " errore: " + f.error})] : []), del), body));
+  }
+  search.oninput = () => {
+    const q = search.value.trim().toLowerCase();
+    for (const d of list.querySelectorAll(".yarafile")) {
+      let any = false;
+      for (const row of d.querySelectorAll(".yararule")) { const ok = !q || row.dataset.q.includes(q); row.style.display = ok ? "" : "none"; any ||= ok; }
+      d.style.display = any ? "" : "none";
+      if (q && any) d.open = true;
+    }
+  };
+  const setAll = v => { for (const r of ruleBoxes) { r.box.checked = v; r.file.checked = v; } refresh(); };
+  const visible = v => { for (const r of ruleBoxes) { const row = r.box.closest(".yararule"); if (row.style.display !== "none" && row.closest(".yarafile").style.display !== "none") { r.box.checked = v; if (v) r.file.checked = true; } } refresh(); };
+  const save = btn("Salva selezione", () => msg.run(() => {
+    const off_files = [], off_rules = [];
+    const byFile = {};
+    for (const r of ruleBoxes) (byFile[r.fname] ||= []).push(r);
+    for (const [name, rs] of Object.entries(byFile)) {
+      if (!rs.some(r => r.box.checked) || !rs[0].file.checked) { if (!rs[0].file.disabled) off_files.push(name); continue; }
+      for (const r of rs) if (!r.box.checked) off_rules.push(`${name}::${r.name}`);
+    }
+    return put("/api/yara", {off_files, off_rules});
+  }, () => "Selezione salvata."), "primary");
+  const up = el("input", {type: "file", accept: ".yar,.yara", multiple: true});
+  up.onchange = async () => {
+    for (const f of up.files) {
+      await msg.run(async () => api(`/api/yara/rules?name=${encodeURIComponent(f.name)}`, {method: "POST", headers: {"x-pcap-analyzer": "1", "Content-Type": "text/plain"}, body: await f.text()}),
+        r => `${f.name}: ${r.rules} regole caricate.`);
+    }
+    draw();
+  };
+  refresh();
+  return el("div", {className: "card"}, el("h3", {textContent: "Regole YARA"}),
+    el("p", {textContent: `Cartella: ${y.rules_dir}. Spunta i file o le singole regole da usare e premi «Salva selezione»: la scelta resta salvata.`}),
+    el("div", {className: "toolbar"}, search, btn("Seleziona visibili", () => visible(true)), btn("Deseleziona visibili", () => visible(false)),
+      btn("Tutte", () => setAll(true)), btn("Nessuna", () => setAll(false)), save, count),
+    el("div", {className: "toolbar"}, el("label", {textContent: "Carica file .yar/.yara: "}, up)),
+    list, msg);
+}
+
+
+// ---- Risposte dell'IA che non si perdono: restano associate al loro pannello (anche se lo chiudi e lo riapri mentre l'IA lavora)
+// e, se arrivano a pannello chiuso, compare un avviso con «Apri».
+const aiAnswers = {};
+function toast(text, onOpen) {
+  document.querySelectorAll(".toast").forEach(t => t.remove());
+  const t = el("div", {className: "toast"}, el("span", {textContent: text}), ...(onOpen ? [btn("Apri", () => { t.remove(); onOpen(); }, "primary")] : []),
+    btn("✕", () => t.remove()));
+  document.body.append(t);
+  setTimeout(() => t.remove(), 60000);
+}
+function aiSlot(key, label, reopen, ask, answer, run, done) {
+  key = `${state.job.id}|${key}`;
+  const slot = aiAnswers[key] ||= {status: "", text: ""};
+  slot.view = {ask, answer, done};
+  const paint = () => {
+    const v = slot.view;
+    v.ask.disabled = slot.status === "run";
+    v.answer.textContent = slot.status === "run" ? "L'IA sta leggendo… (puoi chiudere questo pannello: ti avviso quando la risposta è pronta)" : slot.text;
+    if (slot.status === "ok" && v.done) v.done(slot.text);
+  };
+  ask.onclick = async () => {
+    if (slot.status === "run") return;
+    slot.status = "run"; paint();
+    try { slot.text = await run(); slot.status = "ok"; } catch (e) { slot.text = e.message; slot.status = "err"; }
+    paint();
+    const a = slot.view.answer, dlg = a.closest("dialog");
+    if (!a.isConnected || (dlg && !dlg.open)) toast(`Risposta dell'IA pronta: ${label}`, reopen);
+  };
+  if (slot.status) paint();
 }

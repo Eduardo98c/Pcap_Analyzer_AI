@@ -39,13 +39,12 @@ class Scan(unittest.TestCase):
 
     def test_example_rules_compile_without_errors(self):
         st = yarascan.status(self.cfg)
-        self.assertEqual(st["errors"], [])
+        # nella cartella possono esserci regole di terzi (es. Yara-Rules) che la tua versione di yara-python non compila: contano solo quelle fornite con l'app
+        self.assertEqual([e for e in st["errors"] if e.startswith("esempi.yar")], [])
         self.assertGreaterEqual(st["rules_ok"], 1)
 
     def test_match_hash_and_no_match(self):
-        f = self.tmp / "t.txt"
-        f.write_bytes(EICAR)
-        r = yarascan.scan_data(f, self.cfg)
+        r = yarascan.scan_bytes(EICAR, "t.txt", self.cfg)  # in memoria: su Windows l'antivirus bloccherebbe un file EICAR su disco
         self.assertEqual([m["rule"] for m in r["matches"]], ["EICAR_test"])
         self.assertEqual(len(r["sha256"]), 64)
         self.assertFalse(r["partial"])
@@ -60,13 +59,20 @@ class Scan(unittest.TestCase):
 
     def test_big_file_is_partial_not_skipped_and_hash_is_full(self):
         import hashlib
-        f = self.tmp / "big.bin"
-        f.write_bytes(EICAR + b"\x00" * (3 * 1024 * 1024))
-        r = yarascan.scan_data(f, dict(self.cfg, max_mb=1))
+        data = EICAR + b"\x00" * (3 * 1024 * 1024)  # in memoria: su Windows l'antivirus bloccherebbe il file EICAR
+        r = yarascan.scan_bytes(data, "big.bin", dict(self.cfg, max_mb=1))
         self.assertTrue(r["partial"])
         self.assertEqual(r["scanned"], 1024 * 1024)
-        self.assertEqual(r["sha256"], hashlib.sha256(f.read_bytes()).hexdigest())
+        self.assertEqual(r["sha256"], hashlib.sha256(data).hexdigest())
         self.assertTrue(r["matches"])  # l'inizio del file è stato scansionato
+
+    def test_unreadable_file_is_reported_as_blocked(self):
+        d = self.tmp / "bloccato.exe"
+        d.mkdir()  # aprirlo come file dà un OSError, come quando Windows Defender blocca la lettura
+        r = yarascan.scan_data(d, self.cfg)
+        self.assertTrue(r["blocked"])
+        self.assertEqual([m["rule"] for m in r["matches"]], ["Bloccato_dal_sistema"])
+        self.assertEqual(r["sha256"], "")
 
     def test_total_budget_limits_reading(self):
         f = self.tmp / "a.bin"
@@ -86,6 +92,35 @@ class Scan(unittest.TestCase):
         finally:
             bad.unlink()
             yarascan.compile_rules()
+
+    def test_disable_rule_and_file(self):
+        cfg = yarascan.clean_config({"enabled": True, "off_rules": ["esempi.yar::EICAR_test"]})
+        self.assertEqual(yarascan.scan_bytes(EICAR, "t.txt", cfg)["matches"], [])
+        st = yarascan.status(cfg)
+        self.assertEqual(st["rules_active"], st["rules_total"] - 1)
+        self.assertFalse(next(r for r in st["files"][0]["rules"] if r["name"] == "EICAR_test")["on"])
+        cfg2 = yarascan.clean_config({"enabled": True, "off_files": ["esempi.yar"]})
+        self.assertEqual(yarascan.scan_bytes(EICAR, "t.txt", cfg2)["matches"], [])
+        self.assertEqual(yarascan.status(cfg2)["rules_active"] if False else yarascan.status(cfg2)["rules_ok"], 0)
+        self.assertTrue(yarascan.scan_bytes(EICAR, "t.txt", self.cfg)["matches"])  # riattivando tornano
+
+    def test_upload_validates_and_delete(self):
+        with self.assertRaises(ValueError):
+            yarascan.add_rule_file("../x.yar", b"rule a { condition: true }")
+        with self.assertRaises(ValueError):
+            yarascan.add_rule_file("rotta.yar", b"rule a { condition: nope }")
+        r = yarascan.add_rule_file("zz_prova.yar", b"rule Prova_zz { meta: severity = \"alta\" strings: $a = \"qqqzzz\" condition: $a }")
+        try:
+            self.assertEqual(r["rules"], 1)
+            f = self.tmp / "t.txt"
+            f.write_bytes(b"xx qqqzzz xx")
+            mine = lambda cfg: [m["rule"] for m in yarascan.scan_data(f, cfg)["matches"] if m["rule"] == "Prova_zz"]  # altre regole dell'utente non c'entrano
+            self.assertEqual(mine(self.cfg), ["Prova_zz"])
+            off = dict(self.cfg, off_rules=["zz_prova.yar::Prova_zz"])
+            self.assertEqual(mine(off), [])
+        finally:
+            yarascan.delete_rule_file("zz_prova.yar")
+        self.assertFalse((yarascan.RULES_DIR / "zz_prova.yar").exists())
 
     def test_problems_from_results(self):
         folder = self.tmp
@@ -117,7 +152,10 @@ class Scan(unittest.TestCase):
         before = set(glob.glob(tf.gettempdir() + "/pcapyara_*"))
         res = yarascan.extract_and_scan(p, tshark, self.cfg)
         self.assertEqual(set(glob.glob(tf.gettempdir() + "/pcapyara_*")), before)  # cartella temporanea cancellata
-        self.assertTrue(any(m["rule"] == "EICAR_test" for f in res["files"] for m in f["matches"]), res)
+        if any(f.get("blocked") for f in res["files"]):  # Windows Defender ha bloccato il file EICAR estratto: il riscontro è «Bloccato_dal_sistema»
+            self.assertTrue(any(m["rule"] == "Bloccato_dal_sistema" for f in res["files"] for m in f["matches"]), res)
+        else:
+            self.assertTrue(any(m["rule"] == "EICAR_test" for f in res["files"] for m in f["matches"]), res)
 
 
 if __name__ == "__main__":
@@ -165,6 +203,9 @@ class Endpoints(unittest.TestCase):
             self.assertIn("EICAR_test", app.yara_text("j1", "CAbc123XYZ9"))
             self.assertEqual([p["id"] for p in yarascan.problems(job)], ["Y1"])
             self.assertEqual(c.put("/api/yara", json={"enabled": False}).status_code, 403)  # serve l'intestazione
+            st = c.put("/api/yara", json={"off_rules": ["esempi.yar::Mimikatz_stringhe"]}, headers=h).json()
+            self.assertEqual(st["rules_active"], st["rules_total"] - 1)
+            self.assertEqual(c.post("/api/yara/rules?name=a.txt", content=b"x", headers=h).status_code, 400)
         finally:
             app.DATA, app.YARA_CONFIG = real[0], real[1]
             app.jobs.clear(); app.jobs.update(real[2])

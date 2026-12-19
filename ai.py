@@ -332,9 +332,32 @@ TOOLS = [{"type": "function", "function": {
             "porta": {"type": "integer"}, "protocollo": {"type": "string", "description": "tcp, udp o icmp"}}}}}]
 
 
-TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni", "analizza_arp": "arp", "file_trasferiti": "file", "scansiona_file": "yara"}
+TOOL_KEY = {"ricostruisci": "incidente", "cronologia": "cronologia", "cerca_ovunque": "ovunque", "analizza_ttl": "ttl", "connessioni_host": "connessioni", "analizza_arp": "arp", "sequenze_comportamenti": "sequenze", "file_trasferiti": "file", "scansiona_file": "yara",
+            "catalogo_dati": "catalogo", "interroga_dati": "query", "leggi_pacchetto": "payload_l7", "cerca_nei_payload": "cerca_payload",
+            "cerca_nei_livelli": "cerca_livelli", "riassunto_livello": "riassunto_livello"}
 CORRELATION_TOOLS = set(TOOL_KEY)
 TOOLS += [
+    {"type": "function", "function": {
+        "name": "catalogo_dati", "description": "Elenco delle tabelle che l'analista ha caricato (livelli 2, 3, 4, 7 e strumenti) con righe e colonne. Chiamalo prima di interrogare i dati: "
+        "esiste solo ciò che è elencato.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "interroga_dati", "description": "Esegue UNA SELECT in sola lettura sulle tabelle caricate (packets, flows, l2, l3, l4, l7, tshark_pkts, suricata_alerts; i log di Zeek come zk.zeek_conn, "
+        "zk.zeek_http…). Massimo 100 righe. Per conteggi e classifiche usa GROUP BY; non servono altri permessi.",
+        "parameters": {"type": "object", "properties": {"sql": {"type": "string"}, "limite": {"type": "integer"}}, "required": ["sql"]}}},
+    {"type": "function", "function": {
+        "name": "cerca_nei_livelli", "description": "Cerca un valore in TUTTI i livelli caricati (2, 3, 4, 7) senza scrivere SQL: un indirizzo IP (pacchetti, protocolli, TTL, interlocutori, ARP, porte, payload), "
+        "un MAC (IP associati, VLAN), una porta o un numero (client e server, VLAN, TTL), un protocollo (tcp, udp, icmp, arp), un flag TCP (syn, rst, fin, ack, psh, urg) oppure un testo "
+        "(payload, tshark, Suricata). Dice anche quali livelli non sono caricati. Opzionale: livello = L2, L3, L4 o L7.",
+        "parameters": {"type": "object", "properties": {"valore": {"type": "string"}, "livello": {"type": "string"}}, "required": ["valore"]}}},
+    {"type": "function", "function": {
+        "name": "riassunto_livello", "description": "Riassunto di un livello caricato (L2, L3, L4 o L7): classifiche, distribuzioni (TTL, porte, flag, protocolli), anomalie. Usalo per domande generali su un livello.",
+        "parameters": {"type": "object", "properties": {"livello": {"type": "string"}}, "required": ["livello"]}}},
+    {"type": "function", "function": {
+        "name": "leggi_pacchetto", "description": "Contenuto (payload TCP/UDP) di un pacchetto, letto dal pcap: testo ed esadecimale. Serve il livello 7 caricato. frame = numero del pacchetto.",
+        "parameters": {"type": "object", "properties": {"frame": {"type": "integer"}}, "required": ["frame"]}}},
+    {"type": "function", "function": {
+        "name": "cerca_nei_payload", "description": "Cerca un testo (almeno 3 caratteri) nei payload dei pacchetti, con contesto. Serve il livello 7 caricato. Filtri opzionali: ip, porta.",
+        "parameters": {"type": "object", "properties": {"testo": {"type": "string"}, "ip": {"type": "string"}, "porta": {"type": "integer"}}, "required": ["testo"]}}},
     {"type": "function", "function": {
         "name": "analizza_ttl", "description": "TTL (time to live) dei pacchetti inviati da ogni host, letti dal file pcap: valori più comuni, "
         "TTL iniziale stimato, numero di salti, sistema operativo probabile e anomalie (spoofing, NAT). Senza argomenti: i 15 host più attivi; "
@@ -348,6 +371,10 @@ TOOLS += [
         "name": "scansiona_file", "description": "Estrae i file di un flusso dal pcap e li scansiona con le regole YARA (solo se l'utente ha attivato YARA). "
         "Restituisce nome, dimensione, hash e regole scattate, mai il contenuto. Serve l'uid del flusso (da file_trasferiti o connessioni_host).",
         "parameters": {"type": "object", "properties": {"uid": {"type": "string"}}, "required": ["uid"]}}},
+    {"type": "function", "function": {
+        "name": "sequenze_comportamenti", "description": "Sequenze di comportamenti che si ripetono (esempio S → P → W: raffica SYN, scansione porte, attacco web) con codice Q-xxxx, "
+        "host coinvolti, orari di ogni occorrenza e la «frase» di azioni di ogni host. Usalo per capire se più IP seguono lo stesso schema o per spiegare una sequenza. Senza argomenti.",
+        "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "analizza_arp", "description": "Analisi dei pacchetti ARP (richieste e RISPOSTE) dal file pcap: IP annunciati da più MAC (spoofing), MAC che rispondono "
         "per più IP, ARP gratuiti, risposte senza richiesta, MAC dichiarato diverso da quello Ethernet. Senza argomenti: tutta la cattura; con ip: solo quell'host. "
@@ -478,13 +505,15 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                (("\n" + case_text[:int(len(case_text) * scale)]) if case_text else "") +
                (("\nPanoramica e incidenti già correlati dall'app (cronologia unica di log, pacchetti e payload):\n"
                  + correlation["panoramica"][:int(3000 * scale)]) if correlation.get("panoramica") else "") +
+               (("\n" + correlation["regole"]()[:int(2500 * scale)]) if correlation.get("regole") else "") +
+               (("\n" + correlation["catalogo"]()[:int(2500 * scale)]) if correlation.get("catalogo") else "") +
                ("\nPer collegare gli eventi usa: ricostruisci(incidente o IP) = storia di un incidente con cronologia e fatti; "
                 "cronologia(ip, da, a) = eventi di un host in ordine di tempo da tutti i log, pacchetti e problemi; "
                 "cerca_ovunque(testo) = cerca un IP, uid, dominio o parola in TUTTI i log, nei problemi e nei payload web insieme. "
                 "Per domande di insieme (cosa è successo, chi attacca chi) parti da questi, poi verifica con i log." if correlation else "") +
                "\nRIFERIMENTI CLICCABILI: nelle risposte indica sempre quali flussi, pacchetti o payload sono coinvolti, usando SOLO identificativi "
-               "ricevuti dagli strumenti: uid Zeek del flusso (es. CxYz1AbC2dEf3GhI4j), «frame N» per un pacchetto, ID del problema (P3) e, per un payload, "
-               "[[payload:UID]] oppure [[payload:P3]]. L'app li trasforma in link che aprono flusso, pacchetti e payload: non inventare mai un identificativo." +
+               "ricevuti dagli strumenti: uid Zeek del flusso (una sigla di circa 18 caratteri che inizia per C, copiata da un risultato degli strumenti: mai scritta a mano né presa da questo testo), «frame N» per un pacchetto, ID del problema (P3) e, per un payload, "
+               "[[payload:UID]] oppure [[payload:P3]]; [[flusso:...]] vuole sempre un uid di flusso, mai un ID di problema né un indirizzo. L'app li trasforma in link che aprono flusso, pacchetti e payload: non inventare mai un identificativo." +
                ("\nPer TTL, sistema operativo, distanza in salti o IP falsificati usa analizza_ttl; per ARP e ARP reply usa analizza_arp (non esistono tabelle ARP da cercare); per sapere quali connessioni di un host sono riuscite "
                 "o fallite usa connessioni_host (dà gli uid); per file, eseguibili o malware trasferiti usa file_trasferiti e poi scansiona_file(uid) (YARA), citando il flusso come [[flusso:UID]]." if correlation else "") +
                ("\nPer 'cosa ha fatto l'host X' o 'chi è X' usa dossier_host(ip o MAC): riassume ruolo, problemi in ordine di "
@@ -513,8 +542,8 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
         try:
             msg = complete(name, messages, **extra)
         except AIError:
-            if "tools" not in extra or round_:
-                raise
+            if "tools" not in extra or round_ or use_cloud():
+                raise  # col cloud un errore (anche «Invio annullato») non va ritentato: chiederebbe una seconda conferma
             extra.pop("tools")  # modello senza tool calling
             continue
         calls = msg.get("tool_calls") or (text_tool_calls(msg.get("content")) if "tools" in extra else None)
@@ -549,6 +578,9 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 elif c["function"]["name"] == "analizza_ttl" and correlation.get("ttl"):
                     queries.append(f"ttl: {args.get('ip') or 'host più attivi'}")
                     result = correlation["ttl"](str(args.get("ip") or ""))[:int(5000 * scale)]
+                elif c["function"]["name"] == "sequenze_comportamenti" and correlation.get("sequenze"):
+                    queries.append("sequenze di comportamenti")
+                    result = correlation["sequenze"]()[:int(5000 * scale)]
                 elif c["function"]["name"] == "analizza_arp" and correlation.get("arp"):
                     queries.append(f"arp: {args.get('ip') or 'tutta la cattura'}")
                     result = correlation["arp"](str(args.get("ip") or ""))[:int(5000 * scale)]
@@ -565,6 +597,30 @@ def _chat(history, findings, tables, search, payload, preferred, packets, quick,
                 elif c["function"]["name"] == "cerca_ovunque" and correlation.get("ovunque"):
                     queries.append(f"ovunque: {args.get('testo')}")
                     result = correlation["ovunque"](str(args.get("testo") or ""))[:int(4500 * scale)]
+                elif c["function"]["name"] == "catalogo_dati" and correlation.get("catalogo"):
+                    queries.append("catalogo dei dati caricati")
+                    result = correlation["catalogo"]()[:int(5000 * scale)]
+                elif c["function"]["name"] == "interroga_dati" and correlation.get("query"):
+                    queries.append(f"dati: {str(args.get('sql'))[:100]}")
+                    result = correlation["query"](str(args.get("sql") or ""), args.get("limite") or 100)[:int(5000 * scale)]
+                elif c["function"]["name"] == "cerca_nei_livelli" and correlation.get("cerca_livelli"):
+                    queries.append(f"cerca nei livelli: {args.get('valore')}")
+                    try:
+                        result = correlation["cerca_livelli"](str(args.get("valore") or ""), str(args.get("livello") or ""))[:int(5000 * scale)]
+                    except ValueError as exc:
+                        result = json.dumps({"errore": str(exc)})
+                elif c["function"]["name"] == "riassunto_livello" and correlation.get("riassunto_livello"):
+                    queries.append(f"riassunto: {args.get('livello')}")
+                    try:
+                        result = correlation["riassunto_livello"](str(args.get("livello") or ""))[:int(4500 * scale)]
+                    except ValueError as exc:
+                        result = json.dumps({"errore": str(exc)})
+                elif c["function"]["name"] == "leggi_pacchetto" and correlation.get("payload_l7"):
+                    queries.append(f"pacchetto: {args.get('frame')}")
+                    result = correlation["payload_l7"](int(args.get("frame")))[:int(4000 * scale)]
+                elif c["function"]["name"] == "cerca_nei_payload" and correlation.get("cerca_payload"):
+                    queries.append(f"cerca nei payload: {args.get('testo')}")
+                    result = correlation["cerca_payload"](str(args.get("testo") or ""), args.get("ip") or "", args.get("porta"))[:int(4500 * scale)]
                 elif c["function"]["name"] == "leggi_payload":
                     if args.get("ip") and args.get("peer"):
                         queries.append(f"payload: {args['ip']} {args['peer']} {args.get('porta') or ''}".strip())

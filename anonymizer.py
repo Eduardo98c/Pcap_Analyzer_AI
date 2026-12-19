@@ -400,6 +400,14 @@ RE_IKV = re.compile(
     r"""(?<![\w.\-])(?=(?P<key>[A-Za-z_][\w.\-]{0,60}))(?P=key)[ \t]*[:=][ \t]*(?![/\\])(?P<val>[^\s"'`,;&<>()\[\]{}#=]{2,})""")
 RE_CLI = re.compile(
     r"""(?i)(?<![\w])--?(?:password|passwd|pwd|pass|token|secret|api[-_]?key|access[-_]?key)(?:=|[ \t]+)(?P<q>["']?)(?P<val>[^\s"']+)(?P=q)""")
+# password scritta in prosa o in comandi di protocollo («con password Segreta123», «PASS secret123»): il valore deve sembrare una
+# password (almeno 6 caratteri con una cifra o un simbolo), così parole comuni come «password dimenticata» non scattano
+RE_PWPROSE = re.compile(
+    r"""(?i)(?:(?<![\w])(?:password|passwd|pwd|passphrase|parola\s+d'ordine)\b[ \t]*(?:è|e'|is|=|:)?[ \t]+|(?m:^)[ \t]*PASS[ \t]+)(?P<val>(?=[^\s"'<>]*[\d!@#$%^&*_\-+])[^\s"'<>,;]{6,})""")
+# «"password" = "valore"», «password: valore»: la chiave sensibile viene riconosciuta anche quando un'altra chiave la precede sulla stessa riga
+# (tshark: «Form item: "password" = "x"»), caso in cui il rilevamento generico chiave=valore la scambia per il valore della chiave precedente
+RE_QPW = re.compile(
+    r"""(?i)["']?\b(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key)["']?[ \t]*(?:=>|:=|=|:)[ \t]*["']?(?P<val>[^\s"',;&<>]{3,})""")
 RE_SQLPW = re.compile(r"""(?i)(?:IDENTIFIED[ \t]+BY|PASSWORD)[ \t]+(?P<q>['"])(?P<val>[^'"\n]+)(?P=q)""")
 RE_INSERT = re.compile(r"(?i)INSERT\s+(?:IGNORE\s+)?INTO\s+[^\s(]+\s*\(([^)]*)\)\s*VALUES\s*")
 RE_SQLSTR = re.compile(r"'((?:[^'\\\n]|''|\\.)*)'")
@@ -1844,6 +1852,10 @@ class Anonymizer:
                 add(m.start("val"), m.end("val"), "secret", P["kv"])
             for m in RE_SQLPW.finditer(text):
                 add(m.start("val"), m.end("val"), "secret", P["kv"])
+            for m in RE_PWPROSE.finditer(text):
+                add(m.start("val"), m.end("val"), "secret", P["kv"])
+            for m in RE_QPW.finditer(text):
+                add(m.start("val"), m.end("val"), "secret", P["kv"])
         if o.get("urlcred"):
             for m in RE_CONN.finditer(text):
                 if m.group("user").lower() not in SAFE_USERS:
@@ -1964,6 +1976,13 @@ class Anonymizer:
                     add(m.start(1), m.end(1), "sqlstr", P["sqlstr"])
         if o.get("numbers"):
             self._detect_numbers(text, o, add)
+        # Un valore riconosciuto come segreto va nascosto ovunque compaia nello stesso testo (es. tshark scrive la password sia nella riga
+        # «Form item: "password" = "x"» sia in «Value: x»): senza questo passaggio resterebbe leggibile nella seconda.
+        secrets_seen = {text[m.start:m.end] for m in ms if m.cat == "secret" and len(text[m.start:m.end]) >= 4}
+        for val in secrets_seen:
+            for m in re.finditer(r"(?<![\w])" + re.escape(val) + r"(?![\w])", text):
+                if not any(x.start <= m.start() and m.end() <= x.end for x in ms if x.cat == "secret"):
+                    add(m.start(), m.end(), "secret", P["kv"])
         return ms
 
     def _detect_dates(self, text, o, add):
