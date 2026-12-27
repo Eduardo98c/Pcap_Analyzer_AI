@@ -1129,7 +1129,7 @@ def ui_checks(args, app_module):
             page.wait_for_timeout(1000)
             step("Apertura analisi", lambda pg: pg.click(f"#jobs li button[title=\"{job_name}\"]"))
             tabs = [t.strip() for t in page.locator("#menu button span:first-child").all_inner_texts()]
-            for tab in tabs or ["Riepilogo", "Problemi", "Fascicolo", "Rete", "Host", "Livello 2", "Log Zeek", "Pacchetti",
+            for tab in tabs or ["Riepilogo", "Problemi", "Caso", "Comportamento", "Rete", "Host", "Livello 2", "Log Zeek", "Pacchetti",
                                 "Assistente IA", "Report", "Perimetro"]:
                 step(f"Scheda «{tab}»", lambda pg, t=tab: pg.click(f"#menu button:has(span:text-is('{t}'))"))
             step("Problemi: apri una scheda e «Vedi le evidenze»", lambda pg: (
@@ -1145,7 +1145,8 @@ def ui_checks(args, app_module):
                 pg.locator("details[open] .triage select").first.select_option(""), pg.fill("details[open] textarea", ""),
                 pg.click("button:has-text('Salva valutazione')")))
             step("Fascicolo: dossier di un attore, payload e nota", lambda pg: (
-                pg.click("#menu button:has(span:text-is('Fascicolo'))"), pg.wait_for_timeout(700),
+                pg.click("#menu button:has(span:text-is('Caso'))"), pg.wait_for_timeout(500),
+                pg.click(".hubtabs button:has-text('Elenco')"), pg.wait_for_timeout(700),
                 pg.click("#view table tbody tr a"), pg.wait_for_timeout(1200),
                 pg.wait_for_selector("#view h2:has-text('Dossier')"),
                 pg.click("button:has-text('Carica i payload')"), pg.wait_for_timeout(1500),
@@ -1998,8 +1999,8 @@ def ui_full(args, xid, mainid, info, app_module):
                 tab(pg, "Log Zeek")
                 ctx.require("conn" in pg.locator("#view select").first.inner_text(), "Log Zeek senza il log conn")
                 tab(pg, "Rete")
-                tab(pg, "Fascicolo")
-            step("Log Zeek (include i flussi), Rete, Fascicolo", lograw)
+                tab(pg, "Caso")
+            step("Log Zeek (include i flussi), Rete, Caso", lograw)
             browser.close()
     finally:
         server.should_exit = True

@@ -479,7 +479,7 @@ class Links(unittest.TestCase):
     def test_new_tools_exist_only_when_the_app_provides_them(self):
         names = {t["function"]["name"] for t in ai.TOOLS}
         self.assertTrue({"analizza_ttl", "connessioni_host"} <= names)
-        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp", "sequenze", "file", "yara", "catalogo", "query", "payload_l7", "cerca_payload", "cerca_livelli", "riassunto_livello"})
+        self.assertEqual({k for k in ai.TOOL_KEY.values()}, {"incidente", "cronologia", "ovunque", "ttl", "connessioni", "arp", "sequenze", "file", "yara", "catalogo", "query", "payload_l7", "cerca_payload", "cerca_livelli", "riassunto_livello", "comportamenti"})
 
     def test_flow_endpoint_rejects_bad_uid(self):
         c = TestClient(app.app, base_url="http://127.0.0.1")
@@ -559,7 +559,7 @@ class FrontendNames(unittest.TestCase):
         """app.js, aiui.js e layers.js sono script classici: una funzione con lo stesso nome ne sovrascrive un'altra (è successo con rulesCard)."""
         import re
         seen = {}
-        for f in ("app.js", "aiui.js", "layers.js", "behaviors.js"):
+        for f in ("app.js", "aiui.js", "layers.js", "behaviors.js", "attackmap.js", "anomalyui.js", "hub.js"):
             src = (Path(__file__).resolve().parent.parent / "static" / f).read_text(encoding="utf-8")
             for m in re.finditer(r"^(?:async\s+)?function\s+([A-Za-z0-9_$]+)|^(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=", src, re.M):
                 seen.setdefault(m.group(1) or m.group(2), []).append(f)

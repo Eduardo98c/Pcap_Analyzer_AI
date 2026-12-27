@@ -32,8 +32,66 @@ def parse_net(text: str):
         raise ValueError(f"'{text[:60]}' non è un IP o una rete valida (esempi: 10.0.0.5, 192.168.1.0/24, fd00::/8)")
 
 
-def clean_entries(raw, key: str, label: str) -> list[dict]:
-    """Normalizza e valida; solleva ValueError con il messaggio da mostrare all'utente."""
+IP_TOKEN = r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]*)"
+
+
+def parse_entry(net_text, rest="") -> tuple[list, str, list[str]]:
+    """Una riga dell'elenco → (reti, nome, spiegazioni di come è stata letta).
+
+    Oltre a «IP» e «IP/prefisso» capisce le forme che le persone scrivono davvero e che altrimenti diventerebbero un IP singolo con un
+    «nome» sbagliato: «192.168.88.0 /23», «192.168.88.0 23», «192.168.88.0 255.255.254.0» (maschera), «192.168.88.0 0.0.1.255» (wildcard),
+    intervalli «192.168.88.10-192.168.88.50» o «192.168.88.10 - 192.168.88.50» (diventano le reti CIDR che li coprono) e più reti separate da virgola."""
+    first, rest = str(net_text or "").strip(), str(rest or "").strip()
+    if not first:
+        raise ValueError("riga vuota")
+    typed = (first + " " + rest).strip()
+    merged = False
+    if re.fullmatch(IP_TOKEN, first):  # «IP /23», «IP 23», «IP maschera»: la parte dopo lo spazio è il prefisso, non il nome
+        m = re.match(r"^/\s*(\d{1,3})\b\s*(.*)$", rest)
+        if m:
+            first, rest, merged = f"{first}/{m[1]}", m[2], True
+        elif re.fullmatch(r"\d{1,2}", rest):
+            first, rest, merged = f"{first}/{rest}", "", True
+        else:
+            m = re.match(rf"^({IP_TOKEN})\b\s*(.*)$", rest)
+            if m:
+                try:
+                    ipaddress.ip_network(f"{first}/{m[1]}", strict=False)  # maschera di rete o wildcard
+                    first, rest, merged = f"{first}/{m[1]}", m[2], True
+                except ValueError:
+                    pass
+    span = re.fullmatch(rf"({IP_TOKEN})\s*-\s*({IP_TOKEN})", first)
+    ends = (span[1], span[2]) if span else None
+    if not ends and re.fullmatch(IP_TOKEN, first):  # «a - b» scritto con gli spazi: il trattino finisce nel nome
+        m = re.match(rf"^-\s*({IP_TOKEN})\b\s*(.*)$", rest)
+        if m:
+            ends, rest = (first, m[1]), m[2]
+    notes: list[str] = []
+    if ends:
+        try:
+            lo, hi = ipaddress.ip_address(ends[0]), ipaddress.ip_address(ends[1])
+            if lo.version != hi.version or lo > hi:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"'{typed[:60]}' non è un intervallo valido (esempio: 192.168.1.10-192.168.1.50)")
+        nets = list(ipaddress.summarize_address_range(lo, hi))
+        if len(nets) > 64:
+            raise ValueError(f"'{typed[:60]}': l'intervallo richiede troppe reti, scrivilo come reti con prefisso")
+        notes.append(f"{ends[0]}-{ends[1]} → " + ", ".join(map(str, nets)))
+        return nets, rest, notes
+    nets = []
+    for part in [p.strip() for p in re.split(r"[,;]", first) if p.strip()]:
+        net = parse_net(part)
+        if "/" in part:
+            if merged or str(net) != part:
+                host_bits = ipaddress.ip_interface(part.split("/")[0] + "/" + str(net.prefixlen)).ip != net.network_address
+                notes.append(f"{typed if merged else part} → {net}" + (" (i bit dell'host sono azzerati: la rete è quella)" if host_bits else ""))
+        nets.append(net)
+    return nets, rest, notes
+
+
+def clean_entries(raw, key: str, label: str, notes: list | None = None) -> list[dict]:
+    """Normalizza e valida; solleva ValueError con il messaggio da mostrare all'utente. `notes` raccoglie come sono state lette le righe."""
     if not isinstance(raw, list):
         raise ValueError(f"{label}: formato non valido")
     if len(raw) > MAX_ENTRIES:
@@ -42,14 +100,17 @@ def clean_entries(raw, key: str, label: str) -> list[dict]:
     for i, item in enumerate(raw, 1):
         item = item if isinstance(item, dict) else {"net": item}
         try:
-            net = parse_net(item.get("net", ""))
+            nets, rest, how = parse_entry(item.get("net", ""), item.get("name", item.get("note", "")))
         except ValueError as exc:
             raise ValueError(f"{label}, voce {i}: {exc}")
-        if str(net) in seen:
-            continue
-        seen.add(str(net))
-        note = "".join(c for c in str(item.get("name", item.get("note", "")) or "") if ord(c) >= 32).strip()[:80]
-        out.append({"net": str(net), key: note})
+        if notes is not None:
+            notes += [f"{label}: {h}" for h in how]
+        note = "".join(c for c in str(rest or "") if ord(c) >= 32).strip()[:80]
+        for net in nets:
+            if str(net) in seen:
+                continue
+            seen.add(str(net))
+            out.append({"net": str(net), key: note})
     return out
 
 
@@ -66,7 +127,7 @@ def parse_ports(text) -> list[tuple[int, int]]:
     return out
 
 
-def clean_exposed(raw) -> list[dict]:
+def clean_exposed(raw, notes: list | None = None) -> list[dict]:
     """Server raggiungibili da fuori: {net, ports: "80,443" (vuoto = tutte), note}."""
     if not isinstance(raw, list):
         raise ValueError("Server esposti: formato non valido")
@@ -76,16 +137,24 @@ def clean_exposed(raw) -> list[dict]:
     for i, item in enumerate(raw, 1):
         item = item if isinstance(item, dict) else {"net": item}
         try:
-            net = parse_net(item.get("net", ""))
-            ports = parse_ports(item.get("ports", ""))
+            nets, rest, how = parse_entry(item.get("net", ""), item.get("note", item.get("name", "")))
+            given = str(item.get("ports", "") or "")
+            if not given:  # «10.0.0.0 /24 80,443 nome»: dopo la maschera possono esserci le porte
+                first, _, tail = rest.partition(" ")
+                if first and re.fullmatch(r"\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*", first):
+                    given, rest = first, tail.strip()
+            ports = parse_ports(given)
         except ValueError as exc:
             raise ValueError(f"Server esposti, voce {i}: {exc}")
+        if notes is not None:
+            notes += [f"Server esposti: {h}" for h in how]
         text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ports)
-        if (str(net), text) in seen:
-            continue
-        seen.add((str(net), text))
-        note = "".join(c for c in str(item.get("note", item.get("name", "")) or "") if ord(c) >= 32).strip()[:80]
-        out.append({"net": str(net), "ports": text, "note": note})
+        note = "".join(c for c in str(rest or "") if ord(c) >= 32).strip()[:80]
+        for net in nets:
+            if (str(net), text) in seen:
+                continue
+            seen.add((str(net), text))
+            out.append({"net": str(net), "ports": text, "note": note})
     return out
 
 
@@ -119,6 +188,7 @@ class State:
         self.perimeter = Nets(data["perimeter"])
         self.trusted = Nets(data["trusted"])
         self.outbound = Nets(data.get("outbound", []))
+        self.watch = Nets(data.get("watch", []))  # IP o reti sospette indicate dall'utente (elenco di indicatori): chi le contatta va segnalato
         self.exposed = [(ipaddress.ip_network(e["net"]), parse_ports(e["ports"]), e["note"]) for e in data.get("exposed", [])]
         self.version = hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()[:10]
 
@@ -153,6 +223,29 @@ class State:
             return False
         return any(addr.version == n.version and addr in n and (not ranges or any(a <= int(port or -1) <= b for a, b in ranges))
                    for n, ranges, _ in self.exposed)
+
+    def exposed_host(self, ip) -> bool:
+        """L'IP compare tra i server esposti (con qualunque porta)."""
+        try:
+            addr = ipaddress.ip_address(str(ip))
+        except ValueError:
+            return False
+        return any(addr.version == n.version and addr in n for n, _, _ in self.exposed)
+
+    def is_watched(self, ip) -> bool:
+        return bool(ip) and bool(self.watch) and self.watch.contains(str(ip))
+
+    def role(self, ip) -> str:
+        """Ruolo dichiarato dall'utente per l'IP: «uscita» (host in uscita, es. proxy), «server» (server esposto), «fidato», «sospetto» (elenco indicatori) o vuoto."""
+        if not ip:
+            return ""
+        if self.outbound and self.outbound.contains(str(ip)):
+            return "uscita"
+        if self.exposed_host(ip):
+            return "server"
+        if self.is_trusted(ip):
+            return "fidato"
+        return "sospetto" if self.is_watched(ip) else ""
 
     def is_trusted(self, ip) -> bool:
         return bool(ip) and bool(self.trusted) and self.trusted.contains(str(ip))
@@ -243,7 +336,8 @@ def _read() -> dict:
         return {"perimeter": clean_entries(raw.get("perimeter", []), "name", "Perimetro"),
                 "trusted": clean_entries(raw.get("trusted", []), "note", "Host fidati"), **_scan_min(raw.get("scan_min"), strict=False),
                 **_scan_out(raw.get("scan_out"), strict=False),
-                "exposed": clean_exposed(raw.get("exposed", [])), "outbound": clean_entries(raw.get("outbound", []), "note", "Host in uscita")}
+                "exposed": clean_exposed(raw.get("exposed", [])), "outbound": clean_entries(raw.get("outbound", []), "note", "Host in uscita"),
+                "watch": clean_entries(raw.get("watch", []), "note", "IP sospetti")}
     except (OSError, ValueError, AttributeError):
         return {"perimeter": [], "trusted": []}
 
@@ -261,15 +355,19 @@ def state() -> State:
         return _cache["state"]
 
 
-def save(perimeter, trusted, scan_min="keep", scan_out="keep", exposed="keep", outbound="keep") -> State:
-    data = {"perimeter": clean_entries(perimeter, "name", "Perimetro"),
-            "trusted": clean_entries(trusted, "note", "Host fidati"),
+def save(perimeter, trusted, scan_min="keep", scan_out="keep", exposed="keep", outbound="keep", watch="keep") -> State:
+    notes: list[str] = []
+    data = {"perimeter": clean_entries(perimeter, "name", "Perimetro", notes),
+            "trusted": clean_entries(trusted, "note", "Host fidati", notes),
             **(_scan_min(scan_min) if scan_min != "keep" else _scan_min(state().data.get("scan_min"), strict=False)),
             **(_scan_out(scan_out) if scan_out != "keep" else _scan_out(state().data.get("scan_out"), strict=False)),
-            "exposed": clean_exposed(state().data.get("exposed", []) if exposed == "keep" else exposed),
-            "outbound": clean_entries(state().data.get("outbound", []) if outbound == "keep" else outbound, "note", "Host in uscita")}
+            "exposed": clean_exposed(state().data.get("exposed", []) if exposed == "keep" else exposed, notes),
+            "outbound": clean_entries(state().data.get("outbound", []) if outbound == "keep" else outbound, "note", "Host in uscita", notes),
+            "watch": clean_entries(state().data.get("watch", []) if watch == "keep" else watch, "note", "IP sospetti", notes)}
     fd, tmp = tempfile.mkstemp(dir=PATH.parent, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, PATH)
-    return state()
+    st = state()
+    st.notes = notes  # come sono state lette le righe che non erano già nella forma «rete/prefisso»
+    return st

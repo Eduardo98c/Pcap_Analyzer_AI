@@ -133,3 +133,24 @@ def connection_summary(db, ip: str) -> dict | None:
                        f"FROM zeek_conn WHERE \"{ORIG}\" = ? OR \"{RESP}\" = ?", [ip] * 4).fetchone()
         res["bytes_sent"], res["bytes_received"] = b
     return res
+
+
+def packet_connection_summary(db, ip: str, table: str = "pk.packets") -> dict | None:
+    """Stesso formato di connection_summary, ma calcolato dai pacchetti (senza Zeek): i conteggi sono in pacchetti."""
+    have = {r[0] for r in db.execute(f"DESCRIBE {table}").fetchall()}
+    if "src_ip" not in have:
+        return None
+    row = db.execute(f"SELECT count(*) FILTER (WHERE src_ip = ?), count(*) FILTER (WHERE dst_ip = ?), min(ts), max(ts), "
+                     f"count(DISTINCT CASE WHEN src_ip = ? THEN dst_ip ELSE src_ip END), "
+                     f"coalesce(sum(length) FILTER (WHERE src_ip = ?), 0), coalesce(sum(length) FILTER (WHERE dst_ip = ?), 0) "
+                     f"FROM {table} WHERE src_ip = ? OR dst_ip = ?", [ip] * 7).fetchone()
+    if not row or not (row[0] or row[1]):
+        return None
+    res = {"unit": "pacchetti", "outgoing": row[0], "incoming": row[1], "first": row[2], "last": row[3], "peers": row[4],
+           "bytes_sent": row[5], "bytes_received": row[6], "ports_used": [], "ports_served": []}
+    if "dst_port" in have:
+        res["ports_used"] = [{"port": p, "proto": pr, "n": n} for p, pr, n in db.execute(
+            f"SELECT dst_port, transport, count(*) n FROM {table} WHERE src_ip = ? AND dst_port IS NOT NULL GROUP BY 1, 2 ORDER BY n DESC LIMIT 5", [ip]).fetchall()]
+        res["ports_served"] = [{"port": p, "proto": pr, "n": n} for p, pr, n in db.execute(
+            f"SELECT dst_port, transport, count(*) n FROM {table} WHERE dst_ip = ? AND dst_port IS NOT NULL GROUP BY 1, 2 ORDER BY n DESC LIMIT 5", [ip]).fetchall()]
+    return res

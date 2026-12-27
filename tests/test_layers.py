@@ -280,5 +280,90 @@ class Livelli(unittest.TestCase):
             yarascan.save_results(app.job_dir(self.jid), data)
 
 
+    def test_zzz_summary_without_zeek(self):
+        """Il riepilogo (panoramica e grafici) si calcola dai pacchetti anche senza Zeek; la timeline passa ai pacchetti."""
+        self.load("L2", "L3", "L4")
+        o = self.c.get(f"/api/jobs/{self.jid}/overview").json()
+        self.assertEqual(o["unit"], "pacchetti")
+        self.assertEqual(sum(o["timeline"]["values"]), self.n)
+        self.assertEqual(o["sources"][0]["value"], "10.0.0.5")
+        c = self.c.get(f"/api/jobs/{self.jid}/charts").json()
+        self.assertEqual(c["unit"], "pacchetti")
+        self.assertEqual(c["hosts"][0]["host"], "10.0.0.5")
+        self.assertIn("tcp", [r["label"] for r in c["protocols"]])
+        self.assertFalse(self.c.get(f"/api/jobs/{self.jid}/timeline", params={"metric": "conns"}).json()["available"])
+        self.assertTrue(self.c.get(f"/api/jobs/{self.jid}/timeline", params={"metric": "packets"}).json()["available"])
+
+
+    def test_zzz_files_and_host_without_zeek(self):
+        """Senza Zeek: file riconosciuti dalla firma del payload (L7) e riepilogo host dai pacchetti."""
+        tmp = Path(self.tmp.name)
+        pk = []
+        base = sc.Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02")
+        for i, body in enumerate((b"MZ\x90\x00\x03\x00" + b"A" * 40, b"%PDF-1.4 abc", b"hello")):
+            p = base / sc.IP(src="10.9.0.1", dst="10.9.0.2") / sc.TCP(sport=80, dport=40000 + i, flags="PA") / sc.Raw(body)
+            p.time = 1_700_000_000.0 + i
+            pk.append(p)
+        path = tmp / "f.pcap"
+        sc.wrpcap(str(path), pk)
+        jid = self.c.post("/api/jobs?name=f.pcap&mode=livelli", content=path.read_bytes(), headers=H).json()["id"]
+        self.assertEqual(self.c.post(f"/api/jobs/{jid}/layers/load", json={"levels": ["L2", "L3", "L4", "L7"]}, headers=H).status_code, 200)
+        for _ in range(300):
+            if (self.c.get(f"/api/jobs/{jid}/layers").json()["running"] or {}).get("status") != "in corso":
+                break
+            time.sleep(0.2)
+        d = self.c.get(f"/api/jobs/{jid}/files").json()
+        self.assertEqual(d["files"], [])
+        self.assertEqual({r["kind"] for r in d["from_packets"]}, {"eseguibile Windows (MZ)", "PDF"})
+        h = self.c.get(f"/api/jobs/{jid}/host/10.9.0.1").json()["summary"]["connections"]
+        self.assertEqual((h["unit"], h["outgoing"], h["incoming"]), ("pacchetti", 3, 0))
+        self.assertEqual(self.c.get(f"/api/jobs/{jid}/overview").json()["unit"], "pacchetti")
+
+
+    def test_zzz_all_mode_is_layered_load_all(self):
+        """mode=tutto = modalità a livelli con L2-L7 caricati da soli (e Zeek se c'è): nessuna pipeline separata."""
+        jid = self.c.post("/api/jobs?name=all.pcap&mode=tutto", content=self.pcap.read_bytes(), headers=H).json()["id"]
+        self.assertEqual(self.c.get(f"/api/jobs/{jid}").json()["mode"], "livelli")
+        for _ in range(300):
+            o = self.c.get(f"/api/jobs/{jid}/layers").json()
+            if all(lv["loaded"] for lv in o["levels"]) and (o["running"] or {}).get("status") != "in corso":
+                break
+            time.sleep(0.2)
+        self.assertEqual([lv["id"] for lv in o["levels"] if lv["loaded"]], ["L2", "L3", "L4", "L7"])
+        self.assertEqual(self.c.post(f"/api/jobs/{jid}/layers/load-all", headers=H).status_code in (200, 409), True)
+
+
+    def test_zzz_cancel_loading(self):
+        """«Annulla» ferma un caricamento in corso, scarta i dati parziali e lascia l'analisi com'era."""
+        import threading
+        real = layers.scan_parallel
+        started = threading.Event()
+
+        def slow(pcap, levels, dest, progress=lambda f: None, merge=True):
+            dest.mkdir(parents=True, exist_ok=True)
+            started.set()
+            for _ in range(200):  # finto passaggio lungo: ogni avanzamento controlla l'annullamento
+                time.sleep(0.05)
+                progress(0.1)
+            return real(pcap, levels, dest, progress, merge)
+        layers.scan_parallel = slow
+        try:
+            jid = self.c.post("/api/jobs?name=c.pcap&mode=livelli", content=self.pcap.read_bytes(), headers=H).json()["id"]
+            self.assertEqual(self.c.post(f"/api/jobs/{jid}/layers/load", json={"levels": ["L2", "L3"]}, headers=H).status_code, 200)
+            self.assertTrue(started.wait(10))
+            self.assertEqual(self.c.post(f"/api/jobs/{jid}/cancel", headers=H).json(), {"cancelled": True})
+            for _ in range(100):
+                o = self.c.get(f"/api/jobs/{jid}/layers").json()
+                if (o["running"] or {}).get("status") != "in corso":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(o["running"]["status"], "annullata")
+            self.assertFalse(any(lv["loaded"] for lv in o["levels"]))
+            self.assertFalse((app.job_dir(jid) / app.jobs[jid]["sha256"][:16] / "lv_scan").exists())
+            self.assertEqual(self.c.post(f"/api/jobs/{jid}/cancel", headers=H).json(), {"cancelled": False})
+        finally:
+            layers.scan_parallel = real
+
+
 if __name__ == "__main__":
     unittest.main()

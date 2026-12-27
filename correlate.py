@@ -2,6 +2,8 @@
 
 Tutto deterministico e senza IA: serve al report tecnico, alla chat e come materiale per l'analisi dell'IA, che così non
 deve indovinare i collegamenti. I testi che arrivano dalla cattura restano dati non fidati (il report li neutralizza)."""
+import behavior_story
+import sessions
 import timeline
 
 SEV = ["critica", "alta", "media", "bassa"]
@@ -11,6 +13,7 @@ ORIG, RESP = "id.orig_h", "id.resp_h"
 EVENT_TABLES = ("zeek_http", "zeek_dns", "zeek_ssl", "zeek_ssh", "zeek_ftp", "zeek_files", "zeek_notice", "zeek_weird")
 PHASE_ORDER = ["Ricognizione", "Accesso", "Controllo e dati", "Impatto", "Altro"]
 SCAN_WORDS = ("scansione", "scan")
+PIVOT_CATEGORIES = {"Ricognizione", "Accessi", "Attacchi web", "Denial of service", "Possibile C2", "Esfiltrazione", "Credenziali"}
 
 
 def tables_of(db) -> set:
@@ -197,6 +200,8 @@ def links(items: list[dict], roles: dict | None = None) -> list[str]:
             first_as_dst[f["dst"]] = min(first_as_dst.get(f["dst"], f["first"]), f["first"])
     for f in sorted(items, key=lambda f: (f.get("first") is None, f.get("first") or 0)):
         src = f.get("src")
+        if f.get("category") not in PIVOT_CATEGORIES or f["title"].startswith(("TTL", "ICMP")):  # TTL e risposte ICMP non sono azioni dell'host
+            continue
         if src in first_as_dst and f.get("first") is not None and f["first"] > first_as_dst[src] and not f.get("reverse"):
             out.append(f"{src} compare prima come bersaglio e poi come sorgente di «{f['title'][:70]}» ({f['id']}): possibile compromissione o pivot.")
             first_as_dst.pop(src)
@@ -283,7 +288,7 @@ def events(db, ips: list[str], start, end, items: list[dict], names: set, classi
     return ev
 
 
-def build(db, items: list[dict], case: dict, phase_of, classify=None, max_incidents: int = 6) -> dict:
+def build(db, items: list[dict], case: dict, phase_of, classify=None, max_incidents: int = 6, behav: dict | None = None) -> dict:
     """Storia della cattura: panoramica + incidenti (host, fasi, fatti, cronologia, raccomandazioni) + collegamenti."""
     names = tables_of(db)
     roles = {a["ip"]: a for a in (case or {}).get("actors", [])}
@@ -299,12 +304,26 @@ def build(db, items: list[dict], case: dict, phase_of, classify=None, max_incide
             s, d = f.get("src"), f.get("dst")  # direzione reale del traffico (anche per i problemi «reverse»)
             if s and d and (s, d) not in pairs:
                 pairs.append((s, d))
-        facts = []
+        facts, sess = [], []
         for s, d in pairs[:4]:
             facts += pair_facts(db, s, d, names)
+            try:
+                sess += sessions.summarize(db, s, d, names, limit=3)
+            except Exception:  # l'esito delle sessioni è un di più: l'incidente resta valido senza
+                pass
         if {f.get("category") for f in g} & {"DNS", "Possibile C2", "Esfiltrazione", "Attacchi web", "File"}:
             for ip in ips[:3]:
                 facts += host_facts(db, ip, names)
+        order = sorted((ip for ip in ips if roles.get(ip, {}).get("role") in ("attaccante", "sospetto")), key=lambda ip: -roles[ip].get("score", 0))[:6]
+        digests = []
+        for ip in order:
+            try:
+                d = sessions.host_digest(db, ip, names)
+            except Exception:
+                d = None
+            if d:
+                digests.append(d)
+        problem_lines = [f"{f['id']} [{f['severity']}] {f['title'][:110]} — {str(f.get('meaning') or '')[:170]}" for f in sorted(g, key=lambda f: SEV.index(f["severity"]))[:6]]
         actions, seen_a = [], set()
         for f in sorted(g, key=lambda f: SEV.index(f["severity"])):
             if f.get("action") and f["action"] not in seen_a:
@@ -316,12 +335,38 @@ def build(db, items: list[dict], case: dict, phase_of, classify=None, max_incide
         out["incidents"].append({
             "n": n, "severity": sev, "ips": ips[:12], "problems": [f["id"] for f in g][:30], "count": len(g), "start": start, "end": end,
             "roles": {ip: roles[ip]["role"] for ip in ips if ip in roles},
-            "why": {ip: roles[ip].get("why", [])[:2] for ip in ips if ip in roles}, "sequence": sequence(g, phase_of),
+            "why": {ip: roles[ip].get("why", [])[:2] for ip in ips if ip in roles},
+            "net_roles": {ip: roles[ip]["net_role"] for ip in ips if roles.get(ip, {}).get("net_role")},
+            "sessions": [sessions.compact(g) for g in sess[:8]], "behaviors": behavior_story.for_incident(behav, ips[:8]), "digests": [{k: v for k, v in d.items()} for d in digests],
+            "outcome": outcome_text(digests, sess), "problem_lines": problem_lines, "sequence": sequence(g, phase_of),
             "kinds": sorted(kinds.items(), key=lambda kv: -kv[1])[:6], "facts": facts[:12],
             "events": events(db, ips[:6], start, end, g, names, classify, focus=True), "actions": actions[:6],
             "title": f"{max(g, key=lambda f: (-SEV.index(f['severity']), f.get('count') or 0))['title'][:90]}"
                      + (f" e altri {len(g) - 1} problemi" if len(g) > 1 else "")})
     return out
+
+
+def outcome_text(digests: list[dict], sess: list[dict]) -> str:
+    """Conclusione DETERMINISTICA sull'esito, da dare al modello (e al report) prima del resto: i modelli piccoli la ripetono invece di inventarla."""
+    data = [d for d in digests if d.get("with_data")]
+    opened = [d for d in digests if d.get("open_no_data") and not d.get("with_data")]
+    parts = []
+    if data:
+        parts.append("ESITO: " + "; ".join(f"{d['ip']} ha sessioni stabilite CON scambio di dati ({d['with_data']}, porte " + ", ".join(str(p) for p, *_ in d["data_ports"][:4]) + ")" for d in data[:4])
+                     + ": non è solo scansione, ha usato servizi del bersaglio (verificare che sia atteso).")
+    if opened:
+        parts.append("Hanno trovato porte aperte senza scambiare dati (tipico di una scansione riuscita): " + ", ".join(d["ip"] for d in opened[:6]) + ".")
+    if digests and not data and not opened:
+        parts.append("ESITO: nessuna sessione stabilita dagli host sospetti: finora solo tentativi respinti o senza risposta.")
+    if not digests and sess:
+        ok = [s for s in sess if s["established"] and (s["bytes_up"] or s["bytes_down"])]
+        parts.append("ESITO: " + (f"{len(ok)} gruppi di sessioni stabilite con dati tra gli host dell'incidente." if ok else "nessuna sessione stabilita con scambio di dati tra gli host dell'incidente."))
+    return " ".join(parts)
+
+
+def fascicolo_text(role: str) -> str:
+    return {"uscita": "host in uscita del perimetro dell'utente (es. proxy)", "server": "server esposto del perimetro dell'utente",
+            "fidato": "host fidato dell'utente", "sospetto": "IP nella lista «IP sospetti» dell'utente"}.get(role, role)
 
 
 def when(ts) -> str:
@@ -334,13 +379,32 @@ def incident_text(inc: dict, roles: dict | None = None, events_limit: int = 18, 
     names = {"attaccante": "attaccante probabile", "sospetto": "sospetto", "bersaglio": "bersaglio", "coinvolto": "coinvolto", "normale": "normale"}
     lines = [f"INCIDENTE {inc['n']} [{inc['severity']}] {inc['count']} {'problema' if inc['count'] == 1 else 'problemi'} ({', '.join(inc['problems'][:8])}); host: "
              + ", ".join(f"{ip} ({names.get(inc['roles'].get(ip), 'coinvolto')})" for ip in inc["ips"][:8])]
-    for ip, reasons in (inc.get("why") or {}).items():
-        if reasons:
-            lines.append(f"Ruolo di {ip}: " + "; ".join(reasons))
+    if inc.get("outcome"):
+        lines.append(inc["outcome"])
+    lines += ["Esito per host attaccante: " + d["text"] for d in (inc.get("digests") or [])[:5]]
+    if inc.get("problem_lines") and inc["count"] <= 6:
+        lines += ["Problema: " + x for x in inc["problem_lines"]]
+    for ip, nr in (inc.get("net_roles") or {}).items():
+        if nr in ("uscita", "server", "fidato", "sospetto"):
+            lines.append(f"Nota su {ip}: {fascicolo_text(nr)}. Per questi host conta l'ESITO delle sessioni, non il solo fatto di aver contattato o essere stato contattato.")
+    shown = 0
+    why = inc.get("why") or {}
+    for ip in sorted(why, key=lambda i: (inc["roles"].get(i) not in ("attaccante", "sospetto"), i)):  # prima chi attacca, e non più di 8 righe
+        if why[ip] and shown < 8:
+            lines.append(f"Ruolo di {ip}: " + "; ".join(why[ip]))
+            shown += 1
+    if len([1 for r in why.values() if r]) > shown:
+        lines.append(f"(altri {len([1 for r in why.values() if r]) - shown} host con ruolo non mostrati)")
     if inc.get("sequence"):
         lines.append("Fasi osservate: " + inc["sequence"])
     if inc.get("kinds"):
         lines.append("Tipi: " + ", ".join(f"{k} x{n}" for k, n in inc["kinds"]))
+    if inc.get("sessions"):
+        lines.append("Esito delle sessioni (verifica: risposta, handshake, dati, chiusura, cifratura):")
+        lines += ["  " + s["text"] for s in inc["sessions"][:4]]
+    if inc.get("behaviors"):
+        lines.append("Comportamenti nel tempo (dai pacchetti: ripetizioni, ritmo, host in parallelo):")
+        lines += ["  " + b for b in inc["behaviors"][:5]]
     lines += ["Fatto: " + f for f in inc["facts"][:facts_limit]]
     if inc["events"]:
         lines.append("Cronologia (UTC):")
@@ -350,6 +414,8 @@ def incident_text(inc: dict, roles: dict | None = None, events_limit: int = 18, 
 
 def story_text(story: dict, overview_line: str = "", limit: int = 5000, per_incident: int = 1400) -> str:
     parts = [overview_line] if overview_line else []
+    if story.get("behavior"):
+        parts.append(behavior_story.story_text(story["behavior"], limit=1500, n=5))
     if story.get("links"):
         parts.append("Collegamenti: " + " ".join(story["links"][:6]))
     for inc in story["incidents"]:

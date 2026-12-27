@@ -121,7 +121,7 @@ def ensure_zeek(client, jid, args):
 def mode_checks(client, args, pcap):
     def selector(ctx):
         html = client.get("/").text
-        ctx.require('id="mode"' in html and "livelli" in html, "selettore di modalità assente nella pagina")
+        ctx.require('id="mode"' not in html, "il selettore di modalità non deve più esserci (modalità unica a livelli)")
         ctx.require("layers.js" in html, "layers.js non incluso")
     check("Modalità", "Selettore e script presenti", selector)
 
@@ -813,22 +813,20 @@ def ui_checks(client, args, app_module):
             page.wait_for_timeout(800)
 
             def opening(ctx):
-                ctx.require(page.locator("#mode").count() == 1, "selettore #mode assente")
-                opts = page.locator("#mode option").all_inner_texts()
-                ctx.require(len(opts) == 2, f"le modalità devono essere 2, sono {opts}")
+                ctx.require(page.locator("#mode").count() == 0, "il selettore #mode non deve esserci")
                 page.click(f"#jobs li button[title=\"{name}\"]")
                 page.wait_for_timeout(1500)
                 tabs = [t.strip() for t in page.locator("#menu button span:first-child").all_inner_texts()]
-                for need in ("Livelli", "Grafici", "Pattern"):
+                for need in ("Livelli", "Grafici", "Comportamento"):
                     ctx.require(need in tabs, f"scheda «{need}» assente: {tabs}")
                 ctx.require("Modalità: a livelli" in page.locator("body").inner_text() or "livelli" in page.locator("body").inner_text().lower(), "chip della modalità assente")
-            check("Interfaccia livelli", "Selettore a 2 modalità e schede Livelli/Grafici/Pattern", opening)
+            check("Interfaccia livelli", "Nessun selettore di modalità e schede Livelli/Grafici/Comportamento", opening)
 
             def load_all(ctx):
                 page.click("#menu button:has(span:text-is('Livelli'))")
                 page.wait_for_timeout(800)
                 lv_unload(client, jid, LEVELS)
-                page.click("#menu button:has(span:text-is('Pattern'))")
+                page.click("#menu button:has(span:text-is('Comportamento'))")
                 page.click("#menu button:has(span:text-is('Livelli'))")
                 page.wait_for_timeout(800)
                 ctx.require(page.locator(".lvlevel").count() == 4, f"schede dei livelli: {page.locator('.lvlevel').count()}")
@@ -853,7 +851,8 @@ def ui_checks(client, args, app_module):
             check("Interfaccia livelli", "Sezione Grafici: sottoschede L2, L3, L4, L7", charts)
 
             def pats(ctx):
-                page.click("#menu button:has(span:text-is('Pattern'))")
+                page.click("#menu button:has(span:text-is('Comportamento'))")
+                page.click(".hubtabs button:has-text('Pattern e sequenze')")
                 # scheda predefinita: linea del tempo dei comportamenti (.bhlegend / .bhsvg)
                 with contextlib.suppress(Exception):
                     page.wait_for_selector(".bhlegend, .bhsvg", timeout=120000)

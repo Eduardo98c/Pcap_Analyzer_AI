@@ -45,7 +45,9 @@ def get_behaviors(job_id: str):
     with db:
         path = folder / job.get("sha256", "-")[:16] / "packets.duckdb"
         sig = f"{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else ""
-        out = behaviors.run(db, loaded, folder, sig)
+        st = A.current_settings()
+        out = behaviors.annotate(behaviors.run(db, loaded, folder, sig, st), st)
+    out = dict(out)
     out["message"] = ""
     out["mode"] = job.get("mode", "completa")
     return with_names(out, folder)

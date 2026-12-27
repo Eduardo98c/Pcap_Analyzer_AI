@@ -156,7 +156,8 @@ function analysisEl(engine) {
     }, "primary");
     run.disabled = !state.aiOnline || a.status === "in corso";
     const out = [el("p", {textContent: "L'IA legge tutti i problemi con le prove, li correla e scrive una sintesi e un approfondimento per ciascuno. Può richiedere alcuni minuti."}),
-      el("div", {className: "toolbar"}, run, el("label", {title: "Aggiunge ai log i pacchetti reali e i payload di ogni problema: più lento"}, deep, " Approfondisci anche con i pacchetti (più lento)"))];
+      el("div", {className: "toolbar"}, run, el("label", {title: "Aggiunge ai log i pacchetti reali e i payload di ogni problema: più lento"}, deep, " Approfondisci anche con i pacchetti (più lento)"),
+        el("a", {className: "btn", textContent: "⬇ Traccia dell'IA", href: `/api/jobs/${id}/ai-trace?run=tutte`, title: "Cosa ha ricevuto e risposto il modello in ogni fase, con i tempi"}))];
     if (!state.aiOnline) out.push(el("p", {className: "warn", textContent: "Il motore non è collegato: controlla le Impostazioni."}));
     if (a.status === "in corso") out.push(el("p", {textContent: `Analisi in corso: passo ${a.done + 1} di ${a.total || "…"}`}));
     if (a.status === "errore") out.push(el("p", {className: "warn", textContent: a.error}));
@@ -178,6 +179,7 @@ const PANELS = {
   ideas: {title: "💡 Domande"},
   quick: {title: "📊 Dati rapidi"},
   analysis: {title: "🧠 Analisi IA"},
+  levels: {title: "🧱 Analisi a livelli"},
   anon: {title: "🛡 Anonimizzazione", cloudOnly: true},
   outbox: {title: "🛰 Invii", cloudOnly: true},
 };
@@ -315,6 +317,8 @@ function panelEl(id, ctx) {
     node = el("div", {className: "panelbody"}, el("small", {textContent: "Risposte esatte, senza IA: compaiono nella chat."}), tabs, list);
   } else if (id === "analysis") {
     node = analysisEl(engine);
+  } else if (id === "levels") {
+    node = levelsEl(engine);
   } else if (id === "anon") {
     node = wizardEl(anonPages(), "anon");
   } else if (id === "outbox") {
@@ -714,13 +718,16 @@ async function aiPanel(engine, cfg) {
   const log = el("div", {className: "chatlog"},
     ...(history.length ? [] : [el("p", {className: "note", textContent: "Nessuna domanda ancora. Scrivi qui sotto, oppure apri «Domande» e «Dati rapidi» dalla barra in alto."})]),
     ...history.map((m, i) => m.role === "info" ? infoCard(m) : el("div", {className: `msg ${m.role}`}, ...(m.role === "assistant" ? richText(m.content) : [m.content]),
-      ...(m.queries?.length ? [el("details", {className: "consulted"}, el("summary", {textContent: `Consultato (${m.queries.length})`}), el("small", {textContent: m.queries.join("; ")}))] : []),
+      ...(m.queries?.length ? [el("details", {className: "consulted"}, el("summary", {textContent: `Consultato (${m.queries.length})` + (m.timings ? ` · ${m.timings.totale} s (modello ${m.timings.modello} s in ${m.timings.chiamate} chiamate, app ${m.timings.strumenti} s)` : "")}), el("small", {textContent: m.queries.join("; ")}))] : []),
       ...(m.role === "assistant" ? [pin("Aggiungi al fascicolo", "ia", (userBefore(i)?.content || "Risposta dell'IA").slice(0, 120), m.content, userBefore(i)?.focus || "")] : []))),
     ...(state.busy === id ? [el("div", {className: "msg", textContent: "Sto analizzando log e pacchetti…"})] : []));
   requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
   const clear = btn("Svuota chat", () => { state.chats[id + ":" + engine] = []; saveChat(id, engine); draw(); });
   clear.disabled = !history.length || state.busy === id;
-  const chatEl = el("div", {className: "chatpanel"}, el("div", {className: "chatbar"}, el("small", {textContent: `${history.filter(m => m.role !== "info").length} messaggi`}), clear), log, el("div", {className: "aichat-input"}, box, check ? el("div", {className: "sendcol"}, send, check) : send));
+  const traceLink = (text, run, title) => el("a", {className: "btn", textContent: text, href: `/api/jobs/${id}/ai-trace?run=${run}`, title});
+  const chatEl = el("div", {className: "chatpanel"}, el("div", {className: "chatbar"}, el("small", {textContent: `${history.filter(m => m.role !== "info").length} messaggi`}),
+    traceLink("⬇ Traccia ultima", "ultima", "File Markdown con i dati raccolti, gli strumenti usati, i tempi e la risposta dell'ultima domanda: consegnalo a chi deve rivedere il sistema"),
+    traceLink("⬇ Traccia completa", "tutte", "Le ultime 12 esecuzioni (domande e analisi IA)"), clear), log, el("div", {className: "aichat-input"}, box, check ? el("div", {className: "sendcol"}, send, check) : send));
 
   return [bar, dockEl(L, {job: id, engine, ideas, quick: quickList}, chatEl, avail, toolbar)];
 }

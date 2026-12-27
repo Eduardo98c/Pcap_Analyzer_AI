@@ -117,11 +117,17 @@ Per l'IA installa [LM Studio](https://lmstudio.ai/), carica un modello e avvia i
 
     ![Perimetro](docs/img/10-perimetro.png)
 
-    Regole: perimetro vuoto = reti private standard come "mie". Perimetro impostato = "mio" è solo ciò che è in lista e "esterno" tutto il resto (esclusi loopback, link-local, multicast, broadcast): una rete privata non elencata conta come esterna. Il verso è quello del primo pacchetto visto; le connessioni TCP che non iniziano con un SYN (cattura partita a metà) sono marcate *incerte* (`?`) perché il verso potrebbe essere invertito. Le liste sono globali (`settings.json` accanto all'app, escluso dal repository) e il PDF riporta il perimetro usato.
+    Regole: perimetro vuoto = reti private standard come "mie". Perimetro impostato = "mio" è solo ciò che è in lista e "esterno" tutto il resto (esclusi loopback, link-local, multicast, broadcast): una rete privata non elencata conta come esterna. Per i log di Zeek il verso è quello del primo pacchetto visto (le connessioni TCP che non iniziano con un SYN sono marcate *incerte*, `?`). Dai pacchetti il verso è quello della *sessione* (client → server): lo decidono l'handshake TCP, poi le tue indicazioni (host in uscita, server esposti con porte), poi le porte (53, 80, 443… contro porte alte, anche per sessioni viste a metà), infine il primo pacchetto. Le risposte di un server non sono mai scansioni. Le liste sono globali (`settings.json` accanto all'app, escluso dal repository) e il PDF riporta il perimetro usato.
 
-11. **Fascicolo e dossier host:** una mappa dell'indagine costruita dai problemi attivi, senza IA. Elenca gli *attori* con un ruolo calcolato (attaccante probabile, sospetto, bersaglio, coinvolto; lo puoi correggere), le *fasi* in cui compaiono (ricognizione → accesso → controllo e dati → impatto), i gruppi di host con lo stesso comportamento e una *roadmap* di passi da verificare da spuntare. Un clic su un IP apre il **dossier**: chi è, cosa ha fatto in ordine di tempo, chi ha contattato e chi lo ha contattato (riuscite/fallite), payload dei casi più gravi, prove salvate, prossimi passi e, con l'IA, una conclusione scritta a partire da questi dati. Con **Aggiungi al fascicolo** salvi risposte dell'IA, analisi dei payload e note: la chat le conosce, ricorda le ultime domande e può chiedere da sola il dossier di un host.
+11. **Caso e dossier host** (menu Analisi → Caso: schede «Elenco (fascicolo)» e «Mappa d'attacco»; in Comportamento trovi evoluzione animata, calore e gruppi, pattern; un clic su un host apre ovunque lo stesso pannello laterale): una mappa dell'indagine costruita dai problemi attivi, senza IA. Elenca gli *attori* con un ruolo calcolato (attaccante probabile, sospetto, bersaglio, coinvolto; lo puoi correggere), le *fasi* in cui compaiono (ricognizione → accesso → controllo e dati → impatto), i gruppi di host con lo stesso comportamento e una *roadmap* di passi da verificare da spuntare. Un clic su un IP apre il **dossier**: chi è, cosa ha fatto in ordine di tempo, chi ha contattato e chi lo ha contattato (riuscite/fallite), payload dei casi più gravi, prove salvate, prossimi passi e, con l'IA, una conclusione scritta a partire da questi dati. **Chat più rapida e completa:** prima di chiamare il modello l'app capisce cosa chiedi (cronologia, un host, un servizio come SSH, host sospetti, anomalie) e gli allega già i fatti pertinenti, con gli orari e correlati tra loro: il modello fa spesso una sola chiamata invece di 3-4, non dichiara «mancano i dati» quando ci sono (se un log Zeek non c'è guarda i pacchetti) e dà risposte complete per le domande di analisi. Sotto ogni risposta, in «Consultato», vedi i tempi (modello / app). **Traccia dell'IA:** ogni domanda e ogni analisi IA vengono registrate su file (cosa l'app ha già raccolto, quali strumenti ha usato il modello, quanto è durata ogni chiamata, cosa ha risposto) con una diagnosi automatica; si scarica da «⬇ Traccia ultima / completa» nella chat, dal pannello Analisi IA o da Report. Password e token sono oscurati, ma il file contiene dati della cattura: rileggilo prima di condividerlo. Se la risposta cita IP o problemi che non esistono nei dati, l'app lo scrive sotto la risposta.
+
+    Con **Aggiungi al fascicolo** salvi risposte dell'IA, analisi dei payload e note: la chat le conosce, ricorda le ultime domande e può chiedere da sola il dossier di un host.
 
     ![Fascicolo](docs/img/11-fascicolo.png)
+
+    **Mappa d'attacco** (menu Analisi): host in riquadri per sottorete/VLAN/comportamento/ruolo (comprimibili), una freccia per coppia con puntini lenti che mostrano il verso, ipotesi dell'IA tratteggiate finché non le confermi. Host e riquadri si trascinano, zoom, schermo intero, ricerca IP, filtri (gravità, fase, origine), riproduzione nel tempo e, con il livello 2 caricato, MAC e VLAN.
+
+    **Anomalie statistiche** (senza Zeek, bastano i livelli L3, meglio con L4): per ogni host si confrontano le finestre di tempo con il suo comportamento abituale e con quello degli altri host (pacchetti, byte, host e porte contattati, SYN, nuovi interlocutori) e si assegna un punteggio 0-100. Servono a far emergere catture «silenziose» senza regole note; compaiono nella mappa d'attacco come frecce verde acqua e badge «σ», e si aggiornano quando carichi altri livelli. La sezione **Evoluzione** (menu Analisi) è una mappa animata: i punti sono gli host, compaiono quando iniziano a parlare, si spostano verso chi interagiscono e verso il proprio gruppo di comportamento, le frecce mostrano i primi contatti e il traffico recente, gli host anomali si cerchiano di rosso; lo stesso sviluppo nel tempo viene dato all'IA. La sezione **Anomalie** (menu Analisi) mostra cosa è stato aggregato nel tempo: andamento complessivo, mappa di calore host × finestre, gruppi di host con comportamento simile (clustering) e riproduzione nel tempo, con il dettaglio per host.
 
     **Problemi non rilevati.** Se le regole non segnalano nulla (per esempio un tunnel ICMP), nella scheda **Problemi** trovi in cima il riquadro *Segnala un problema non rilevato*: indichi i due host (e facoltativamente protocollo e porta), premi *Bozza automatica* (conteggi di pacchetti e byte, senza IA) o *Bozza con IA* (legge anche il payload), correggi il testo e salvi. Il problema compare come `M1`, `M2`… tra i Problemi, si valuta come gli altri ed entra nel fascicolo e nel report. Il payload si legge anche per le conversazioni **ICMP** (frammenti ricomposti) da *Leggi il payload*, o dai Pacchetti con *Payload della conversazione*.
 
@@ -230,6 +236,7 @@ Il parallelo può differire di pochissimi record (~1 connessione, qualche weird/
 - I dati stanno in `analisi/<id>/` (copia del PCAP, database, log): contiene dati sensibili, **non condividerla né metterla in un repository**.
 
 ## Problemi comuni
+- **«Elimina analisi» non elimina (Windows):** di solito un file è in uso (antivirus, OneDrive, Docker). L'app riprova e, se serve, sposta la cartella in `analisi/_cestino_…` (non più visibile) che viene cancellata al prossimo avvio; se compare un errore, chiudi i programmi che usano la cartella `analisi` ed escludila da antivirus/OneDrive.
 | Sintomo | Cosa controllare |
 |---|---|
 | "Zeek: errore" | Docker Desktop avviato? `docker pull zeek/zeek:latest` eseguito? Leggi l'avviso in alto |
@@ -293,7 +300,7 @@ selftest_livelli.py  autotest della modalità a livelli
 layers.py  livelli, strumenti, memoria  layers_api.py  API dei livelli
 charts_layers.py  grafici per livello   patterns.py  pattern comportamentali
 quick.py      domande rapide     triage.py    valutazione problemi
-settings.py   perimetro, host fidati  groups.py    regole di gruppo
+settings.py   perimetro, host fidati  flowdir.py  verso client/server dei flussi  groups.py    regole di gruppo
 fascicolo.py  attori, ruoli, prove   dossier.py   dossier host
 timeline.py   cronologia host           payloads.py  payload di sessione
 ai.py         IA (LM Studio o cloud), chat
@@ -323,6 +330,15 @@ In alto compare il pulsante **← Indietro** (anche Alt+← o il tasto indietro 
 ## Diagnostica del traffico non riconosciuto
 Nel Riepilogo, «Traffico non riconosciuto → Esegui la diagnostica» mostra quanto del traffico senza servizio Zeek è solo scansione/tentativi e quanto ha dati veri, con porte, sorgenti e log di protocollo prodotti da Zeek. Il rapporto si copia con un clic.
 
+## Grafici: spostare i nodi
+Nella mappa **Animata** (Comportamento) e nel grafo **Rete** i nodi si trascinano con il mouse; in Animata il nodo trascinato resta fissato (doppio clic o «Libera i nodi fissati» per rilasciarlo). I nodi non si sovrappongono e lo slider del tempo scorre in modo graduale. Cliccando un host, il pannello mostra zona e ruolo (es. «tuo perimetro · host in uscita»).
+
+## Report: cosa è successo davvero nelle sessioni
+Per ogni incidente il report mostra l'**esito delle sessioni** tra gli host coinvolti: se il bersaglio ha risposto, se l'handshake è stato completato o la porta ha respinto (RST), quanti dati sono passati nei due versi, come è finita (FIN, RST, nessuna chiusura) e se era cifrata (TLS, versione e nome del server con Zeek). Senza Zeek i valori sono stimati dai pacchetti. Un host in uscita, un server esposto o un host fidato non è più etichettato «sospetto» solo perché ha contattato o è stato contattato: il report ne indica il ruolo di rete.
+
+## Chat e report: correlazione fra host e nel tempo
+La chat e il report non si fermano ai problemi delle regole: per ogni host leggono anche i **comportamenti nel tempo** (scansioni, raffiche, sweep: quante volte, a che ora, con che ritmo, contro chi) e quali altri host fanno la stessa cosa nello stesso momento o contro gli stessi bersagli. Il report ha la sezione «Comportamenti nel tempo» con gli host che nessun problema ha segnalato. Chiedendo il payload di un IP (anche senza dire con chi parlava) l'app legge le sue conversazioni principali; il dossier di un host riporta payload, esito delle sessioni e comportamenti. Le raccomandazioni del report compaiono solo dove ci sono sessioni riuscite.
+
 ## Cosa è questa porta?
 Nella scheda dei protocolli industriali e nella diagnostica del traffico non riconosciuto il pulsante **Cosa è?** mostra nome e descrizione della porta (elenco integrato, o registro IANA se lo scarichi con un clic), link di ricerca da aprire nel browser e una spiegazione dell'IA locale basata sui numeri della cattura. L'app non fa ricerche su internet da sola.
 
@@ -339,7 +355,23 @@ La pagina **Perimetro** ha quattro elenchi (uno per riga, `IP o rete  nome`, `#`
 3. **Host che escono verso internet** – non vengono mai segnalati come scanner se provano solo bersagli esterni.
 4. **Scanner autorizzati e host fidati** – i loro problemi vengono messi da parte.
 
-Sotto ogni elenco compaiono suggerimenti ricavati dall'analisi (clic per aggiungere). «Salva e rianalizza» ricalcola subito i problemi senza rifare Zeek.
+**IP sospetti (facoltativo):** indicatori tuoi (C2 noti, blocklist). Gli host con un ruolo (in uscita, server esposti, fidati) sono di base affidabili, ma se scambiano traffico con un IP sospetto (tuo elenco, oppure un IP esterno che nell'analisi scansiona o attacca) compare il problema «Contatto con IP sospetto», e nei grafici di comportamento l'host diventa rosso. I ruoli compaiono ovunque: tag sui problemi, sigle USC/SRV/FID/EST nei grafici e nella mappa d'attacco. Nei grafici di comportamento la scheda «Chi attacca e chi è sotto controllo» elenca gli attaccanti (esterni, soprattutto inbound) e attenua i comportamenti attesi di proxy e server.
+
+**Indicatori di compromissione (menu Strumenti → Threat intelligence):** scarica i feed pubblici di IP malevoli (Feodo Tracker, ThreatFox) o importa una tua lista (testo/file, IP e reti CIDR). Gli IP della cattura sono confrontati in locale (nessuna quota, nessun IP esce dal PC): un tuo host che comunica con un C2 noto diventa il problema «Indicatori di compromissione». Facoltativo: con una chiave AbuseIPDB e/o VirusTotal il pulsante «Verifica i principali IP esterni» interroga i primi 30 IP dei problemi (quote gratuite: VirusTotal 4/min e 500/giorno, AbuseIPDB 1000/giorno; cache di 7 giorni, contatore delle quote; l'IP viene comunicato al servizio). Il risultato compare nella scheda di ogni problema. Le chiavi stanno in `intel_config.json`, fuori dallo zip.
+
+Sotto ogni elenco compaiono suggerimenti ricavati dall'analisi (clic per aggiungere, oppure **Aggiungi tutti i server rilevati** per inserire in blocco gli IP del tuo perimetro che rispondono a client esterni, con le porte rilevate; funziona anche senza Zeek). La scheda «Quanto è sicuro il verso delle sessioni» mostra con quali prove è stato deciso chi è client e chi server. Una scansione ARP da un IP interno non dipende dal perimetro: si esclude con «Host fidati» o col pulsante «Autorizza questo IP» sul problema. «Salva e rianalizza» ricalcola subito i problemi senza rifare Zeek.
+
+## Traffico UDP, tunnel e protocolli insoliti
+Oltre a scansioni e flood, le regole sui pacchetti (`tunnelrules.py`) segnalano: flussi **periodici** (beacon, keepalive, tunnel) su UDP, TCP (SYN) e ICMP, anche a senso unico; UDP prolungato su porte non standard; porte tipiche di **backdoor** (NetBus, Back Orifice, Metasploit…) e di **tunnel/VPN** (OpenVPN, WireGuard, Tor, PPTP…); GRE/IP-in-IP/ESP; echo ICMP di dimensione variabile; amplificazione e flood UDP; DNS con query lunghe senza Zeek; DHCP abusivi; risposte LLMNR di tipo Responder; RDP/SMB/DB esposti a Internet; TFTP/SNMP/syslog verso l'esterno; upload molto asimmetrici. Sono indizi, non prove: servizi legittimi con ritmo regolare (telemetria) possono comparire come gravità bassa.
+
+## Pattern di comportamento: scansioni per tipo e UDP
+Nella timeline dei comportamenti ogni tecnica ha il suo pattern: SYN (half-open), lenta, NULL, FIN, Xmas, Maimon, ACK, SYN+FIN, SYN+RST, tutti i flag, PSH/URG, UDP; ricerche di SMB/RDP/SSH/database e SNMP/SIP/NetBIOS su molti host; UDP verso molti bersagli, molti host contro uno, amplificazione, porte di backdoor (es. 12345) e di tunnel/VPN. Un clic su un tratto, su una sequenza o su un indirizzo IP apre i dettagli nel pannello laterale a destra, che resta aperto finché non lo chiudi con ✕.
+
+## Verifica automatica delle risposte dell'IA
+Dopo ogni risposta del modello nel report, l'app controlla frase per frase che IP, ID dei problemi, porte e servizi citati compaiano insieme nei dati che il modello ha ricevuto, toglie le frasi non confermate (per esempio «accessi FTP» attribuiti a un host che non li ha) e quelle che dichiarano mancante ciò che c'è, ed elimina le frasi ripetute tra incidenti, problemi e sintesi. Una riga «Verifica automatica» indica quante affermazioni sono state tolte; i dettagli sono nella traccia dell'IA.
+
+## Riquadri per comportamento nei grafici
+«Riquadri: comportamento» mette nello stesso riquadro gli host con lo stesso ruolo e tipi di problema in buona parte in comune (es. gli scanner, i bersagli delle stesse scansioni); gli altri stanno in «Senza un gruppo simile». I titoli lunghi dei riquadri sono troncati: il testo completo compare passandoci sopra con il mouse. Nella mappa di evoluzione i nomi degli host si dispongono evitando le sovrapposizioni (hanno precedenza selezionato, attaccanti e host anomali).
 
 ## Rilevamento attacchi web
 Dai payload delle richieste (URI, intestazioni, corpo POST) l'app segnala tentativi di **XSS, SQL injection, path traversal, command injection, Log4Shell/JNDI, Shellshock, SSRF, webshell/codice PHP, template injection, XXE** , la **esfiltrazione di cookie nell'URL** (segno di un XSS già eseguito) e user-agent di strumenti offensivi (sqlmap, nikto…), nella categoria «Attacchi web». Il rilevamento dice che c'è un tentativo, non che sia riuscito: controlla la risposta del server. Vale solo per HTTP in chiaro; le analisi già salvate vengono aggiornate da sole alla prima apertura dei Problemi.
@@ -378,3 +410,70 @@ Con il livello 7 caricato il payload di una conversazione TCP/UDP si ricostruisc
 
 ### Pacchetti: protocolli
 La pagina Pacchetti ha due elenchi separati: i protocolli trovati con la scansione normale (porte e contenuto del livello 7) e, solo se Zeek è presente, quelli classificati da Zeek. La colonna «Protocollo L7» mostra il protocollo letto dal contenuto; con «?» è dedotto solo dalla porta.
+
+### Riepilogo, Host e File senza Zeek
+In modalità a livelli queste tre schede funzionano anche senza Zeek, con i livelli caricati: il Riepilogo e l'host mostrano conteggi in pacchetti (non in connessioni) e la scheda File elenca i file riconosciuti dalla firma all'inizio del payload (servono L3, L4 e L7 insieme). Con Zeek si aggiungono connessioni, durate, servizi, nomi e hash dei file e la cronologia degli eventi.
+
+### Modalità unica a livelli
+Non c'è più il selettore di modalità: ogni file si apre a livelli. Nella scheda «Livelli» il pulsante «Carica tutto + Zeek» carica L2-L7 e poi applica Zeek (se Docker è disponibile) con un solo gesto; «Carica tutto» e i singoli livelli restano per chi vuole scegliere. Le analisi create con la vecchia modalità completa si aprono ancora e si possono convertire dal pulsante nella barra di stato.
+
+### Annullare un'operazione
+Durante l'invio del file c'è «Annulla invio»; durante un caricamento di livelli o l'applicazione di uno strumento (Zeek, tshark, Suricata) c'è «Annulla» nella scheda Livelli (e nella barra di stato per Zeek e per le analisi vecchie). L'annullamento ferma i processi, scarta i dati parziali e lascia i livelli già caricati com'erano. Non copre la scansione YARA né le richieste all'IA.
+
+### Tipi di scansione riconosciuti
+Con L3+L4 caricati l'app dice di che scansione si tratta: TCP NULL, FIN, Xmas, Maimon, ACK/Window, SYN half-open o connect (con le porte aperte trovate), orizzontale (stessa porta su molti host), UDP e possibile scansione dei protocolli IP. Ogni tipo è anche una regola di comportamento (pattern). Non rileva scansioni con esche, idle scan, frammentate o molto lente.
+
+
+## Report PDF
+Il report (tecnico o con IA) segue un ordine fisso: *In breve* (panoramica a punti e sintesi dell'IA in un riquadro «da verificare»), *Da dove cominciare* (gli host più importanti e perché), *Incidenti* (compatti, con cronologia ridotta e, se aggiunge qualcosa, l'interpretazione dell'IA), *Problemi per tipo*, i *25 problemi più gravi* (uno per tipo) e le appendici (elenco compatto di tutti i problemi, scartati, statistiche, perimetro, limiti). Le note dell'IA che ripetono quasi alla lettera la spiegazione di una regola vengono omesse. Il PDF ha segnalibri e numeri di pagina. L'analisi IA approfondisce i singoli problemi solo se nessun incidente li copre già, così è molto più breve.
+
+### Tempi della chat e variabili d'ambiente
+`AI_PROMPT_TOKENS` (default 8000): quanti token al massimo l'app invia al modello; se i dati raccolti ne richiedono di più, li riduce prima di inviare. `AI_TIMEOUT` (default 600): secondi di attesa per una risposta. Se una chiamata va in timeout l'app non la ripete (LM Studio sta ancora lavorando sulla prima): attendi o premi «Stop» in LM Studio e riprova con una domanda più mirata (un host, un orario). Su un modello piccolo la lettura del prompt è quasi tutto il tempo: la «Traccia ultima» mostra token inviati e secondi di ogni chiamata.
+
+### Perimetro
+Nella scheda Perimetro scrivi le tue reti una per riga: `192.168.88.0/23`, `192.168.88.0 /23`, `192.168.88.0 255.255.254.0` o un intervallo `192.168.88.10-192.168.88.50` (un IP scritto da solo vale solo per quell'IP). Dopo «Salva e rianalizza» l'app mostra come ha letto le righe e quanti problemi sono cambiati per gravità. Il perimetro decide la direzione di ogni problema (inbound, outbound, interna, esterna), la gravità delle scansioni che partono da un tuo IP verso l'esterno (sia nei log di Zeek sia nei pacchetti) e i grafici «Direzione del traffico» e «Host con più traffico» (mio / esterno).
+
+
+## Threat intelligence su ogni IP e feed offline
+- **Dove sono i feed** (Feodo Tracker, ThreatFox e le altre liste): menu *Strumenti → Threat intelligence* (serve un'analisi aperta; prima stava in Perimetro). Lì scarichi le liste, importi le tue (testo o file, anche reti CIDR) e imposti le chiavi.
+- **Liste incluse (senza chiave):** Feodo Tracker, ThreatFox e SSLBL (abuse.ch), Spamhaus DROP, Emerging Threats (IP compromessi), blocklist.de, CINS Army, GreenSnow, nodi di uscita Tor (informativo, non per forza malevoli). Se abuse.ch chiede una chiave (gratuita) incollala nel campo apposito: viene inviata solo ad abuse.ch.
+- **Scarico automatico:** all'avvio e poi ogni ora l'app controlla quali liste sono più vecchie dell'intervallo scelto (predefinito: ogni giorno; impostabile da «mai» a «ogni settimana») e le riscarica in background. Dopo lo scarico il confronto con la cattura è offline; un errore (nessuna rete, servizio che chiede la chiave) non blocca le altre liste e compare accanto al feed.
+- **Ricerca su qualsiasi IP:** tasto destro su un indirizzo in qualunque finestra (tabelle, mappe, pannelli, log) oppure pulsante «Threat intel» nel pannello laterale e nel Dossier. La scheda mostra i feed in cui compare, le reputazioni già in cache e i collegamenti a VirusTotal, AbuseIPDB, OTX, GreyNoise, Shodan, Censys, ThreatFox, URLhaus, Feodo, IPinfo e BGP.HE (si aprono in una nuova scheda solo se li clicchi). «Verifica ora» interroga AbuseIPDB/VirusTotal con le tue chiavi (l'IP viene comunicato al servizio; quote e cache come nella verifica in blocco).
+
+
+## Pcap molto grandi (8–20 GB)
+- Conviene caricare più livelli **insieme** (es. L2+L3+L4+L7 in una volta): il pcap viene letto una sola volta. Caricarli uno alla volta lo rilegge ogni volta.
+- I pcap classici si dividono in blocchi letti da più processi (variabile `PCAP_WORKERS`, massimo 8); i pcapng si leggono con un solo processo, quindi sono più lenti: se puoi, convertili in pcap (`editcap -F pcap`).
+- Servono spazio libero su disco (file temporanei e copia del database durante il caricamento) e memoria libera per DuckDB.
+- I campioni di payload nel livello 7 sono salvati solo come testo ASCII (i byte binari diventano «.»): il payload originale si legge sempre dai pacchetti.
+
+
+## Analisi per livello e analisi IA a livelli
+Menu *Analisi → Analisi livelli*, oppure nell'*Assistente IA* come pannello «🧱 Analisi a livelli» accanto a «Analisi IA» (con il motore locale o cloud scelto lì).
+- **Analisi di un livello** (2, 3, 4, 7, più Zeek se ci sono i log): un mini-report molto dettagliato, calcolato dai dati senza IA. Livello 2: MAC, VLAN, ARP (spoofing, scansioni, conflitti IP-MAC). Livello 3: host principali, fan-out, TTL, ICMP, indirizzi anomali. Livello 4: porte e servizi, flag anomali, scansioni, SYN flood, servizi esposti, comunicazioni periodiche. Livello 7: entropia, protocolli, credenziali in chiaro, eseguibili, payload ripetuti, attacchi web. Funziona **anche se il livello non è caricato**: il pcap viene letto una volta in una cartella temporanea che si cancella a fine lavoro e non cambia i livelli caricati. Se i livelli (con il contesto che serve: L4 vuole L3, L7 vuole L3 e L4) sono già caricati si usano quelli.
+- **Lettura dell'IA** di un singolo livello, a partire dai dati calcolati; le frasi con IP, porte o servizi non presenti nei dati vengono tolte.
+- **Analisi IA a livelli** (alternativa al report classico): legge a fondo un livello alla volta, poi **correla** i livelli (host e porte che compaiono in più livelli, picchi simultanei, legami IP-MAC), scrive una sintesi con le priorità e salva il report nel caso. Si scarica in **PDF** o **Markdown**.
+- Tutto resta salvato nel caso (come il fascicolo) e l'assistente IA lo usa nelle risposte. Con pcap molto grandi conviene caricare prima i livelli da «Livelli»: la lettura temporanea costa quanto un caricamento.
+
+## Aperture veloci
+I calcoli più pesanti (problemi, anomalie, comportamenti, servizi trovati, direzioni e suggerimenti del perimetro) vengono salvati su disco (`cache_*.json` nella cartella dati dell'analisi) e riutilizzati finché non cambiano i dati caricati, il perimetro o i feed di indicatori. Con i livelli persistenti, riaprire l'analisi o riavviare l'app non li ricalcola. La **prima** apertura dopo aver caricato un livello resta a freddo e cresce con la dimensione del pcap.
+
+## Benchmark (quanto trova il tool)
+`python benchmark.py synth` crea pcap sintetici con soluzione esatta; `python benchmark.py fetch --url <pcap o zip> --writeup <pagina del resoconto> --name <nome>` scarica un pcap pubblico e ricava una soluzione automatica (da rivedere in `benchmark/truth/`); `python benchmark.py run [--zeek] [--ai]` esegue l'app e scrive in `benchmark_report/` il confronto: indicatori e attacchi trovati o mancati (con il motivo), falsi positivi, indirizzi inventati dall'IA e l'andamento rispetto alle esecuzioni precedenti. Il file `da_passare_a_claude.md` è pensato per essere dato a Claude per migliorare il tool.
+Per pcap reali senza soluzione completa: `python benchmark.py auto --url <zip> --writeup <pagina>` aggiunge agli IOC del resoconto gli allarmi di Suricata (regole Emerging Threats) come eventi di riferimento; `python benchmark.py labels --csv <etichette.csv> --name <pcap>` importa le etichette di CTU-13, CIC-IDS2017 o UNSW-NB15.
+Con etichette parziali (un dataset che marca solo alcuni attacchi) i problemi non spiegati finiscono in «da verificare»: `python benchmark.py review` li fa giudicare una volta sola (reale/falso) e il giudizio resta in `benchmark/verdicts/`, così la verità di riferimento cresce a ogni esecuzione.
+
+## Comportamento: mappa animata
+Gli host del perimetro stanno al centro, quelli esterni su un anello con i blocchi di rete /16 fusi in un solo nodo (attaccanti e host anomali restano separati). Solo le relazioni principali sono disegnate (spessore = traffico; arancione = primo contatto); cliccando un nodo si isolano le sue relazioni e si vede la tabella in ordine di primo contatto. Sotto la mappa, «Relazioni nel tempo» mostra quando nasce e quanto è attiva ogni relazione.
+I nodi grigi (host esterni fusi) si espandono solo su richiesta: doppio clic sul nodo o pulsante «Espandi il gruppo»; «Ricomprimi i gruppi» li riunisce.
+
+## Threat intelligence → Indicatori nel pcap
+La prima scheda di «Threat intelligence» elenca gli IP della cattura presenti nei feed, dal più critico (peso della lista, traffico reale con i tuoi host, reputazioni già verificate, problemi collegati), a pagine, con filtri, ricerca ed esportazione CSV. Aggiornamenti, liste proprie e chiavi sono nella scheda «Feed e aggiornamenti».
+
+### Threat intelligence: dettaglio per fonte
+Aprendo «fonti e dettagli» su un indicatore (o col tasto destro su un IP) vedi, per ogni lista in cui compare, cosa significa, il malware, le date, la porta e un link alla fonte; e per VirusTotal / AbuseIPDB (se hai una chiave e hai verificato l'IP) l'elenco dei motori che lo segnalano, ASN, paese, categorie di abuso e ultima segnalazione. Le verifiche fatte con versioni precedenti vanno ripetute per avere l'elenco dei motori. La scheda ora si apre in meno di un secondo anche con liste di reti grandi, e non aspetta il calcolo dei problemi collegati (pulsante «Calcola ora»).
+
+I pulsanti **VirusTotal / AbuseIPDB / AlienVault OTX / GreyNoise** nella scheda di un IP mostrano le informazioni direttamente nell'app (il clic invia l'IP al servizio; la risposta resta in cache una settimana). OTX e GreyNoise funzionano senza chiave; VirusTotal e AbuseIPDB richiedono la chiave gratuita salvata in «Feed e aggiornamenti». I link ai siti restano disponibili in «Apri il sito».
+
+### Benchmark: pcap sintetici grandi
+`python benchmark.py synth --size medio` (≈ 390 mila pacchetti) o `--size grande` (≈ 2,4 milioni, 905 MB) crea un pcap con traffico realistico, molti attacchi (anche lenti o con jitter) e traffico legittimo che somiglia a un attacco, più la soluzione esatta. Poi `python benchmark.py run --pcap benchmark/pcaps/synth_medio.pcap`. `--seed N` cambia indirizzi e tempi.

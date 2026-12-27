@@ -1,5 +1,6 @@
 """Problemi rilevati dai log Zeek. Zeek non assegna una gravità: la stabiliscono queste regole."""
 import hashlib
+import intel
 import re
 
 import settings
@@ -338,6 +339,12 @@ BROADCAST = r"(\.255$|^255\.255\.255\.255$)"
 PK = "pk.packets"
 
 
+def cpk(db) -> str:
+    """Tabella dei pacchetti che le regole di scansione devono contare: solo quelli CLIENT → SERVER (vedi flowdir). Senza orientamento, tutti."""
+    import flowdir
+    return "cpk" if flowdir.ensure(db, STATE) else PK
+
+
 def pfinding(severity, category, title, meaning, action, row, **flt):
     f = finding(severity, category, title, meaning, action, row, "packets")
     f["packet_filter"] = {k: v for k, v in flt.items() if v is not None}
@@ -404,11 +411,16 @@ def icmp_sweep(db):
     q = (f"SELECT {{a}}, count(DISTINCT {{b}}) n, count(*) pk, min(ts), max(ts) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 "
          "AND NOT regexp_matches(dst_ip, '" + BROADCAST + "') GROUP BY 1 HAVING count(DISTINCT {b}) >= 200 ORDER BY 2 DESC LIMIT 20")
     for src, n, pk, a, b in db.execute(q.format(a="src_ip", b="dst_ip")).fetchall():
-        yield pfinding("alta" if n >= 1000 else "media", "Ricognizione", f"Ping verso {n} indirizzi diversi da {src}",
+        targets = [r[0] for r in db.execute(f"SELECT DISTINCT dst_ip FROM {PK} WHERE transport = 'icmp' AND icmp_type = 8 AND src_ip = ? LIMIT 50000", [src]).fetchall()]
+        in_mine = sum(1 for t in targets if STATE is not None and STATE.is_mine(t)) if STATE is not None else None
+        f = pfinding("alta" if n >= 1000 else "media", "Ricognizione", f"Ping verso {n} indirizzi diversi da {src}",
                        f"{src} ha inviato {pk} richieste echo ICMP a {n} destinatari distinti: è lo schema di una scansione di rete (ping sweep), "
                        "oppure di traffico generato con indirizzi casuali.",
                        "Verifica se l'host è uno strumento di monitoraggio autorizzato; altrimenti isolalo e controllalo.",
                        (src, None, pk, a, b, []), ip=src, proto="icmp")
+        if in_mine is not None:
+            f["targets_mine"] = in_mine
+        yield f
     for dst, n, pk, a, b in db.execute(q.format(a="dst_ip", b="src_ip")).fetchall():
         yield pfinding("media", "Denial of service", f"Echo ICMP da {n} sorgenti diverse verso {dst}",
                        f"{dst} riceve {pk} richieste echo da {n} indirizzi sorgente distinti: tipico di un flood con sorgenti falsificate (spoofing).",
@@ -480,14 +492,108 @@ def syn_flood(db):
 
 
 def odd_flags(db):
+    C = cpk(db)
     for src, n, a, b in db.execute(
-            f"SELECT src_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport = 'tcp' "
-            "AND (tcp_flags = 0 OR (tcp_flags & 41) = 41) GROUP BY src_ip HAVING count(*) >= 10 "
+            f"SELECT src_ip, count(*), min(ts), max(ts) FROM {C} WHERE transport = 'tcp' "
+            "AND (tcp_flags = 0 OR (tcp_flags & 41) = 41) GROUP BY src_ip HAVING count(*) >= 10 AND count(DISTINCT dst_port) < 10 "
             "ORDER BY 2 DESC LIMIT 50").fetchall():
         yield pfinding("media", "Ricognizione", f"Pacchetti TCP con flag anomali (NULL/Xmas): {n}",
                        "Combinazioni di flag che i programmi normali non usano: tipiche di scansioni evasive.",
                        "Identifica la sorgente e verifica quali porte ha sondato.",
                        (src, None, n, a, b, []), ip=src, proto="tcp")
+
+
+# Scansioni per tipo di sonda (firme come in nmap): flag TCP, UDP, protocolli IP. Ogni tipo ha il suo problema, con la porta e il comando tipico.
+FLAG_SCANS = (  # (id, nome, condizione sui flag, porte minime, descrizione)
+    ("null", "TCP NULL", "tcp_flags = 0", 10, "pacchetti TCP senza nessun flag (nmap -sN): una porta chiusa risponde RST, una aperta/filtrata tace"),
+    ("fin", "TCP FIN", "tcp_flags = 1", 10, "pacchetti TCP con il solo flag FIN su connessioni inesistenti (nmap -sF)"),
+    ("xmas", "TCP Xmas", "(tcp_flags & 41) = 41 AND (tcp_flags & 6) = 0", 10, "pacchetti con FIN+PSH+URG, «albero di Natale» (nmap -sX)"),
+    ("maimon", "TCP Maimon (FIN/ACK)", "tcp_flags = 17", 10, "FIN+ACK a molte porte diverse senza connessione (nmap -sM)"),
+    ("ack", "TCP ACK / Window", "tcp_flags = 16", 20, "solo ACK a molte porte senza connessione: serve a mappare le regole del firewall (nmap -sA / -sW)"),
+)
+
+
+def _horizontal(db):
+    """(client, porta, host provati, host che hanno risposto, di cui nel perimetro, inizio, fine): il client ha mandato SYN alla stessa porta di molti host
+    e meno della metà ha risposto (un SYN/ACK o altro che non sia un RST)."""
+    C = cpk(db)
+    if C == PK:
+        return db.execute(
+            f"SELECT src_ip, dst_port, count(DISTINCT dst_ip), 0, NULL, min(ts), max(ts) FROM {PK} WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 AND src_ip IS NOT NULL "
+            "GROUP BY 1, 2 HAVING count(DISTINCT dst_ip) >= 30 ORDER BY 3 DESC LIMIT 20").fetchall()
+    return db.execute("""
+        WITH f AS (SELECT CASE WHEN client_a THEN a_ip ELSE b_ip END cip, CASE WHEN client_a THEN b_ip ELSE a_ip END sip,
+                          CASE WHEN client_a THEN b_port ELSE a_port END sport, t0, t1,
+                          (CASE WHEN client_a THEN b_ok ELSE a_ok END) > 0 ans
+                   FROM flow WHERE transport = 'tcp' AND (CASE WHEN client_a THEN a_syn ELSE b_syn END) > 0)
+        SELECT cip, sport, count(DISTINCT sip), count(DISTINCT sip) FILTER (WHERE ans),
+               count(DISTINCT sip) FILTER (WHERE sip IN (SELECT ip FROM ipc WHERE mine)), min(t0), max(t1)
+        FROM f GROUP BY 1, 2
+        HAVING count(DISTINCT sip) >= 30 AND count(DISTINCT sip) FILTER (WHERE ans) < 0.5 * count(DISTINCT sip)
+        ORDER BY 3 DESC LIMIT 20""").fetchall()
+
+
+def scan_types(db):
+    """Riconosce il TIPO di scansione dai pacchetti: NULL, FIN, Xmas, Maimon, ACK/Window, SYN (half-open o connect), UDP, protocolli IP, scansione orizzontale."""
+    C = cpk(db)  # solo pacchetti dal client al server: le risposte (RST, ACK) dei bersagli non sono scansioni
+    for sid, name, cond, min_ports, what in FLAG_SCANS:
+        for src, dst, n, ports, a, b in db.execute(
+                f"SELECT src_ip, dst_ip, count(*), count(DISTINCT dst_port), min(ts), max(ts) FROM {C} WHERE transport = 'tcp' AND {cond} AND src_ip IS NOT NULL "
+                f"GROUP BY 1, 2 HAVING count(DISTINCT dst_port) >= {min_ports} AND count(*) <= 4 * count(DISTINCT dst_port) ORDER BY 4 DESC LIMIT 30").fetchall():
+            yield pfinding("alta" if sid in ("null", "fin", "xmas") and ports >= 100 else scan_severity(ports, 1, 0) if ports >= 500 else "media", "Ricognizione",
+                           f"Scansione {name}: {ports} porte di {dst} da {src}",
+                           f"{src} ha mandato {n} {what} verso {ports} porte di {dst}. È una scansione di porte «stealth»: aggira alcuni firewall senza stato e non completa mai la connessione.",
+                           "Identifica chi è la sorgente, controlla se è uno scanner autorizzato e verifica quali porte risultano aperte sul bersaglio.",
+                           (src, dst, n, a, b, []), ip=src, peer=dst, proto="tcp", start=a - 1, end=b + 1)
+    # SYN: half-open (-sS) o connect (-sT), dal comportamento dopo il SYN/ACK
+    for src, dst, n, ports, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), count(DISTINCT dst_port), min(ts), max(ts) FROM {C} WHERE transport = 'tcp' AND (tcp_flags & 18) = 2 AND src_ip IS NOT NULL "
+            "GROUP BY 1, 2 HAVING count(DISTINCT dst_port) >= 20 AND count(*) <= 4 * count(DISTINCT dst_port) ORDER BY 4 DESC LIMIT 30").fetchall():
+        opened = [r[0] for r in db.execute(
+            f"SELECT DISTINCT src_port FROM {PK} WHERE transport = 'tcp' AND src_ip = ? AND dst_ip = ? AND (tcp_flags & 18) = 18 AND ts BETWEEN ? AND ?", [dst, src, a - 1, b + 5]).fetchall()]
+        rst = db.execute(f"SELECT count(DISTINCT dst_port) FROM {PK} WHERE transport = 'tcp' AND src_ip = ? AND dst_ip = ? AND (tcp_flags & 4) = 4 AND dst_port IN "
+                         f"(SELECT unnest(?::INTEGER[])) AND ts BETWEEN ? AND ?", [src, dst, opened or [-1], a - 1, b + 5]).fetchone()[0] if opened else 0
+        ack = db.execute(f"SELECT count(DISTINCT dst_port) FROM {PK} WHERE transport = 'tcp' AND src_ip = ? AND dst_ip = ? AND tcp_flags = 16 AND dst_port IN "
+                         f"(SELECT unnest(?::INTEGER[])) AND ts BETWEEN ? AND ?", [src, dst, opened or [-1], a - 1, b + 5]).fetchone()[0] if opened else 0
+        if opened and ack >= 0.5 * len(opened):
+            kind, how = "connect", "completa l'handshake (SYN, SYN/ACK, ACK) e poi chiude: scansione «connect» (nmap -sT), più rumorosa, lascia traccia nei log del servizio"
+        elif opened and rst >= 0.5 * len(opened):
+            kind, how = "SYN half-open", "manda il SYN e, alla risposta SYN/ACK, interrompe con RST senza completare: scansione «SYN» (nmap -sS)"
+        else:
+            kind, how = "SYN", "manda SYN a molte porte; non si vede come chiude le porte aperte"
+        shown = ", ".join(str(p) for p in sorted(opened)[:12])
+        yield pfinding("alta" if ports >= 500 else "media", "Ricognizione", f"Scansione TCP {kind}: {ports} porte di {dst} da {src}" + (f", {len(opened)} aperte" if opened else ""),
+                       f"{src} ha provato {ports} porte di {dst}; {how}." + (f" Porte che hanno risposto (aperte): {shown}{'…' if len(opened) > 12 else ''}." if opened else " Nessuna porta ha risposto SYN/ACK."),
+                       "Verifica la sorgente e chiudi o filtra le porte aperte non necessarie.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="tcp", start=a - 1, end=b + 1)
+    # orizzontale: la stessa porta su molti host. Un client che naviga contatta la 443 di centinaia di siti che RISPONDONO: non è una scansione.
+    # Conta solo chi prova la porta su molti host e la maggior parte non risponde (handshake mai completato).
+    for src, port, hosts, answered, mine_t, a, b in _horizontal(db):
+        f = pfinding(scan_severity(1, hosts, 0) if hosts >= 50 else "media", "Ricognizione", f"Scansione orizzontale della porta {port}: {hosts} host da {src}",
+                     f"{src} cerca la stessa porta TCP ({port}) su {hosts} indirizzi diversi e solo {answered} rispondono: ricerca di macchine che offrono quel servizio (tipico di worm e botnet).",
+                     "Verifica la sorgente e se il servizio è davvero esposto sugli host che hanno risposto.",
+                     (src, None, hosts, a, b, []), ip=src, port=port, proto="tcp", start=a - 1, end=b + 1)
+        if mine_t is not None:
+            f["targets_mine"] = mine_t  # quanti bersagli sono nel perimetro: se 0 e la sorgente è in uscita non è uno scanner interno
+        yield f
+    # UDP
+    for src, dst, n, ports, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), count(DISTINCT dst_port), min(ts), max(ts) FROM {C} WHERE transport = 'udp' AND src_ip IS NOT NULL "
+            "GROUP BY 1, 2 HAVING count(DISTINCT dst_port) >= 20 AND count(*) <= 3 * count(DISTINCT dst_port) ORDER BY 4 DESC LIMIT 30").fetchall():
+        unreach = db.execute(f"SELECT count(*) FROM {PK} WHERE transport = 'icmp' AND icmp_type = 3 AND src_ip = ? AND dst_ip = ? AND ts BETWEEN ? AND ?", [dst, src, a - 1, b + 5]).fetchone()[0]
+        yield pfinding("alta" if ports >= 500 else "media", "Ricognizione", f"Scansione UDP: {ports} porte di {dst} da {src}",
+                       f"{src} ha mandato {n} datagrammi UDP a {ports} porte diverse di {dst} (nmap -sU)." + (f" Il bersaglio ha risposto {unreach} volte «porta irraggiungibile»: le porte chiuse si riconoscono così, quelle senza risposta sono aperte o filtrate." if unreach else ""),
+                       "Controlla la sorgente e quali servizi UDP (DNS, SNMP, NTP…) sono davvero esposti.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, proto="udp", start=a - 1, end=b + 1)
+    # protocolli IP diversi (nmap -sO): il numero di protocollo non è nell'indice, si riconosce dallo schema (tanti pacchetti minuscoli, non TCP/UDP/ICMP, verso lo stesso host)
+    for src, dst, n, a, b in db.execute(
+            f"SELECT src_ip, dst_ip, count(*), min(ts), max(ts) FROM {PK} WHERE transport IS NULL AND src_ip IS NOT NULL AND dst_ip IS NOT NULL "
+            "GROUP BY 1, 2 HAVING count(*) BETWEEN 20 AND 300 AND max(length) <= 80 ORDER BY 3 DESC LIMIT 20").fetchall():
+        yield pfinding("media", "Ricognizione", f"Possibile scansione dei protocolli IP: {n} pacchetti minuscoli di {src} verso {dst}",
+                       f"{src} ha mandato {n} pacchetti IP piccolissimi, né TCP né UDP né ICMP, a {dst}: è lo schema di chi prova un protocollo IP dopo l'altro per scoprire quali l'host supporta (nmap -sO). "
+                       "Il numero di protocollo non è nell'indice: controllalo nei pacchetti.",
+                       "Apri i pacchetti della coppia di host e guarda il campo «Protocol» dell'intestazione IP.",
+                       (src, dst, n, a, b, []), ip=src, peer=dst, start=a - 1, end=b + 1)
 
 
 def land_attack(db):
@@ -605,14 +711,16 @@ def icmp_unusual(db):
     for src, n, hosts, a, b in db.execute(
             "SELECT l.src_ip, count(*), count(DISTINCT l.dst_ip), min(b.ts), max(b.ts) FROM pk.l3 l JOIN pk.base b USING (frame) "
             "WHERE l.transport = 'icmp' AND l.icmp_type = 3 AND l.src_ip IS NOT NULL GROUP BY 1 HAVING count(*) >= 100 ORDER BY 2 DESC LIMIT 20").fetchall():
-        yield pfinding("media" if n < 1000 else "alta", "Ricognizione", f"{n} messaggi «destinazione irraggiungibile» da {src}",
+        yield pfinding("media" if n < 1000 else "alta", "Anomalie", f"{n} messaggi «destinazione irraggiungibile» da {src}",
                        f"{src} risponde molte volte con ICMP «irraggiungibile» a {hosts} host: tipico di chi riceve scansioni UDP/di porte su servizi chiusi, o di una destinazione sparita.",
                        "Cerca chi ha mandato i pacchetti originali (Pacchetti → ICMP tipo 3) e se sono scansioni.",
                        (src, None, n, a, b, []), ip=src, proto="icmp")
 
 
 PACKET_RULES = [web_attacks, smurf, broadcast_echo, fraggle, icmp_flood, icmp_sweep, icmp_large, arp_spoof, arp_multi_ip, arp_scan, syn_flood, syn_only,
-                land_attack, odd_flags, ttl_anomaly, icmp_unusual]
+                land_attack, scan_types, odd_flags, ttl_anomaly, icmp_unusual]
+import tunnelrules  # noqa: E402
+PACKET_RULES += tunnelrules.RULES
 
 
 def stable_key(f) -> str:
@@ -762,6 +870,125 @@ OPTIONAL = ("exception", "username", "user", "auth_success", "orig_bytes", "orig
             "rcode_name", "query", "reply_code", "fc_request", "func")
 
 
+SCAN_PACKET_RULES = {"scan_types", "odd_flags", "icmp_sweep"}  # regole sui pacchetti che segnalano ricognizione: per loro conta se parte da un IP del perimetro
+
+
+def zone(ip) -> str:
+    """«mio», «esterno» o «altro» (loopback, multicast…) secondo il perimetro attuale (o le reti private se non è impostato)."""
+    if not ip or STATE is None:
+        return ""
+    return "mio" if STATE.is_mine(ip) else ("esterno" if STATE.is_external(ip) else "altro")
+
+
+def apply_perimeter(items: list[dict]) -> list[dict]:
+    """Rende i problemi sui pacchetti coerenti con il perimetro, come già fanno le regole sui log di Zeek:
+    - ogni problema riceve la zona di origine e destinazione (src_zone, dst_zone) e, se ha entrambi gli estremi, la direzione
+      (inbound, outbound, interna, esterna);
+    - una scansione che parte da un tuo IP verso un bersaglio esterno segue la stessa politica delle scansioni in uscita (stessa
+      impostazione di Zeek: come le altre, gravità ridotta di un livello o non segnalata; se l'IP è tra gli «host in uscita» non è segnalata)."""
+    if STATE is None:
+        return items
+    out = []
+    for f in items:
+        src, dst = f.get("src"), f.get("dst")
+        f["src_zone"], f["dst_zone"] = zone(src), zone(dst)
+        f["src_role"], f["dst_role"] = (STATE.role(src), STATE.role(dst))
+        f["direction"] = STATE.direction(src, dst)[0] if src and dst else ""
+        # bersaglio «esterno»: noto (dst) oppure, se la regola raggruppa per porta/sorgente, nessuno dei bersagli è nel perimetro
+        outward = f["dst_zone"] == "esterno" or (not dst and f.get("targets_mine") == 0)
+        if f.get("table") == "packets" and f.get("rule") in SCAN_PACKET_RULES and f["src_zone"] == "mio" and outward:
+            if SCAN_OUT == "ignore" or STATE.outbound.contains(src):
+                continue
+            f["meaning"] += " La sorgente è un tuo IP e il bersaglio è esterno: spesso è traffico bloccato o servizi irraggiungibili, non per forza uno scanner."
+            if SCAN_OUT == "lower":
+                f["severity"] = ASCENDING[max(0, ASCENDING.index(f["severity"]) - 1)] if f["severity"] in ASCENDING else f["severity"]
+        if f.get("table") == "packets" and f.get("rule") == "arp_scan" and f["src_zone"] == "mio":
+            f["meaning"] += (" L'indirizzo è nel tuo perimetro: una scansione ARP resta sulla rete locale, quindi il perimetro non ne cambia la gravità. "
+                             "Se è uno strumento di inventario autorizzato aggiungilo agli «Host fidati» (scheda Perimetro, punto 4) o usa il pulsante «Autorizza».")
+        out.append(f)
+    return out
+
+
+def ioc_contacts(db, hit_map) -> list[dict]:
+    """Un tuo host (senza ruolo dichiarato) che comunica con un IP presente in un feed di indicatori (C2 noti, malware, liste dell'utente)."""
+    import flowdir
+    out = []
+    for c in flowdir.ioc_flows(db, STATE, hit_map.keys()):
+        bad = c["server"] if c["dir"] == "out" else c["client"]
+        host = c["client"] if c["dir"] == "out" else c["server"]
+        what = intel.describe(hit_map[bad])
+        done = c["answered"] > 0
+        ports = ", ".join(str(p) for p in c["ports"])
+        title = f"Comunicazione con un IP in lista IOC: {host} ↔ {bad}" if done else f"Tentativo di contatto con un IP in lista IOC: {host} ↔ {bad}"
+        meaning = (f"{bad} compare in: {what}. " + (f"{c['answered']} sessioni su {c['sessions']} hanno avuto risposta (porte {ports}, {c['packets']} pacchetti): la comunicazione è avvenuta. "
+                   if done else f"{c['sessions']} tentativi (porte {ports}) senza risposta utile: nessun dato risulta scambiato. ")
+                   + ("Per un host interno che parla con un C2 noto è un forte indizio di compromissione." if c["dir"] == "out" else "Un IP segnalato ha cercato di raggiungere un tuo host."))
+        f = pfinding("alta" if done else "media", "Indicatori di compromissione", title, meaning,
+                     "Isola l'host, cerca altri contatti con lo stesso IP nei log del firewall/DNS e verifica il processo sull'host; controlla l'indicatore su una fonte di reputazione se hai un dubbio (un IP in un feed può essere stato riassegnato).",
+                     (c["client"], c["server"], c["packets"], c["start"], c["end"], []), ip=c["client"], peer=c["server"], proto=c["proto"], start=c["start"] - 1, end=c["end"] + 1)
+        f["rule"] = "ioc_contacts"
+        f["ioc"] = [{"ip": bad, "feed": h["name"], "label": h["label"]} for h in hit_map[bad]]
+        out.append(f)
+    return out
+
+
+ROLE_NAME = {"uscita": "host in uscita", "server": "server esposto", "fidato": "host fidato", "sospetto": "IP sospetto"}
+ATTACK_CATEGORIES = {"Ricognizione", "Attacchi web", "Denial of service"}
+
+
+def suspects(items) -> dict:
+    """IP ESTERNI che nell'analisi risultano scansionare o attaccare (da problemi con sorgente esterna): ip -> (gravità, titolo del peggiore).
+    Gli scanner autorizzati (host fidati) non contano."""
+    out: dict = {}
+    for f in items:
+        ip = f.get("src")
+        if not ip or f.get("src_zone") != "esterno" or STATE is None or STATE.is_trusted(ip):
+            continue
+        if f["category"] not in ATTACK_CATEGORIES and f["severity"] not in ("critica", "alta"):
+            continue
+        if ip not in out or SEVERITIES.index(f["severity"]) < SEVERITIES.index(out[ip][0]):
+            out[ip] = (f["severity"], f["title"])
+    return out
+
+
+def trusted_contacts(db, items, feed_hits=None) -> list[dict]:
+    """Un host con ruolo dichiarato (proxy/host in uscita, server esposto, fidato) è «di base affidabile», ma va segnalato se scambia traffico con un IP sospetto:
+    un IP che nell'analisi scansiona/attacca da fuori, o che l'utente ha messo in «IP sospetti». Vale in entrambi i sensi:
+    il sospetto ha ottenuto risposta da un tuo server (inbound) oppure il tuo host in uscita ha contattato il sospetto (outbound)."""
+    import flowdir
+    if STATE is None:
+        return []
+    sus = suspects(items)
+    for ip, hit in (feed_hits or {}).items():  # indicatori dei feed (Feodo, ThreatFox, liste dell'utente): contano come sospetti gravi
+        sus[ip] = ("alta", "indicatore di compromissione: " + intel.describe(hit))
+    out = []
+    for c in flowdir.contacts(db, STATE, sus.keys()):
+        inbound = c["dir"] == "in"
+        bad, host = (c["client"], c["server"]) if inbound else (c["server"], c["client"])
+        sev_bad, why = sus.get(bad, ("", ""))
+        watched = STATE.is_watched(bad)
+        role = ROLE_NAME.get(STATE.role(host), "host con ruolo")
+        severity = "alta" if watched or sev_bad in ("critica", "alta") else "media"
+        reason = ("è nell'elenco «IP sospetti»" if watched else f"nell'analisi risulta: {why}") + (f" ({sev_bad})" if sev_bad else "")
+        ports = ", ".join(str(p) for p in c["ports"])
+        if inbound:
+            title = f"{role.capitalize()} {host} ha risposto a un IP sospetto: {bad}"
+            meaning = (f"{bad} {reason}. Ha aperto {c['sessions']} sessioni verso {host} (porte {ports}) e {host} ha risposto: il servizio è raggiungibile e ha scambiato "
+                       f"{c['packets']} pacchetti. {host} è un {role} dichiarato da te e di base affidabile, ma il traffico con quell'IP va verificato.")
+            action = "Controlla nei log del servizio cosa ha richiesto quell'IP, se ha avuto accesso o credenziali valide e se conviene bloccarlo sul firewall."
+        else:
+            title = f"{role.capitalize()} {host} ha contattato un IP sospetto: {bad}"
+            meaning = (f"{bad} {reason}. {host} ({role}) ha aperto {c['sessions']} sessioni verso di lui (porte {ports}) e ha ricevuto risposta, {c['packets']} pacchetti. "
+                       "Per un proxy o un host in uscita contattare siti è normale, ma non questo indirizzo.")
+            action = "Verifica per conto di quale client il proxy ha fatto la richiesta (log del proxy) e se la destinazione è legittima; altrimenti blocca l'IP."
+        f = pfinding(severity, "Contatto con IP sospetto", title, meaning, action, (c["client"], c["server"], c["packets"], c["start"], c["end"], []),
+                     ip=c["client"], peer=c["server"], proto=c["proto"], start=c["start"] - 1, end=c["end"] + 1)
+        f["rule"] = "trusted_contacts"
+        f["contact_host"], f["contact_bad"] = host, bad
+        out.append(f)
+    return out
+
+
 def detect(db, packets_path=None) -> dict:
     """packets_path: packets.duckdb, se l'indice è pronto (abilita le regole sui pacchetti)."""
     tables = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
@@ -793,6 +1020,14 @@ def detect(db, packets_path=None) -> dict:
                 if any(f'column "{c}" not found' in str(exc) for c in OPTIONAL):
                     continue
                 skipped.append(f"{rule.__name__}: {str(exc).splitlines()[0]}")
+    items = apply_perimeter(items)
+    if packets_path and "pk" in {r[0] for r in db.execute("SELECT database_name FROM duckdb_databases()").fetchall()}:
+        try:
+            import flowdir
+            feed = intel.hits(flowdir.external_ips(db, STATE))
+            items += apply_perimeter(trusted_contacts(db, items, feed) + ioc_contacts(db, feed))
+        except Exception as exc:
+            skipped.append(f"trusted_contacts: {str(exc).splitlines()[0]}")
     items.sort(key=lambda f: (SEVERITIES.index(f["severity"]), -f["count"]))
     for i, f in enumerate(items, 1):
         f["id"] = f"P{i}"

@@ -7,6 +7,8 @@ import hashlib
 import os
 import shutil
 import subprocess
+
+import cancel
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -126,7 +128,7 @@ def zeek_args() -> str:
 
 def docker_cmd(pcap: Path, log_dir: Path, script: str) -> list[str]:
     """ZEEK_TMPFS=1: il lavoro temporaneo (copia del pcap e log) sta in RAM invece che sul disco virtuale di Docker."""
-    cmd = ["docker", "run", "--rm", "--network", "none"]
+    cmd = ["docker", "run", "--rm", "--name", cancel.container_name(), "--network", "none"]
     if os.getenv("ZEEK_TMPFS", "0") == "1":
         cmd += ["--tmpfs", f"/tmp:rw,exec,size={os.getenv('ZEEK_TMPFS_SIZE', '4g')}"]
     return cmd + ["--mount", f"type=bind,source={pcap},target=/data/input.pcap,readonly",
@@ -139,7 +141,7 @@ def run_zeek_parts(pcap: Path, log_dir: Path, n: int) -> float:
     # i filtri passano da file: nessun problema di virgolette dentro sh
     writes = "; ".join(f"printf %s '{bpf_filter(k, n)}' > /tmp/f{k}" for k in range(n))
     script = writes + "; " + PARTS_SCRIPT.format(ids=ids)
-    res = subprocess.run(docker_cmd(pcap, log_dir, script), capture_output=True, text=True, errors="replace")
+    res = cancel.run(docker_cmd(pcap, log_dir, script))
     if res.returncode != 0:
         raise RuntimeError(f"Zeek parallelo fallito: {res.stderr.strip()[-1500:]}")
     return time.perf_counter() - start
@@ -156,7 +158,7 @@ def find_tshark() -> str:
 def run_zeek(pcap: Path, log_dir: Path) -> float:
     start = time.perf_counter()
     cmd = docker_cmd(pcap, log_dir, ZEEK_SCRIPT)
-    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    res = cancel.run(cmd)
     if res.returncode != 0:
         raise RuntimeError(f"Zeek fallito: {res.stderr.strip()[-1500:]}")
     return time.perf_counter() - start
@@ -320,23 +322,30 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
 
     idx_info: dict = {}
     zeek_info: dict = {}
+    job = cancel.current()
 
     def index_stage():
+        cancel.bind(job)  # i thread del pool non ereditano il legame con l'analisi (serve ad «Annulla»)
         start = time.perf_counter()
         try:
-            report["packets"], warning = build_index(
-                pcap, work, lambda f: notify(progress=round(f * 100)), idx_info)
+            def progress(f):
+                cancel.check()
+                notify(progress=round(f * 100))
+            report["packets"], warning = build_index(pcap, work, progress, idx_info)
             if warning:
                 report["warnings"].append(warning)
             report["index_s"] = time.perf_counter() - start
             report["index_info"] = idx_info
             notify(index="pronto", packets=report["packets"], index_s=report["index_s"],
                    index_info=idx_info)
+        except cancel.Cancelled:
+            return
         except Exception as exc:  # il job deve sempre chiudersi con uno stato
             report["warnings"].append(f"Indice fallito: {exc}")
             notify(index="errore")
 
     def zeek_stage():
+        cancel.bind(job)
         start = time.perf_counter()
         try:
             report["zeek_tables"] = build_zeek(pcap, work, zeek_parts, zeek_info)
@@ -344,6 +353,8 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
             report["zeek_s"] = time.perf_counter() - start
             notify(zeek="pronto", zeek_tables=report["zeek_tables"], zeek_s=report["zeek_s"],
                    zeek_info=zeek_info)
+        except cancel.Cancelled:
+            return
         except Exception as exc:
             report["warnings"].append(str(exc))
             notify(zeek="errore")
@@ -354,6 +365,7 @@ def analyze(pcap: Path, out_root: Path, use_zeek: bool = True, notify=lambda **k
         else:
             (work / "zeek.duckdb").unlink(missing_ok=True)
         pool.submit(index_stage)
+    cancel.check()  # annullata durante le fasi: l'errore risale a run_job
     report["total_s"] = time.perf_counter() - total
     return report
 

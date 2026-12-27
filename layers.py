@@ -28,6 +28,7 @@ from pathlib import Path
 
 import duckdb
 
+import cancel
 import reader
 import webattacks
 import wifi
@@ -151,13 +152,21 @@ def l4_payload(data: bytes, linktype: int) -> bytes:
     return b""
 
 
+_CLOG = [0.0] + [c * math.log2(c) for c in range(1, 4097)]  # c·log2(c) precalcolato: l'entropia diventa una somma di ricerche in tabella
+_ASCII_HEAD = bytes(b if 32 <= b < 127 else 46 for b in range(256))
+_PRINTABLE = bytes(range(32, 127)) + b"\t\n\r"
+
+
 def _entropy(chunk: bytes) -> float:
-    counts, n = Counter(chunk), len(chunk)
-    return round(-sum(c / n * math.log2(c / n) for c in counts.values()), 2)
+    n = len(chunk)
+    counts = Counter(chunk).values()
+    if n <= 4096:
+        return round(math.log2(n) - sum(map(_CLOG.__getitem__, counts)) / n, 2)
+    return round(-sum(c / n * math.log2(c / n) for c in counts), 2)
 
 
 def _head(payload: bytes) -> str:
-    return "".join(chr(b) if 32 <= b < 127 else "." for b in payload[:HEAD])
+    return payload[:HEAD].translate(_ASCII_HEAD).decode("ascii")
 
 
 def scan(pcap: Path, levels: list[str], dest: Path, progress=lambda f: None, limit_bytes: int = 0, part: tuple | None = None) -> dict:
@@ -166,9 +175,10 @@ def scan(pcap: Path, levels: list[str], dest: Path, progress=lambda f: None, lim
     dest.mkdir(parents=True, exist_ok=True)
     want = set(levels)
     names = ["base"] + [TABLE_OF[lv] for lv in LEVELS if lv in want]
-    handles = {n: (dest / f"{n}.tsv").open("w", newline="\n") for n in names}
-    wifi_out = (dest / "wifi.tsv").open("w", newline="\n") if "L2" in want else None
-    web_out = (dest / "web.tsv").open("w", newline="\n") if "L7" in want else None
+    # UTF-8 esplicito: su Windows il predefinito è cp1252 e DuckDB rifiuta il file («not utf-8 encoded»)
+    handles = {n: (dest / f"{n}.tsv").open("w", newline="\n", encoding="utf-8", errors="replace", buffering=1 << 20) for n in names}
+    wifi_out = (dest / "wifi.tsv").open("w", newline="\n", encoding="utf-8", errors="replace") if "L2" in want else None
+    web_out = (dest / "web.tsv").open("w", newline="\n", encoding="utf-8", errors="replace") if "L7" in want else None
     size, count, web_hits, warning, last_off = max(pcap.stat().st_size, 1), (part[1] - 1 if part else 0), 0, "", 0
     start = time.perf_counter()
     w = {n: h.write for n, h in handles.items()}
@@ -200,7 +210,7 @@ def scan(pcap: Path, levels: list[str], dest: Path, progress=lambda f: None, lim
                     payload = l4_payload(data, linktype) if fields[4] in ("tcp", "udp") else b""
                     if payload:
                         chunk = payload[:512]
-                        printable = round(sum(32 <= b < 127 or b in (9, 10, 13) for b in chunk) / len(chunk), 2)
+                        printable = round(1 - len(chunk.translate(None, _PRINTABLE)) / len(chunk), 2)
                         ent = _entropy(chunk) if len(chunk) >= 16 else ""
                         w["l7"](f"{count}\t{len(payload)}\t{_head(payload)}\t{hashlib.sha1(payload).hexdigest()[:16]}\t{ent}\t{printable}\n")
                         if web_out and fields[4] == "tcp" and web_hits < webattacks.MAX_HITS and len(payload) > 20:
@@ -233,7 +243,7 @@ def workers() -> int:
         return 1
 
 
-def scan_parallel(pcap: Path, levels: list[str], dest: Path, progress=lambda f: None) -> dict:
+def scan_parallel(pcap: Path, levels: list[str], dest: Path, progress=lambda f: None, merge: bool = True) -> dict:
     """Come scan(), ma divide il file (pcap classico) in blocchi letti da più processi e riunisce i TSV nello stesso ordine: stesso risultato, tempo diviso per i core.
     Se il file non si può dividere (pcapng, pochi pacchetti) o i processi non partono, ripiega sul passaggio unico."""
     n = workers()
@@ -245,10 +255,13 @@ def scan_parallel(pcap: Path, levels: list[str], dest: Path, progress=lambda f: 
     start = time.perf_counter()
     script = str(Path(__file__).with_name("layers_worker.py"))
 
+    job = cancel.current()
+
     def run_part(i_chunk):
         i, chunk = i_chunk
+        cancel.bind(job)  # i thread del pool non ereditano il legame con l'analisi
         arg = json.dumps({"pcap": str(pcap), "levels": levels, "dest": str(dest / f"part{i}"), "part": list(chunk)})
-        out = subprocess.run([sys.executable, script, arg], capture_output=True, text=True, errors="replace", cwd=str(Path(__file__).parent))
+        out = cancel.run([sys.executable, script, arg], cwd=str(Path(__file__).parent))
         if out.returncode != 0:
             raise RuntimeError(out.stderr.strip()[-500:])
         return json.loads(out.stdout.strip().splitlines()[-1])
@@ -261,18 +274,23 @@ def scan_parallel(pcap: Path, levels: list[str], dest: Path, progress=lambda f: 
                 results[futures[fut]] = fut.result()
                 done += 1
                 progress(done / len(chunks))
+    except cancel.Cancelled:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     except Exception:  # processi non avviabili (ambiente, antivirus…): si torna al passaggio unico, più lento ma identico
         shutil.rmtree(dest, ignore_errors=True)
         return scan(pcap, levels, dest, progress)
     names = ["base"] + [TABLE_OF[lv] for lv in LEVELS if lv in set(levels)]
     extra = [x for x, on in (("wifi", "L2" in levels), ("web", "L7" in levels)) if on]
-    for name in names + extra:
-        with (dest / f"{name}.tsv").open("wb") as out:
-            for i in range(len(chunks)):
-                with (dest / f"part{i}" / f"{name}.tsv").open("rb") as src:
-                    shutil.copyfileobj(src, out, 1 << 22)
-    for i in range(len(chunks)):
-        shutil.rmtree(dest / f"part{i}", ignore_errors=True)
+    if merge:
+        for name in names + extra:
+            with (dest / f"{name}.tsv").open("wb") as out:
+                for i in range(len(chunks)):
+                    with (dest / f"part{i}" / f"{name}.tsv").open("rb") as src:
+                        shutil.copyfileobj(src, out, 1 << 22)
+        for i in range(len(chunks)):
+            shutil.rmtree(dest / f"part{i}", ignore_errors=True)
+    # senza riunire (caricamento dei livelli): DuckDB legge direttamente l'elenco dei blocchi in ordine, senza copiare decine di GB
     warns = [r["warning"] for r in results if r["warning"]]
     return {"packets": sum(r["packets"] for r in results), "secs": time.perf_counter() - start, "warning": warns[0] if warns else "",
             "bytes_read": pcap.stat().st_size, "web_hits": sum(r["web_hits"] for r in results)}
@@ -280,11 +298,25 @@ def scan_parallel(pcap: Path, levels: list[str], dest: Path, progress=lambda f: 
 
 
 # --------------------------------------------------------------------------- costruzione delle tabelle
-def _create(db, name: str, tsv: Path) -> None:
+def tsv_files(dest: Path, name: str) -> list[str]:
+    """I file di un livello: uno solo se riuniti, altrimenti i blocchi part0, part1… nell'ordine del pcap."""
+    one = dest / f"{name}.tsv"
+    if one.exists():
+        return [str(one)]
+    parts = sorted(dest.glob(f"part*/{name}.tsv"), key=lambda p: int(p.parent.name[4:]))
+    return [str(p) for p in parts]
+
+
+def tsv_size(dest: Path, name: str) -> int:
+    return sum(Path(f).stat().st_size for f in tsv_files(dest, name))
+
+
+def _create(db, name: str, tsv) -> None:
+    files = tsv if isinstance(tsv, list) else [str(tsv)]
     cols = ", ".join(f"'{c}': '{t}'" for c, t in SCHEMA[name].items())
     db.execute(f'DROP TABLE IF EXISTS "{name}"')
     db.execute(f"CREATE TABLE \"{name}\" AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', auto_detect=false, "
-               f"columns={{{cols}}}, nullstr='')", [str(tsv)])
+               f"columns={{{cols}}}, nullstr='')", [files])
 
 
 def rebuild(db) -> None:
@@ -493,39 +525,47 @@ def load(work: Path, pcap: Path, levels: list[str], progress=lambda f: None, not
     scratch = work / "lv_scan"
     shutil.rmtree(scratch, ignore_errors=True)
     t0 = time.perf_counter()
-    result = scan_parallel(pcap, levels, scratch, progress)
+    try:
+        result = scan_parallel(pcap, levels, scratch, progress, merge=False)
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)  # annullato o fallito: niente file temporanei, i livelli già caricati restano come prima
+        raise
+    cancel.check()
     t1 = time.perf_counter()
     tmp.unlink(missing_ok=True)
     if final.exists():
         _retry_os(lambda: shutil.copy2(final, tmp))
     stale: list[str] = []
+    replaced = False  # si ricopia il database (_compact) solo se una tabella è stata sostituita o eliminata: aggiungerne di nuove non libera spazio
     with duckdb.connect(str(tmp)) as db:
         tabs = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
+        replaced = any(TABLE_OF[lv] in tabs for lv in levels) or ("base" in tabs and result["packets"] != db.execute("SELECT count(*) FROM base").fetchone()[0])
         if "base" not in tabs or result["packets"] != db.execute("SELECT count(*) FROM base").fetchone()[0]:
-            _create(db, "base", scratch / "base.tsv")
+            _create(db, "base", tsv_files(scratch, "base"))
             for lv in LEVELS:  # base nuova (file diverso o letto in modo diverso): i livelli già caricati non corrispondono più
                 if lv not in levels and TABLE_OF[lv] in tabs:
                     db.execute(f'DROP TABLE IF EXISTS "{TABLE_OF[lv]}"')
                     stale.append(lv)
         for lv in levels:
-            _create(db, TABLE_OF[lv], scratch / f"{TABLE_OF[lv]}.tsv")
-        if "L2" in levels and (scratch / "wifi.tsv").exists() and (scratch / "wifi.tsv").stat().st_size:
+            _create(db, TABLE_OF[lv], tsv_files(scratch, TABLE_OF[lv]))
+        if "L2" in levels and tsv_size(scratch, "wifi"):
             wcols = ", ".join(f"'{n}': '{t}'" for n, t in wifi.COLUMNS.items())
             db.execute("DROP TABLE IF EXISTS wifi")
-            db.execute(f"CREATE TABLE wifi AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', auto_detect=false, columns={{{wcols}}})",
-                       [str(scratch / "wifi.tsv")])
+            db.execute(f"CREATE TABLE wifi AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', auto_detect=false, columns={{{wcols}}}, ignore_errors=true)",
+                       [tsv_files(scratch, "wifi")])
         if "L7" in levels:
             wb = ", ".join(f"'{n}': '{t}'" for n, t in webattacks.COLUMNS.items())
             db.execute("DROP TABLE IF EXISTS webhits")
-            if (scratch / "web.tsv").stat().st_size:
-                db.execute(f"CREATE TABLE webhits AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', auto_detect=false, columns={{{wb}}})",
-                           [str(scratch / "web.tsv")])
+            if tsv_size(scratch, "web"):
+                db.execute(f"CREATE TABLE webhits AS SELECT * FROM read_csv(?, delim='\\t', header=false, quote='', escape='', auto_detect=false, columns={{{wb}}}, ignore_errors=true)",
+                           [tsv_files(scratch, "web")])
             else:
                 db.execute("CREATE TABLE webhits (" + ", ".join(f"{n} {t}" for n, t in webattacks.COLUMNS.items()) + ")")
         rebuild(db)
         rows = {lv: db.execute(f"SELECT count(*) FROM {TABLE_OF[lv]}").fetchone()[0] for lv in levels}
     shutil.rmtree(scratch, ignore_errors=True)
-    _compact(tmp)
+    if replaced:
+        _compact(tmp)
     with file_lock:
         _replace(tmp, final)
     st = read_state(work)
@@ -748,7 +788,7 @@ def run_zeek(work: Path, pcap: Path, options: dict, notify) -> dict:
         tmp.unlink(missing_ok=True)
         script = engine.ZEEK_SCRIPT if preset == "completo" else FLOWS_ONLY_SCRIPT
         cmd = engine.docker_cmd(sub, log_dir, script)
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        res = cancel.run(cmd)
         if res.returncode != 0:
             raise RuntimeError(f"Zeek fallito: {res.stderr.strip()[-1500:]}")
         with duckdb.connect(str(tmp)) as db:
@@ -780,8 +820,12 @@ def run_tshark(work: Path, pcap: Path, options: dict, notify) -> dict:
     seen = 0
     with tsv.open("w", newline="\n", encoding="utf-8") as out:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+        cancel.register(proc)
         limit = int(options.get("limit") or 500_000)
         for line in proc.stdout:
+            if seen % 2000 == 0 and cancel.is_cancelled():
+                proc.kill()
+                break
             v = line.rstrip("\n").split("\t")
             v += [""] * (len(TSHARK_FIELDS) - len(v))
             if frames:  # numero nel mini pcap -> numero nel pcap originale
@@ -796,6 +840,8 @@ def run_tshark(work: Path, pcap: Path, options: dict, notify) -> dict:
                 proc.kill()
                 break
         proc.wait(timeout=60)
+        cancel.unregister(proc)
+        cancel.check()
     path, tmp = work / "packets.duckdb", work / "packets.tmp"
     if not path.exists():
         raise ValueError("per applicare tshark serve almeno il livello 3 caricato")
@@ -821,9 +867,9 @@ def run_suricata(work: Path, pcap: Path, options: dict, notify) -> dict:
     out_dir = work / "suricata"
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir()
-    cmd = ["docker", "run", "--rm", "--network", "none", "--mount", f"type=bind,source={sub},target=/data/input.pcap,readonly",
+    cmd = ["docker", "run", "--rm", "--name", cancel.container_name(), "--network", "none", "--mount", f"type=bind,source={sub},target=/data/input.pcap,readonly",
            "--mount", f"type=bind,source={out_dir},target=/out", SURICATA_IMAGE, "-r", "/data/input.pcap", "-l", "/out", "-k", "none"]
-    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    res = cancel.run(cmd)
     eve = out_dir / "eve.json"
     if res.returncode != 0 or not eve.exists():
         raise RuntimeError(f"Suricata fallito: {(res.stderr or res.stdout).strip()[-1200:]}")
@@ -955,8 +1001,10 @@ def _catalog_build(work: Path) -> list[dict]:
 
 RULE_NEEDS = {  # regola dei pacchetti -> livelli necessari
     "web_attacks": ["L7"], "smurf": ["L3"], "broadcast_echo": ["L3"], "fraggle": ["L3", "L4"], "icmp_flood": ["L3"], "icmp_sweep": ["L3"], "icmp_large": ["L3"],
-    "arp_spoof": ["L2"], "arp_multi_ip": ["L2"], "arp_scan": ["L2"], "syn_flood": ["L3", "L4"], "syn_only": ["L3", "L4"], "land_attack": ["L3", "L4"], "odd_flags": ["L3", "L4"], "ttl_anomaly": ["L3"], "icmp_unusual": ["L3"],
+    "arp_spoof": ["L2"], "arp_multi_ip": ["L2"], "arp_scan": ["L2"], "syn_flood": ["L3", "L4"], "syn_only": ["L3", "L4"], "land_attack": ["L3", "L4"], "odd_flags": ["L3", "L4"], "scan_types": ["L3", "L4"], "ttl_anomaly": ["L3"], "icmp_unusual": ["L3"],
 }
+import tunnelrules  # noqa: E402
+RULE_NEEDS.update(tunnelrules.NEEDS)
 
 
 def not_run(work: Path) -> list[dict]:

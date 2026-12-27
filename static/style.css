@@ -385,7 +385,6 @@ dialog.sendgate:not([open]) { display: none; }
 .toast { position: fixed; right: 18px; bottom: 18px; z-index: 300; background: #1e1b4b; color: #fff; border-radius: 10px; padding: 10px 14px; box-shadow: 0 10px 30px rgba(0,0,0,.3); display: flex; gap: 10px; align-items: center; max-width: 420px; }
 
 /* modalità a livelli */
-#mode{width:100%;margin:6px 0 2px;font-size:12px}
 .lvlevel.on,.lvtool.on{border-color:var(--ok)}.lvok{color:var(--ok);font-weight:550}.lvoff{color:var(--dim)}
 .lvmem{display:flex;gap:6px;align-items:baseline;margin:4px 0}.lverr{border-color:var(--critica)}
 .lvmsg{min-height:1.2em;margin:6px 0 0}.lvline{width:100%;height:auto;max-height:240px}.lvline text{fill:var(--dim)}
@@ -399,3 +398,24 @@ dialog.sendgate:not([open]) { display: none; }
 .bhsvg{width:100%;min-width:760px;height:auto}.bhseg{cursor:pointer}.bhseg:focus{outline:2px solid #0f172a}.bhhost{cursor:pointer;fill:var(--link,#4f46e5)}.bhdetail{margin-top:12px}
 .b64box .b64item{margin:6px 0;padding:6px 10px;border-left:4px solid #0891b2;background:var(--card,#fff)}
 .bhseqcard{margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel,#fff)}.bhseqcard.picked{box-shadow:0 0 0 2px #4f46e5 inset}.bhseqcard.insolita{background:color-mix(in srgb,#dc2626 5%,transparent)}.bhseqcard p{margin:4px 0}.tag.warn{background:color-mix(in srgb,#dc2626 14%,transparent);color:#b91c1c;border-color:transparent}.bhaxis{min-width:760px}
+
+/* pannello laterale unico degli host e schede delle pagine contenitore */
+#hubDrawer{position:fixed;top:0;right:0;width:360px;height:100vh;overflow:auto;background:var(--panel,#fff);border-left:1px solid var(--line,#e2e8f0);box-shadow:-4px 0 16px rgba(15,23,42,.08);padding:14px 16px;z-index:30;display:none}
+body.hub-open #hubDrawer{display:block}
+body.hub-open main{margin-right:372px}
+.hubtabs{align-items:center}
+.hubprob{list-style:none;padding-left:0;margin:4px 0}
+.hubprob li{margin:5px 0;font-size:13px}
+.hubprob .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+@media(max-width:1100px){#hubDrawer{width:300px}body.hub-open main{margin-right:312px}}
+
+.tipanel{position:fixed;z-index:60;width:460px;max-height:70vh;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 28px rgba(15,23,42,.28);padding:12px}
+.ticard{border:1px solid var(--line);border-left:4px solid #94a3b8;border-radius:8px;padding:8px 10px;margin:6px 0;background:#fff}
+.ticard.c2{border-left-color:#dc2626}.ticard.att{border-left-color:#ea580c}.ticard.info{border-left-color:#64748b}
+.ticard h5{margin:0 0 2px;font-size:13px}.ticard .about{color:#475569;font-size:12.5px;margin:2px 0 6px}
+.tigrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:4px 14px;font-size:12.5px}.tigrid span{color:#64748b;display:block;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+.tieng{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:2px 18px;font-size:13px;margin:6px 0}.tieng div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #eef2f7;padding:2px 0}
+.tieng .m{color:#b91c1c;font-weight:600}.tieng .s{color:#a16207;font-weight:600}
+.tichips{display:flex;flex-wrap:wrap;gap:4px 6px;margin:4px 0}.tichips b{background:#f1f5f9;border-radius:10px;padding:1px 8px;font-weight:600;font-size:12px}
+.tipanel p{margin:0 0 6px}.tilinks{display:flex;flex-wrap:wrap;gap:6px 12px}.tilinks a{font-size:13px}
+.barhint{display:block;font-size:11px;color:#64748b;line-height:1.2}

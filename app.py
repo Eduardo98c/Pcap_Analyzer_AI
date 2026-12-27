@@ -3,6 +3,7 @@ import sys
 import contextlib
 import hashlib
 import ipaddress
+import functools
 import json
 import re
 import shutil
@@ -22,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import ai
+import aitrace
 import cloud
 import correlate
 import engine
@@ -36,13 +38,22 @@ import groups
 import quick
 import payloads
 import layers
+import cancel
 import layers_api
+import behavior_story
+import behaviors
 import behaviors_api
+import intel
+import diskcache
+import intel_api
+import levelreport
+import levelreport_api
 
 if __name__ == "__main__":  # avviato con «python app.py»: i router fanno «import app», che senza questa riga creerebbe una SECONDA copia del modulo
     sys.modules.setdefault("app", sys.modules["__main__"])  # con un proprio elenco di analisi, fermo a quelle presenti all'avvio («Analisi non trovata»)
 import reader
 import report
+import sessions
 import settings
 import timeline
 import triage
@@ -56,6 +67,8 @@ FLOW_LIMIT = 5000
 app = FastAPI(title="Pcap_Analyzer_AI")
 app.include_router(layers_api.router)
 app.include_router(behaviors_api.router)
+app.include_router(intel_api.router)
+app.include_router(levelreport_api.router)
 
 
 @app.exception_handler(Exception)
@@ -93,8 +106,43 @@ def save(job_id: str, **changes) -> None:
         (DATA / job_id / "job.json").write_text(json.dumps(jobs[job_id]), encoding="utf-8")
 
 
+def remove_tree(folder: Path) -> None:
+    """Elimina una cartella anche su Windows, dove un file aperto (antivirus, OneDrive, Docker/Zeek, tshark, DuckDB) fa fallire rmtree:
+    riprova togliendo il sola-lettura; se non basta, la sposta in «_cestino_…» (sparisce dall'elenco) e la elimina al prossimo avvio."""
+    def unlock(func, path, _exc):
+        with contextlib.suppress(OSError):
+            Path(path).chmod(0o700)
+            func(path)
+    for attempt in range(6):
+        shutil.rmtree(folder, onerror=unlock)
+        if not folder.exists():
+            return
+        time.sleep(0.3 * (attempt + 1))
+    trash = folder.parent / f"_cestino_{folder.name}_{uuid.uuid4().hex[:6]}"
+    try:
+        folder.rename(trash)
+    except OSError as exc:
+        raise HTTPException(409, f"Impossibile eliminare la cartella (file in uso da un altro programma, es. antivirus, OneDrive o Docker): {exc}")
+    with contextlib.suppress(OSError):
+        (trash / "job.json").unlink()
+
+
+@app.on_event("startup")
+def _intel_auto() -> None:
+    """Scarica in sottofondo i feed di indicatori scaduti (si disattiva da Impostazioni → Indicatori; non scatta nei test)."""
+    intel.start_auto()
+
+
+def purge_trash() -> None:
+    for old in DATA.glob("_cestino_*"):
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def load_jobs() -> None:
+    purge_trash()
     for meta in DATA.glob("*/job.json"):
+        if meta.parent.name.startswith("_cestino_"):
+            continue
         job = json.loads(meta.read_text(encoding="utf-8"))
         if job.get("status") == "in corso":
             job.update(status="errore", warnings=["Analisi interrotta: ricarica il file"])
@@ -111,6 +159,8 @@ def load_jobs() -> None:
 
 def run_job(job_id: str, digest: str) -> None:
     folder = DATA / job_id
+    cancel.clear(job_id)
+    cancel.bind(job_id)
     try:
         # Ogni job ha la sua cartella: risultati in <job>/<hash>/.
         report = engine.analyze(folder / "capture.pcap", folder, digest=digest,
@@ -118,6 +168,8 @@ def run_job(job_id: str, digest: str) -> None:
         failed = "errore" in (jobs[job_id].get("zeek"), jobs[job_id].get("index"))
         save(job_id, status="errore" if failed else "completato",
              warnings=report["warnings"], total_s=report["total_s"])
+    except cancel.Cancelled:
+        save(job_id, status="errore", warnings=["Analisi annullata: se serve, riavviala con «Passa a «a livelli»» o ricarica il file"], index="non caricato", zeek="non eseguito")
     except Exception as exc:
         save(job_id, status="errore", warnings=[str(exc)])
 
@@ -168,11 +220,13 @@ async def create_job(request: Request, name: str = "capture.pcap", mode: str = "
         raise
     jobs[job_id] = {"id": job_id, "name": name[:200], "status": "in corso",
                     "size": (folder / "capture.pcap").stat().st_size}
-    if mode == "livelli":  # nessuna analisi automatica: si carica ciò che serve da Livelli
+    if mode in ("livelli", "tutto"):  # nessuna analisi automatica: si carica ciò che serve da Livelli («tutto» = carica tutto e applica Zeek, in modalità a livelli)
         work = folder / digest.hexdigest()[:16]
         layers.ensure_stub(work)
         jobs[job_id].update(mode="livelli", status="completato", sha256=digest.hexdigest(), index="non caricato", zeek="non eseguito", zeek_tables={}, packets=0)
         save(job_id)
+        if mode == "tutto":
+            layers_api.start_all(job_id)
         return jobs[job_id]
     save(job_id)
     threading.Thread(target=run_job, args=(job_id, digest.hexdigest()), daemon=True).start()
@@ -198,7 +252,7 @@ def change_mode(job_id: str, body: dict, request: Request):
             while block := f.read(16_000_000):
                 h.update(block)
         digest = h.hexdigest()
-    shutil.rmtree(folder / digest[:16], ignore_errors=True)
+    remove_tree(folder / digest[:16]) if (folder / digest[:16]).exists() else None
     cache.pop(job_id, None)
     for key in [k for k in memo if len(k) > 1 and k[1] == job_id]:
         del memo[key]
@@ -238,7 +292,9 @@ def delete_job(job_id: str, request: Request):
     folder = job_dir(job_id)
     if request.headers.get("x-pcap-analyzer") != "1" or jobs[job_id]["status"] == "in corso":
         raise HTTPException(409, "Analisi ancora in corso")
-    shutil.rmtree(folder)
+    cache.pop(job_id, None)
+    layers.running.pop(job_id, None)
+    remove_tree(folder)
     del jobs[job_id]
     cache.pop(job_id, None)
     for key in [k for k in memo if k[1] == job_id]:
@@ -246,11 +302,36 @@ def delete_job(job_id: str, request: Request):
     return {"ok": True}
 
 
+def packet_overview(job_id: str) -> dict:
+    """Panoramica ricavata dai soli pacchetti (modalità a livelli senza Zeek): stessa forma di quella di Zeek, conteggi in pacchetti."""
+    out: dict = {"tables": [], "unit": "pacchetti"}
+    with database(job_id, "packets") as db:
+        have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+        lo, hi = db.execute("SELECT min(ts), max(ts) FROM packets").fetchone()
+        if lo is None:
+            return out
+        step = max((hi - lo) / 60, 1)
+        found = {i: (n, sz) for i, n, sz in db.execute(
+            "SELECT least(floor((ts - ?) / ?), 59)::INT, count(*), sum(length) FROM packets GROUP BY 1", [lo, step]).fetchall()}
+        out["timeline"] = {"start": lo, "end": hi, "values": [found.get(i, (0, 0))[0] for i in range(60)],
+                           "bytes": [int(found.get(i, (0, 0))[1] or 0) for i in range(60)]}
+        for key, col in (("sources", "src_ip"), ("destinations", "dst_ip"), ("ports", "dst_port"), ("states", "transport")):
+            if col in have and key != "states":
+                out[key] = rows(db.execute(f"SELECT {col} AS value, count(*) AS n FROM packets WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"))
+    return out
+
+
 @app.get("/api/jobs/{job_id}/overview")
 def overview(job_id: str):
-    with database(job_id, "zeek") as db:
+    try:
+        zdb = database(job_id, "zeek")
+    except HTTPException:
+        return packet_overview(job_id)  # senza Zeek la panoramica si ricava dai pacchetti
+    with zdb as db:
         tables = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
         out = {"tables": sorted(tables)}
+        if "zeek_conn" not in tables:
+            return packet_overview(job_id)
         if "zeek_conn" in tables:
             cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
             lo, hi = db.execute("SELECT min(ts), max(ts) FROM zeek_conn").fetchone()
@@ -329,7 +410,38 @@ def services_list():
     return {"services": list(SERVICES), "extra": ["con payload (livello 7)"], "content": list(CONTENT)}
 
 
+def data_folder(job_id: str) -> Path:
+    return job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16]
+
+
+def disk_cached(name: str):
+    """Decoratore per gli endpoint che rileggono tutti i pacchetti: il risultato resta in memoria e su disco finché i dati e le impostazioni non cambiano."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def inner(job_id: str):
+            sig = data_sig(job_id)
+            if sig == (None, None):
+                return fn(job_id)
+            key = [sig, current_settings().version]
+            mem = ("disk", name, job_id)
+            if mem in memo and memo[mem][0] == _norm_key(key):
+                return memo[mem][1]
+            out = diskcache.load(data_folder(job_id), name, key)
+            if out is None:
+                out = fn(job_id)
+                diskcache.save(data_folder(job_id), name, key, out)
+            memo[mem] = (_norm_key(key), out)
+            return out
+        return inner
+    return wrap
+
+
+def _norm_key(key) -> str:
+    return json.dumps(key, default=str, sort_keys=True)
+
+
 @app.get("/api/jobs/{job_id}/services-found")
+@disk_cached("services_found")
 def services_found(job_id: str):
     """Protocolli presenti nella cattura, in due elenchi separati: «scan» (porte + contenuto del livello 7, senza Zeek) e «zeek» (campo service di conn.log; None se Zeek non c'è)."""
     scan: list[dict] = []
@@ -574,6 +686,32 @@ def data_sig(job_id: str) -> tuple:
     return tuple(out)
 
 
+def has_data(job_id: str) -> bool:
+    """A livelli: c'è almeno un livello caricato o Zeek pronto? Senza dati nulla di ciò che deriva dal traffico (YARA, mappe, anomalie) deve comparire."""
+    if jobs[job_id].get("mode") != "livelli":
+        return True
+    work = job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16]
+    return bool(layers.loaded(work)) or jobs[job_id].get("zeek") == "pronto"
+
+
+def _loaded_levels(job_id: str) -> set:
+    return set(layers.loaded(job_dir(job_id) / jobs[job_id].get("sha256", "-")[:16]))
+
+
+def has_ip_data(job_id: str) -> bool:
+    """Gli indirizzi IP e le relazioni tra host esistono solo con il livello 3 (o Zeek): con il solo livello 2 si hanno MAC e ARP."""
+    if jobs[job_id].get("mode") != "livelli":
+        return True
+    return jobs[job_id].get("zeek") == "pronto" or "L3" in _loaded_levels(job_id)
+
+
+def has_files_data(job_id: str) -> bool:
+    """I file (e quindi YARA) si ricavano da Zeek oppure dai pacchetti con livelli 3, 4 e 7 insieme."""
+    if jobs[job_id].get("mode") != "livelli":
+        return True
+    return jobs[job_id].get("zeek") == "pronto" or {"L3", "L4", "L7"} <= _loaded_levels(job_id)
+
+
 def get_findings(job_id: str) -> dict:
     ready = jobs[job_id].get("index") == "pronto"
     with db_lock:
@@ -587,10 +725,15 @@ def get_findings(job_id: str) -> dict:
                     engine.ensure_web_hits(job_dir(job_id) / "capture.pcap", path)
                 except Exception:
                     pass
-            with database(job_id, "zeek") as db:
+            saved = diskcache.load(data_folder(job_id), "findings", [ready, st.version, data_sig(job_id), intel.version()])
+            if saved is not None:  # stessi dati e stesso perimetro di una sessione precedente: nessun ricalcolo
+                cache[job_id] = (ready, st.version, saved, data_sig(job_id))
+            else:
+              with database(job_id, "zeek") as db:
                 st.install(db)
                 try:
-                    cache[job_id] = (ready, st.version, findings.detect(db, path), sig)
+                    cache[job_id] = (ready, st.version, findings.detect(db, path), data_sig(job_id))
+                    diskcache.save(data_folder(job_id), "findings", [ready, st.version, cache[job_id][3], intel.version()], cache[job_id][2])
                 finally:
                     try:
                         db.execute("DETACH DATABASE IF EXISTS pk")
@@ -598,7 +741,7 @@ def get_findings(job_id: str) -> dict:
                         pass
         stored_rules = groups.load()
         base = cache[job_id][2]
-        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id), yara_cfg()) if yara_cfg()["enabled"] else [])
+        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id), yara_cfg()) if yara_cfg()["enabled"] and has_files_data(job_id) else [])
         if extra:  # problemi segnalati dall'analista: dopo la cache, come le regole di gruppo
             rank = {s: i for i, s in enumerate(fascicolo.SEVERITIES)}
             base = {**base, "items": sorted(base["items"] + extra, key=lambda f: rank.get(f["severity"], 9))}
@@ -606,6 +749,8 @@ def get_findings(job_id: str) -> dict:
                               lambda f: groups.find(stored_rules, findings.kind(f), f.get("src")))
     for f in result["items"]:
         f.setdefault("kind", findings.kind(f))  # la pagina Problemi raggruppa a tendina i problemi dello stesso tipo
+        if f.get("src_zone") == "esterno" or f.get("dst_zone") == "esterno":  # feed IOC e reputazioni già in cache (nessuna richiesta di rete)
+            f["intel"] = intel.notes(*[ip for ip, z in ((f.get("src"), f.get("src_zone")), (f.get("dst"), f.get("dst_zone"))) if z == "esterno"])
     result["settings"] = st.data
     if jobs[job_id].get("mode") == "livelli":
         try:
@@ -621,6 +766,20 @@ def _sequences_text(job_id: str) -> str:
         return behaviors_api.sequences_text(sys.modules[__name__], job_id)
     except Exception as exc:  # senza dati dei pacchetti: lo si dice all'IA invece di fallire
         return f"Sequenze non disponibili: {getattr(exc, 'detail', exc)}"
+
+
+def findings_ready(job_id: str) -> bool:
+    """True se i problemi sono già calcolati (memoria o disco): si possono leggere senza attendere."""
+    try:
+        ready = jobs[job_id].get("index") == "pronto"
+        st = current_settings()
+        sig = data_sig(job_id)
+        entry = cache.get(job_id)
+        if entry is not None and entry[0] == ready and entry[1] == st.version and (len(entry) <= 3 or entry[3] == sig):
+            return True
+        return diskcache.load(data_folder(job_id), "findings", [ready, st.version, sig, intel.version()]) is not None
+    except Exception:
+        return False
 
 
 def active_items(job_id: str) -> list[dict]:
@@ -799,9 +958,56 @@ def l2_payload(job_id: str, mac: str, peer: str = "") -> list[dict]:
              "industrial": [], "notes": [f"{total} frame in totale; qui {len(frames)} frame campione (primo, centrale, ultimo)."]}]
 
 
+def host_payload(job_id: str, ip: str, top: int = 3, port=None, proto: str = "") -> list[dict]:
+    """Payload di un HOST senza dover conoscere con chi parlava: le conversazioni più importanti (prima quelle dei suoi problemi, poi quelle con più byte)."""
+    ip = valid_host(ip)
+    picks: list[tuple] = []
+    for f in active_items(job_id):
+        flt = f.get("packet_filter") or {}
+        if ip in (f.get("src"), f.get("dst")) and (f.get("src") and f.get("dst")):
+            peer = f["dst"] if f.get("src") == ip else f["src"]
+            key = (peer, flt.get("port") if isinstance(flt.get("port"), int) else None, str(flt.get("proto") or "").lower())
+            if key not in picks and is_ip(peer):
+                picks.append(key)
+    picks = picks[:2]
+    want_proto = (proto or "").lower()
+    try:
+        with database(job_id, "packets") as db:
+            cond = "transport IN ('tcp', 'udp')" if want_proto not in ("tcp", "udp") else f"transport = '{want_proto}'"
+            params: list = [ip, ip, ip]
+            extra = ""
+            if port is not None:
+                extra = " AND (src_port = ? OR dst_port = ?)"
+                params += [port, port]
+            rows = db.execute("SELECT CASE WHEN src_ip = ? THEN dst_ip ELSE src_ip END AS peer, transport, "
+                              "CASE WHEN src_ip = ? THEN dst_port ELSE src_port END AS rport, sum(length) AS b FROM packets "
+                              f"WHERE (src_ip = ? OR dst_ip = ?) AND {cond} AND src_ip IS NOT NULL AND dst_ip IS NOT NULL{extra} "
+                              "GROUP BY 1, 2, 3 ORDER BY b DESC LIMIT 12", [ip, ip, ip, ip] + params[3:]).fetchall()
+    except (HTTPException, duckdb.Error):
+        rows = []
+    for peer, tr, rport, _b in rows:
+        key = (peer, int(rport) if rport is not None else None, tr)
+        if peer and key not in picks and not any(p[0] == peer and p[1] == key[1] for p in picks):
+            picks.append(key)
+    out: list[dict] = []
+    for peer, rport, tr in picks[:top]:
+        items = flow_payload(job_id, ip, peer, tr or want_proto, rport if rport is not None else port)
+        for it in items:
+            it.setdefault("notes", []).insert(0, f"Conversazione {ip} ↔ {peer}" + (f" porta {rport}" if rport else "") + " scelta tra le più rilevanti dell'host")
+        out += items
+    if not out:
+        out.append({"uid": "-", "notes": [f"Nessuna conversazione TCP/UDP con dati trovata per {ip}: controlla che l'IP sia nella cattura."], "streams": [], "industrial": []})
+    return out
+
+
 def read_payload(job_id: str, reference: str) -> list[dict]:
-    """reference = ID di un problema (P3, M1) oppure uid Zeek."""
+    """reference = ID di un problema (P3, M1), uid Zeek, un IP (le sue conversazioni principali) oppure {ip, peer, ...}."""
     need_l7(job_id)
+    if isinstance(reference, dict) and reference.get("ip") and not reference.get("peer"):
+        port = reference.get("porta")
+        return host_payload(job_id, reference["ip"], port=int(port) if str(port or "").isdigit() else None, proto=str(reference.get("protocollo") or ""))
+    if isinstance(reference, str) and is_ip(reference.strip()):
+        return host_payload(job_id, reference.strip())
     if isinstance(reference, dict):  # l'IA indica una conversazione: ip + peer (+ porta, protocollo)
         port = reference.get("porta")
         return flow_payload(job_id, reference["ip"], reference["peer"], str(reference.get("protocollo") or "").lower(),
@@ -814,7 +1020,8 @@ def read_payload(job_id: str, reference: str) -> list[dict]:
         words = [w for w in re.split(r"\W+", reference.lower()) if len(w) > 1]
         pool = [f for f in items if not triage.excluded(f)] or items
         hits = [f for f in pool if all(w in " ".join(str(f.get(k) or "") for k in ("title", "category", "meaning")).lower() for w in words)]
-        match = (hits or pool or [None])[0]
+        found = hits if words else pool  # parole senza riscontri: non è un problema, si tratta come uid
+        match = found[0] if found else None
     flt = (match or {}).get("packet_filter") or {}
     if match and not match["uids"] and flt.get("ip") and flt.get("peer"):  # problemi sui pacchetti (ICMP, manuali)
         return flow_payload(job_id, flt["ip"], flt["peer"], flt.get("proto", ""), flt.get("port"))
@@ -891,7 +1098,7 @@ def set_triage(job_id: str, key: str, request: Request, body: dict):
 
 
 LAYOUT_FILE = ai.MODE_FILE.parent / "ui_layout.json"
-PANEL_IDS = ("chat", "ideas", "quick", "analysis", "anon", "outbox")
+PANEL_IDS = ("chat", "ideas", "quick", "analysis", "levels", "anon", "outbox")
 
 
 def clean_layout(data) -> dict:
@@ -1102,22 +1309,59 @@ def put_settings(request: Request, body: dict):
         with db_lock:
             st = settings.save(body.get("perimeter", []), body.get("trusted", []), body["scan_min"] if "scan_min" in body else "keep",
                                body["scan_out"] if "scan_out" in body else "keep",
-                               body["exposed"] if "exposed" in body else "keep", body["outbound"] if "outbound" in body else "keep")
+                               body["exposed"] if "exposed" in body else "keep", body["outbound"] if "outbound" in body else "keep",
+                               body["watch"] if "watch" in body else "keep")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     findings.use_settings(st)
     cache.clear()
     memo.clear()
-    return {**st.data, "scan_min": findings.SCAN_MIN, "scan_out": findings.SCAN_OUT, "version": st.version, "custom": st.custom}
+    return {**st.data, "scan_min": findings.SCAN_MIN, "scan_out": findings.SCAN_OUT, "version": st.version, "custom": st.custom,
+            "notes": getattr(st, "notes", [])}
+
+
+def packet_directions(job_id: str, st: settings.State) -> dict | None:
+    """Pacchetti e byte per direzione (inbound/outbound/interna/esterna/altro) dall'indice dei pacchetti: serve senza Zeek.
+    TCP/UDP seguono il verso della SESSIONE (client → server, vedi flowdir); il resto (ICMP, ARP…) il verso del pacchetto,
+    classificando le coppie di IP distinte (al massimo 300.000, le più frequenti)."""
+    import flowdir
+    try:
+        with database(job_id, "packets") as db:
+            if not {"src_ip", "dst_ip", "length"} <= {r[0] for r in db.execute("DESCRIBE packets").fetchall()}:
+                return None
+            oriented = flowdir.directions(db, st, pk="packets")
+            rest = "WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL" + (" AND (transport IS NULL OR transport NOT IN ('tcp', 'udp'))" if oriented else "")
+            pairs = db.execute(f"SELECT src_ip, dst_ip, count(*), sum(length) FROM packets {rest} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 300000").fetchall()
+    except HTTPException:
+        return None
+    packets, size = dict.fromkeys(settings.LABELS, 0), dict.fromkeys(settings.LABELS, 0)
+    for label, n in ((oriented or {}).get("packets") or {}).items():
+        packets[label] += n
+        size[label] += (oriented["bytes"] or {}).get(label, 0)
+    for src, dst, n, b in pairs:
+        label = st.direction(src, dst)[0]
+        packets[label] += n
+        size[label] += int(b or 0)
+    return {"packets": packets, "bytes": size}
 
 
 @app.get("/api/jobs/{job_id}/directions")
+@disk_cached("directions")
 def directions(job_id: str):
     """Quante connessioni sono inbound/outbound/interne/esterne col perimetro attuale (per verificarlo)."""
     st = current_settings()
-    with database(job_id, "zeek") as db:
-        if "zeek_conn" not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
-            return {"total": 0, "counts": {}, "uncertain": 0}
+    try:
+        zdb = database(job_id, "zeek")
+    except HTTPException:
+        zdb = None
+    if zdb is None or "zeek_conn" not in {r[0] for r in zdb.execute("SHOW TABLES").fetchall()}:
+        if zdb is not None:
+            zdb.close()
+        found = packet_directions(job_id, st)  # senza log di Zeek: dai pacchetti (livelli 3 caricato)
+        if found is None:
+            return {"total": 0, "counts": {}, "uncertain": 0, "custom": st.custom}
+        return {"total": sum(found["packets"].values()), "counts": found["packets"], "bytes": found["bytes"], "uncertain": 0, "custom": st.custom, "unit": "pacchetti"}
+    with zdb as db:
         cols = {r[0] for r in db.execute("DESCRIBE zeek_conn").fetchall()}
         st.install(db)
         counts = {label: db.execute(f"SELECT count(*) FROM zeek_conn WHERE {st.direction_where(label)}").fetchone()[0]
@@ -1127,26 +1371,67 @@ def directions(job_id: str):
     return {"total": total, "counts": counts, "uncertain": unsure, "custom": st.custom}
 
 
-@app.get("/api/jobs/{job_id}/perimeter-suggestions")
-def perimeter_suggestions(job_id: str):
-    """Da questa analisi: chi riceve sessioni dall'esterno (server esposti), chi esce verso internet e chi sembra scansionare dall'esterno."""
+def packet_servers(job_id: str, st: settings.State) -> tuple[list[dict], list[dict]]:
+    """(server nel perimetro che rispondono a client esterni, host del perimetro che escono verso l'esterno) letti dai pacchetti con il verso dei flussi."""
+    import flowdir
+    try:
+        with database(job_id, "packets") as db:
+            servers = flowdir.servers(db, st, pk="packets")
+            out = flowdir.outgoing(db, st, pk="packets")
+    except HTTPException:
+        return [], []
+    return servers, out
+
+
+@app.get("/api/jobs/{job_id}/direction-quality")
+@disk_cached("direction_quality")
+def direction_quality(job_id: str):
+    """Con quali prove si è deciso chi è client e chi server nei flussi dei pacchetti (handshake, indicazioni tue, porte, primo pacchetto)."""
+    import flowdir
     st = current_settings()
-    with database(job_id, "zeek") as db:
-        if "zeek_conn" not in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
-            return {"exposed": [], "outbound": [], "scanners": []}
-        st.install(db)
-        ok = "conn_state NOT IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
-        failed = "conn_state IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
-        inbound, outbound = st.direction_where("inbound"), st.direction_where("outbound")
-        exposed = db.execute(f'SELECT "id.resp_h", "id.resp_p", proto, count(*), count(DISTINCT "id.orig_h") FROM zeek_conn WHERE {inbound} AND {ok} '
-                             'AND proto IN (\'tcp\', \'udp\') GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 15').fetchall()
-        going_out = db.execute(f'SELECT "id.orig_h", count(*), count(DISTINCT "id.resp_h") FROM zeek_conn WHERE {outbound} AND {ok} '
-                               "GROUP BY 1 ORDER BY 2 DESC LIMIT 15").fetchall()
-        scanners = db.execute(f'SELECT "id.orig_h", count(DISTINCT "id.resp_p"), count(DISTINCT "id.resp_h"), count(*) FROM zeek_conn '
-                              f"WHERE {inbound} AND {failed} GROUP BY 1 HAVING count(DISTINCT \"id.resp_p\") >= 20 OR count(DISTINCT \"id.resp_h\") >= 20 "
-                              "ORDER BY 4 DESC LIMIT 10").fetchall()
-    return {"exposed": [{"ip": ip, "port": p, "proto": pr, "n": n, "sources": s, "listed": st.is_exposed(ip, p)} for ip, p, pr, n, s in exposed],
-            "outbound": [{"ip": ip, "n": n, "targets": t, "listed": st.outbound.contains(ip)} for ip, n, t in going_out],
+    try:
+        with database(job_id, "packets") as db:
+            q = flowdir.quality(db, st, pk="packets")
+    except HTTPException:
+        q = None
+    return q or {"available": False}
+
+
+@app.get("/api/jobs/{job_id}/perimeter-suggestions")
+@disk_cached("perimeter_suggestions")
+def perimeter_suggestions(job_id: str):
+    """Da questa analisi: chi riceve sessioni dall'esterno (server esposti, con tutte le porte rilevate), chi esce verso internet e chi sembra scansionare
+    dall'esterno. Usa i log di Zeek se ci sono e i pacchetti (con il verso dei flussi) altrimenti o in aggiunta."""
+    st = current_settings()
+    exposed, going_out, scanners = [], [], []
+    try:
+        zdb = database(job_id, "zeek")
+    except HTTPException:
+        zdb = None
+    if zdb is not None:
+        with zdb as db:
+            if "zeek_conn" in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+                st.install(db)
+                ok = "conn_state NOT IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
+                failed = "conn_state IN ('S0','REJ','RSTOS0','RSTRH','SH','SHR')"
+                inbound, outbound = st.direction_where("inbound"), st.direction_where("outbound")
+                exposed = [{"ip": ip, "port": p, "proto": pr, "n": n, "sources": s, "from": "Zeek"} for ip, p, pr, n, s in db.execute(
+                    f'SELECT "id.resp_h", "id.resp_p", proto, count(*), count(DISTINCT "id.orig_h") FROM zeek_conn WHERE {inbound} AND {ok} '
+                    "AND proto IN ('tcp', 'udp') GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 400").fetchall()]
+                going_out = [{"ip": ip, "n": n, "targets": t} for ip, n, t in db.execute(
+                    f'SELECT "id.orig_h", count(*), count(DISTINCT "id.resp_h") FROM zeek_conn WHERE {outbound} AND {ok} GROUP BY 1 ORDER BY 2 DESC LIMIT 100').fetchall()]
+                scanners = db.execute(f'SELECT "id.orig_h", count(DISTINCT "id.resp_p"), count(DISTINCT "id.resp_h"), count(*) FROM zeek_conn '
+                                      f"WHERE {inbound} AND {failed} GROUP BY 1 HAVING count(DISTINCT \"id.resp_p\") >= 20 OR count(DISTINCT \"id.resp_h\") >= 20 "
+                                      "ORDER BY 4 DESC LIMIT 10").fetchall()
+    servers, outgoing = packet_servers(job_id, st)
+    seen = {(r["ip"], r["port"], r["proto"]) for r in exposed}
+    exposed += [{**r, "from": "pacchetti"} for r in servers if (r["ip"], r["port"], r["proto"]) not in seen]
+    known = {r["ip"] for r in going_out}
+    going_out += [{**r, "from": "pacchetti"} for r in outgoing if r["ip"] not in known]
+    for r in exposed:
+        r["listed"] = st.is_exposed(r["ip"], r["port"])
+    return {"exposed": exposed,
+            "outbound": [{**r, "listed": st.outbound.contains(r["ip"])} for r in going_out],
             "scanners": [{"ip": ip, "ports": p, "hosts": h, "n": n, "listed": st.is_trusted(ip)} for ip, p, h, n in scanners]}
 
 
@@ -1173,12 +1458,127 @@ def set_triage_similar(job_id: str, request: Request, body: dict):
 # ---------- fascicolo dell'indagine, regole di gruppo e dossier host ----------
 
 def case_data(job_id: str) -> dict:
-    return fascicolo.build(active_items(job_id), fascicolo.load(job_dir(job_id)))
+    return fascicolo.build(active_items(job_id), fascicolo.load(job_dir(job_id)), current_settings().role)
 
 
 @app.get("/api/jobs/{job_id}/case")
 def case_api(job_id: str):
     return json.loads(json.dumps(case_data(job_id), default=str))
+
+
+def _attack_l2(job_id: str) -> dict | None:
+    """Dati di livello 2 per la mappa (MAC, collegamenti, VLAN); None se il livello 2 non è caricato."""
+    try:
+        base = dict(layer2(job_id, 300))
+    except Exception:
+        return None
+    base["vlans"] = {}
+    try:
+        with database(job_id, "packets") as db:
+            if "l2" in {r[0] for r in db.execute("SHOW TABLES").fetchall()}:
+                for mac, vlan in db.execute("SELECT DISTINCT eth_src, vlan FROM l2 WHERE vlan IS NOT NULL AND eth_src IS NOT NULL LIMIT 5000").fetchall():
+                    base["vlans"].setdefault(mac, []).append(int(vlan))
+    except Exception:
+        pass
+    return base
+
+
+def _anomalies(job_id: str) -> dict | None:
+    """Anomalie statistiche sull'indice dei pacchetti (funziona senza Zeek); in cache finché i dati non cambiano."""
+    key = ("anomaly", job_id, data_sig(job_id))
+    if key not in memo:
+        import anomaly
+        try:
+            saved = diskcache.load(data_folder(job_id), "anomalies", list(key[2]))
+            if saved is not None:
+                memo[key] = saved
+            else:
+                with database(job_id, "packets") as db:
+                    memo[key] = anomaly.analyze(db)
+                diskcache.save(data_folder(job_id), "anomalies", list(key[2]), memo[key])
+        except HTTPException:
+            memo[key] = {"available": False, "reason": "indice dei pacchetti non caricato"}
+    return memo[key]
+
+
+def host_roles(job_id: str, ips) -> dict:
+    """Per ogni IP: zona (mio/esterno), ruolo dichiarato (host in uscita, server esposto…) e se risulta un attaccante, cioè un IP esterno che nei problemi
+    scansiona o attacca (o è nell'elenco «IP sospetti»). Serve ai grafici per evidenziarlo."""
+    st = current_settings()
+    try:
+        sus = findings.suspects(active_items(job_id))
+    except HTTPException:
+        sus = {}
+    out = {}
+    for ip in ips:
+        z = "mio" if st.is_mine(ip) else ("esterno" if st.is_external(ip) else "altro")
+        role = st.role(ip)
+        bad = ip in sus or role == "sospetto"
+        out[ip] = {"zone": z, "role": role, "attacker": bad, "why": sus[ip][1] if ip in sus else ("nell'elenco «IP sospetti»" if role == "sospetto" else "")}
+    return out
+
+
+@app.get("/api/jobs/{job_id}/anomalies")
+def anomalies(job_id: str):
+    an = _anomalies(job_id)
+    if not an or not an.get("available"):
+        return an
+    ips = {h["ip"] for h in an.get("hosts", [])} | set((an.get("evolution") or {}).get("hosts", [])) | set((an.get("series") or {}).keys())
+    return {**an, "who": host_roles(job_id, ips)}
+
+
+@app.get("/api/jobs/{job_id}/host-card")
+def host_card(job_id: str, ip: str):
+    """Scheda unica di un host per il pannello laterale: ruolo, problemi, anomalia statistica, MAC e VLAN."""
+    if not fascicolo.valid_ip(ip):
+        raise HTTPException(400, "Indirizzo IP non valido")
+    items = active_items(job_id)
+    case = fascicolo.build(items, fascicolo.load(job_dir(job_id)), current_settings().role)
+    actor = next((x for x in case["actors"] if x["ip"] == ip), None)
+    rank = {s: i for i, s in enumerate(findings.SEVERITIES)}
+    mine = sorted((f for f in items if ip in (f.get("src"), f.get("dst"))), key=lambda f: (rank.get(f.get("severity"), 9), f.get("first") or 0))
+    an = _anomalies(job_id) or {}
+    anomaly = next((h for h in an.get("hosts", []) if h["ip"] == ip), None)
+    l2 = _attack_l2(job_id) or {}
+    macs = [{"mac": m["mac"], "vlans": sorted(l2.get("vlans", {}).get(m["mac"], []))} for m in l2.get("macs", []) if ip in [i["ip"] for i in m.get("ips", [])]]
+    st = current_settings()
+    zone = "mio" if st.is_mine(ip) else ("esterno" if st.is_external(ip) else "altro")
+    net_role = st.role(ip)
+    return json.loads(json.dumps({
+        "zone": zone, "net_role": net_role, "where": zone + (" · " + findings.ROLE_NAME[net_role] if net_role else ""),
+        "ip": ip, "role": case["roles"].get(actor["role"], actor["role"]) if actor else "", "score": actor["score"] if actor else 0,
+        "first": actor["first"] if actor else None, "last": actor["last"] if actor else None, "phases": list(actor["phases"]) if actor else [],
+        "note": actor["note"] if actor else "", "kinds": actor["kinds"] if actor else {},
+        "problems": [{"id": f["id"], "severity": f.get("severity"), "title": f["title"], "first": f.get("first"), "as": "origine" if f.get("src") == ip else "bersaglio"} for f in mine[:12]],
+        "problem_count": len(mine), "anomaly": anomaly, "macs": macs, "ti": intel.describe(intel.hits([ip]).get(ip, []))}, default=str))
+
+
+@app.get("/api/jobs/{job_id}/attack-map")
+def attack_map(job_id: str):
+    """Mappa d'attacco: host e frecce da problemi attivi, prove dell'analista e ipotesi dell'IA (stesso modello del Fascicolo)."""
+    import attackmap
+    if not has_data(job_id):  # nessun livello caricato: nulla da disegnare (le prove salvate tornano quando si ricaricano i dati)
+        return {"empty": True, "reason": "Nessun livello caricato: apri «Livelli» e carica almeno il livello 3 per costruire la mappa.", "nodes": [], "edges": [], "roles": {}, "phases": [],
+                "evidence": {}, "l2": {"available": False, "macs": [], "links": []}, "tmin": None, "tmax": None,
+                "anomalies": {"available": False, "reason": "", "limits": [], "hosts": [], "bucket": None}}
+    items = active_items(job_id)
+    case = fascicolo.build(items, fascicolo.load(job_dir(job_id)), current_settings().role)
+    hidden = []
+    if not has_ip_data(job_id) and case.get("evidence"):  # note e ipotesi dell'IA parlano di IP: senza livello 3 non si mostrano
+        hidden.append(f"{len(case['evidence'])} prove salvate (note, ipotesi dell'IA)")
+        case = {**case, "evidence": []}
+    if yara_cfg()["enabled"] and not has_files_data(job_id):
+        n = len(yarascan.problems(job_dir(job_id), yara_cfg()))
+        if n:
+            hidden.append(f"{n} riscontri YARA salvati")
+    data = attackmap.build(items, case, _attack_l2(job_id), _anomalies(job_id))
+    st = current_settings()
+    for n in data.get("nodes", []):  # dove sta l'host rispetto al perimetro e che ruolo gli hai dato (host in uscita, server esposto…)
+        z = "mio" if st.is_mine(n["id"]) else ("esterno" if st.is_external(n["id"]) else "altro")
+        n["zone"], n["net_role"] = z, st.role(n["id"])
+        n["where"] = z + (" · " + findings.ROLE_NAME[n["net_role"]] if n["net_role"] else "")
+    data["hidden"] = hidden
+    return json.loads(json.dumps(data, default=str))
 
 
 @app.put("/api/jobs/{job_id}/case/role")
@@ -1284,12 +1684,18 @@ def host_dossier(job_id: str, ip: str, with_payload: bool = False) -> dict:
         with quick_db(job_id) as db:
             return dossier.build_mac(db, ip, items, stored, ready,
                                      (lambda ref: ai.compact(read_payload(job_id, ref), 2000)) if with_payload else None)
-    actor = next((a for a in fascicolo.build(items, stored)["actors"] if a["ip"] == ip), None)
+    actor = next((a for a in fascicolo.build(items, stored, current_settings().role)["actors"] if a["ip"] == ip), None)
     tables = list(jobs[job_id].get("zeek_tables", {}))
     with quick_db(job_id) as db:
         pk = timeline.packet_summary(db, ip, "pk.packets") if jobs[job_id].get("index") == "pronto" else None
-        return dossier.build(db, ip, tables, items, actor, stored, current_settings().direction, pk,
-                             (lambda ref: ai.compact(read_payload(job_id, ref), 700)) if with_payload else None)
+        out = dossier.build(db, ip, tables, items, actor, stored, current_settings().direction, pk,
+                            (lambda ref: ai.compact(read_payload(job_id, ref), 700)) if with_payload else None)
+    if with_payload and not out.get("payload"):  # nessun problema con sessioni collegate: si leggono le conversazioni principali dell'host
+        try:
+            out["payload"] = [{"id": "host", "title": f"conversazioni principali di {ip}", "text": ai.compact(host_payload(job_id, ip, top=2), 1400)}]
+        except Exception as exc:
+            out["payload"] = [{"id": "host", "title": f"conversazioni di {ip}", "text": f"non disponibile: {exc}"}]
+    return out
 
 
 def valid_mac(text: str) -> str:
@@ -1319,8 +1725,27 @@ def valid_host(ip: str) -> str:
 
 
 def chat_dossier(job_id: str, ident: str) -> str:
+    """Dossier per la chat: dati dell'host + payload + esito delle sessioni con i suoi interlocutori + comportamenti nel tempo."""
     try:
-        return dossier.as_text(host_dossier(job_id, valid_host(ident)), 2500)
+        ident = valid_host(ident)
+        d = host_dossier(job_id, ident, with_payload=is_ip(ident))
+        text = dossier.as_text(d, 2600)
+        if not is_ip(ident):
+            return text
+        extra = []
+        peers_ = [p["peer"] for p in (d.get("contacted") or [])[:3]] + [p["peer"] for p in (d.get("contacted_by") or [])[:2]]
+        peers_ += [x["other"] for x in (d.get("chronology") or []) if x.get("other") and is_ip(str(x["other"]))][:4]  # senza Zeek: gli interlocutori dei suoi problemi
+        try:
+            with quick_db(job_id) as db:
+                names = correlate.tables_of(db)
+                for peer in dict.fromkeys(peers_):
+                    for g in sessions.summarize(db, ident, peer, names, limit=2) + sessions.summarize(db, peer, ident, names, limit=1):
+                        extra.append("Sessione: " + g["text"])
+        except Exception:
+            pass
+        bs = behavior_story_data(job_id)
+        extra.append(behavior_story.host_text(bs, ident, 1800))
+        return (text + "\n" + "\n".join(extra[:8]))[:5200]
     except HTTPException as exc:
         return f"Identificatore non valido ({exc.detail}): usa un indirizzo IP o un MAC aa:bb:cc:dd:ee:ff."
 
@@ -1471,6 +1896,8 @@ def host_timeline(job_id: str, ip: str, types: str = "", offset: int = 0, limit:
         data["summary"] = {"connections": timeline.connection_summary(db, ip), "packets": None}
         if jobs[job_id].get("index") == "pronto":
             data["summary"]["packets"] = timeline.packet_summary(db, ip, "pk.packets")
+            if not data["summary"]["connections"]:  # senza Zeek: stesso riepilogo, dai pacchetti
+                data["summary"]["connections"] = timeline.packet_connection_summary(db, ip, "pk.packets")
         data["problems"] = [{"id": f["id"], "severity": f["severity"], "title": f["title"]}
                             for f in items if ip in (f["src"], f["dst"])]
     return json.loads(json.dumps(data, default=str))
@@ -1526,10 +1953,16 @@ def quick_run(job_id: str, key: str):
 @app.get("/api/jobs/{job_id}/suggestions")
 def suggestions(job_id: str):
     """Domande pronte da fare all'IA, scelte in base a cosa c'è davvero in questo pcap."""
-    items = active_items(job_id)
+    # non si aspetta il calcolo dei problemi: se non è ancora fatto si propongono le domande generiche
+    pending = not findings_ready(job_id)
+    items = [] if pending else active_items(job_id)
     tables = set(jobs[job_id].get("zeek_tables", {}))
     out = []
-    if items:
+    if pending:
+        out += [{"text": "Riassumi i problemi più gravi e dimmi da quale iniziare"},
+                {"text": "Quali host sembrano più sospetti e perché?"},
+                {"text": "Ricostruisci in ordine cronologico cosa è successo"}]
+    elif items:
         out += [{"text": "Riassumi i problemi più gravi e dimmi da quale iniziare"},
                 {"text": "Quali host sembrano più sospetti e perché?"},
                 {"text": "Tra i problemi rilevati, quali sono probabili falsi positivi?"}]
@@ -1550,15 +1983,21 @@ def suggestions(job_id: str):
               ({"zeek_ssh"}, "Ci sono tentativi di forza bruta o accessi SSH insoliti?"),
               ({"zeek_files"}, "Sono stati trasferiti file eseguibili o sospetti?")]
     out += [{"text": text} for need, text in topics if need & tables]
+    top = _top_host(job_id)
+    if top:
+        out.append({"text": f"Cosa ha fatto {top}, l'host più attivo? Guarda anche i pacchetti"})
+    return out
+
+
+@disk_cached("top_host")
+def _top_host(job_id: str):
     try:
         with quick_db(job_id) as db:
-            top = db.execute("SELECT src_ip FROM pk.packets WHERE src_ip IS NOT NULL GROUP BY 1 ORDER BY count(*) DESC LIMIT 1"
+            row = db.execute("SELECT src_ip FROM pk.packets WHERE src_ip IS NOT NULL GROUP BY 1 ORDER BY count(*) DESC LIMIT 1"
                              ).fetchone() if quick.has_packets(db) else None
     except (HTTPException, duckdb.Error):
-        top = None
-    if top:
-        out.append({"text": f"Cosa ha fatto {top[0]}, l'host più attivo? Guarda anche i pacchetti"})
-    return out
+        return None
+    return row[0] if row else None
 
 
 @app.get("/api/ai")
@@ -1640,11 +2079,38 @@ def evidence_for(job_id: str, f: dict, deep: bool = False) -> list[dict]:
     return found
 
 
+def behaviors_data(job_id: str) -> dict | None:
+    """Episodi comportamentali annotati (stesso calcolo della pagina Comportamento); None se i pacchetti non sono pronti."""
+    import behaviors_api
+    job = jobs[job_id]
+    folder = job_dir(job_id)
+    try:
+        db = database(job_id, "packets")
+    except HTTPException:
+        return None
+    try:
+        with db:
+            path = folder / job.get("sha256", "-")[:16] / "packets.duckdb"
+            sig = f"{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else ""
+            st = current_settings()
+            return behaviors.annotate(behaviors.run(db, behaviors_api._levels(sys.modules[__name__], job_id), folder, sig, st), st)
+    except Exception:  # i comportamenti sono un di più: senza, la storia resta valida
+        return None
+
+
+def behavior_story_data(job_id: str, items: list | None = None) -> dict:
+    items = items if items is not None else active_items(job_id)
+    covered = {ip for f in items for ip in (f.get("src"), f.get("dst")) if ip}
+    return behavior_story.build(behaviors_data(job_id), covered)
+
+
 def story_data(job_id: str) -> dict:
-    """Panoramica + incidenti correlati (cronologia unica, fatti dai log, payload web): materiale di report, IA e chat."""
+    """Panoramica + incidenti correlati (cronologia unica, fatti dai log, payload web) + comportamenti: materiale di report, IA e chat."""
     items, case = active_items(job_id), case_data(job_id)
+    bstory = behavior_story_data(job_id, items)
     with quick_db(job_id) as db:
-        story = correlate.build(db, items, case, fascicolo.phase_of, current_settings().direction)
+        story = correlate.build(db, items, case, fascicolo.phase_of, current_settings().direction, behav=bstory)
+        story["behavior"] = bstory
         story["overview"] = correlate.overview(db, get_job(job_id))
     story["overview_text"] = correlate.overview_text(story["overview"])
     return story
@@ -1899,6 +2365,36 @@ def transferred_files(job_id: str, ip: str = "") -> list[dict]:
     return out[:500]
 
 
+# Firme (prime byte stampabili del payload, vedi l7.payload_head) di file che viaggiano in chiaro: servono senza Zeek
+FILE_SIGNATURES = {"eseguibile Windows (MZ)": r"^MZ", "eseguibile Linux (ELF)": r"^.ELF", "PDF": r"^%PDF-", "archivio ZIP/Office/APK": r"^PK\.\.",
+                   "immagine GIF": r"^GIF8[79]a", "immagine PNG": r"^.PNG", "archivio RAR": r"^Rar!", "archivio 7-Zip": r"^7z\.\.\.",
+                   "script di shell": r"^#!/"}
+
+
+def packet_files(job_id: str, ip: str = "") -> list[dict]:
+    """File riconosciuti dalla firma all'inizio del payload (livello 7), senza Zeek. Non estrae nulla: indica dove guardare."""
+    try:
+        with database(job_id, "packets") as db:
+            have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+            if "src_ip" not in have or not db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'l7'").fetchone()[0]:
+                return []
+            ports = ("src_port, dst_port" if "src_port" in have else "NULL, NULL")
+            out = []
+            for kind, rx in FILE_SIGNATURES.items():
+                where, params = "l7.payload_len > 0 AND regexp_matches(l7.payload_head, ?)", [rx]
+                if ip:
+                    where += " AND (p.src_ip = ? OR p.dst_ip = ?)"
+                    params += [ip, ip]
+                for src, dst, sp, dp, tr, n, first, frame in db.execute(
+                        f"SELECT p.src_ip, p.dst_ip, {ports.replace('src_port', 'any_value(p.src_port)').replace('dst_port', 'any_value(p.dst_port)')}, "
+                        f"any_value(p.transport), count(*), min(p.ts), min(p.frame) FROM packets p JOIN l7 ON l7.frame = p.frame "
+                        f"WHERE {where} GROUP BY p.src_ip, p.dst_ip ORDER BY 6 DESC LIMIT 50", params).fetchall():
+                    out.append({"kind": kind, "src": src, "dst": dst, "sport": sp, "dport": dp, "proto": tr, "packets": n, "first": first, "frame": frame})
+            return sorted(out, key=lambda r: r["first"] or 0)[:200]
+    except HTTPException:
+        return []
+
+
 @app.get("/api/jobs/{job_id}/files")
 def files_list(job_id: str, ip: str = ""):
     job_dir(job_id)
@@ -1910,7 +2406,7 @@ def files_list(job_id: str, ip: str = ""):
         f["scanned"] = any(u in results for u in f["uids"])
         f["matches"] = sorted({m["rule"] for u in f["uids"] for x in results.get(u, {}).get("files", []) for m in x["matches"]
                                if x["sha256"] == f.get("sha256")} if f.get("sha256") else set())
-    return {"files": files, "yara": yarascan.status(yara_cfg()), "scanned_flows": len(results)}
+    return {"files": files, "yara": yarascan.status(yara_cfg()), "scanned_flows": len(results), "from_packets": [] if files else packet_files(job_id, ip)}
 
 
 def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
@@ -2053,6 +2549,15 @@ def flow_row(job_id: str, uid: str):
     return found
 
 
+def behavior_text(job_id: str, ip: str = "") -> str:
+    """Comportamenti nel tempo di un host (o di tutta la cattura): ripetizioni, ritmo, host in parallelo, host non segnalati dai problemi."""
+    bs = behavior_story_data(job_id)
+    if not bs.get("hosts"):
+        return "Nessun comportamento rilevato nei pattern analizzati (o pacchetti/livelli L3-L4 non caricati)."
+    ip = (ip or "").strip()
+    return behavior_story.host_text(bs, valid_host(ip)) if ip else behavior_story.story_text(bs, limit=3500, n=8)
+
+
 def _correlation_full(job_id: str) -> dict:
     """Strumenti di correlazione per la chat: panoramica, incidenti, cronologia di un host, ricerca in tutti i log."""
     box: dict = {}
@@ -2121,6 +2626,8 @@ def _correlation_full(job_id: str) -> dict:
     def overview_text() -> str:
         st = story()
         lines = [st.get("overview_text", ""), *(["Collegamenti: " + " ".join(st["links"][:4])] if st.get("links") else [])]
+        if st.get("behavior"):
+            lines.append(behavior_story.story_text(st["behavior"], limit=1500, n=4))
         for i in st["incidents"][:5]:
             lines.append(f"Incidente {i['n']} [{i['severity']}]: {i['title']}; host {', '.join(i['ips'][:5])}"
                          + (f"; fasi {i['sequence']}" if i.get("sequence") else ""))
@@ -2130,8 +2637,9 @@ def _correlation_full(job_id: str) -> dict:
         panorama = overview_text()
     except Exception:  # senza log Zeek la chat funziona comunque con gli strumenti di base
         return {"ttl": lambda ip="": ttl_text(job_id, str(ip or "")), "arp": lambda ip="": arp_text(job_id, str(ip or "")),
-                "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or ""))}
-    return {"panoramica": panorama, "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
+                "file": lambda ip="": files_text(job_id, str(ip or "")), "yara": lambda uid="": yara_text(job_id, str(uid or "")),
+                "comportamenti": lambda ip="": behavior_text(job_id, ip)}
+    return {"panoramica": panorama, "comportamenti": lambda ip="": behavior_text(job_id, ip), "incidente": incident, "cronologia": chronology, "ovunque": everywhere,
             "ttl": lambda ip="": ttl_text(job_id, str(ip or "")),
             "sequenze": lambda: _sequences_text(job_id),
             "arp": lambda ip="": arp_text(job_id, str(ip or "")),
@@ -2192,6 +2700,7 @@ def correlation_tools(job_id: str) -> dict:
             lines.append("- Regole sui log di Zeek: NON eseguite (Zeek non applicato).")
         return "\n".join(lines)
     out["regole"] = rules_state
+    out["comportamenti"] = lambda ip="": behavior_text(job_id, ip)
     out["query"] = lambda sql, limit=100: json.dumps(ai.safe_rows(layers.query(work, str(sql), min(int(limit or 100), 200))["rows"]), default=str)[:6000]
     out["cerca_livelli"] = lambda valore, livello="": json.dumps(ai.safe_rows([layers.search_levels(work, pcap, str(valore), str(livello or ""))])[0], default=str)
     def level_report(livello: str) -> str:
@@ -2309,17 +2818,23 @@ def discover_dismiss(job_id: str, pid: int, request: Request):
 def run_ai(job_id: str, items: list[dict], preferred: str = "", deep: bool = False, engine: str = "") -> None:
     ai.use(engine)  # i thread non ereditano il motore scelto dalla richiesta
     cloud.begin("Analisi IA · " + str(jobs.get(job_id, {}).get("name", job_id)))
+    aitrace.begin(job_dir(job_id), "analisi", "Analisi IA · " + str(jobs.get(job_id, {}).get("name", job_id)), motore=engine or "locale",
+                  modello=preferred or "automatico", leggera=ai.light(), problemi=len(items), approfondita=deep)
     try:
         def evidence(f):
             return evidence_for(job_id, f, deep)
 
         result = ai.report(items, evidence, lambda done, total: ai_state[job_id].update(done=done, total=total), preferred,
-                           story=story_data(job_id), hosts=lambda ip: chat_dossier(job_id, ip))
+                           story=story_data(job_id), hosts=lambda ip: chat_dossier(job_id, ip),
+                           payload=lambda ref: read_payload(job_id, ref))
         result["status"] = "pronto"
         ai_file(job_id).write_text(json.dumps(result), encoding="utf-8")
         ai_state.pop(job_id, None)
     except Exception as exc:
         ai_state[job_id] = {"status": "errore", "error": str(exc)}
+        aitrace.step("errore", testo=f"{type(exc).__name__}: {exc}")
+    finally:
+        aitrace.end()
 
 
 @app.post("/api/jobs/{job_id}/ai")
@@ -2381,6 +2896,8 @@ def clean_chat(messages) -> list[dict]:
             item["focus"] = str(m["focus"])[:20]
         if isinstance(m.get("queries"), list):
             item["queries"] = [str(q)[:200] for q in m["queries"]][:30]
+        if isinstance(m.get("timings"), dict):
+            item["timings"] = {k: float(v) for k, v in m["timings"].items() if k in ("totale", "modello", "strumenti", "chiamate") and isinstance(v, (int, float))}
         out.append(item)
     return out
 
@@ -2424,24 +2941,71 @@ def chat_api(job_id: str, body: dict, request: Request):
         for lv in sorted(asked)[:2]:
             with contextlib.suppress(Exception):
                 attach += f"\n[DATI GIÀ RACCOLTI — livello {lv}]\n" + tools["riassunto_livello"]("L" + lv)[:3500]
+    tools_now = correlation_tools(job_id)
+    pack, used = "", []
+    aitrace.begin(job_dir(job_id), "chat", history[-1]["content"][:200], motore=str(body.get("engine") or "locale"), modello=str(body.get("model") or "automatico"),
+                  leggera=ai.light(), problemi=len(items), livelli=sorted(_loaded_levels(job_id)) if jobs[job_id].get("mode") == "livelli" else "classico")
+    aitrace.step("domanda", testo=history[-1]["content"][:4000], focus=str(body.get("focus") or ""), messaggi_precedenti=len(history) - 1)
+    with contextlib.suppress(Exception):  # fatti pertinenti già raccolti e correlati: il modello fa meno giri
+        import briefing
+        aitrace.step("intenti", **briefing.intents(history[-1]["content"]))
+        pack, used = briefing.build(history[-1]["content"], items, case, _anomalies(job_id), tools_now, lambda ip: chat_dossier(job_id, ip))
+        lv_text = levelreport.chat_text(job_dir(job_id))  # analisi per livello e correlazione già salvate nel caso
+        if lv_text:
+            pack, used = (pack + "\n" if pack else "") + "[ANALISI PER LIVELLO GIÀ SVOLTE]\n" + lv_text, [*used, "analisi per livello"]
+        aitrace.step("dati_raccolti", voci=used, car=len(pack), testo=aitrace.clip(pack, 6500))
     try:
         reply = ai.chat(history, items, list(jobs[job_id].get("zeek_tables", {})),
                        lambda table, text: search_rows(job_id, table, text),
                        lambda reference: read_payload(job_id, reference),
                        str(body.get("model", "")),
                        quick=quick_cb(job_id), columns=columns_of(job_id), attach=attach,
-                       case_text=fascicolo.memory_text(case),
+                       case_text=fascicolo.memory_text(case) if has_ip_data(job_id) else "",
                        dossier=lambda ip: chat_dossier(job_id, ip),
-                       correlation=correlation_tools(job_id),
+                       correlation=tools_now, pack=pack,
                        packets=lambda flt: packet_sample(job_id, {
                            "ip": str(flt.get("ip", "")), "peer": str(flt.get("peer") or ""),
                            "port": int(flt["porta"]) if str(flt.get("porta") or "").isdigit() else None,
                            "proto": str(flt.get("protocollo") or "").lower()}, 15))
+        if used:
+            reply["queries"] = [q for q in reply["queries"] if q != "dati già raccolti"]
+            reply["queries"].insert(0, "già raccolti dall'app: " + ", ".join(used))
         with lock:  # la chat ricorda le ultime domande anche dopo aver cambiato scheda o ricaricato la pagina
             fascicolo.remember_qa(job_dir(job_id), history[-1]["content"], reply["answer"])
         return reply
     except ai.AIError as exc:
+        aitrace.step("errore", testo=str(exc))
         raise HTTPException(503, str(exc))
+    finally:
+        aitrace.end()
+
+
+@app.get("/api/jobs/{job_id}/ai-trace")
+def ai_trace(job_id: str, run: str = "ultima", download: bool = True):
+    """Traccia di ciò che l'IA ha fatto (Markdown): da consegnare a chi deve capire perché una risposta è lenta o povera."""
+    directory = job_dir(job_id)
+    if run not in ("ultima", "tutte") and not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9]{3}", run):
+        raise HTTPException(400, "Esecuzione non valida")
+    text = aitrace.render_md(directory, run, str(jobs.get(job_id, {}).get("name", job_id)))
+    headers = {"Content-Disposition": f'attachment; filename="traccia_ia_{job_id}.md"'} if download else {}
+    return Response(text, media_type="text/markdown; charset=utf-8", headers=headers)
+
+
+@app.get("/api/jobs/{job_id}/ai-trace/runs")
+def ai_trace_runs(job_id: str):
+    out = []
+    for r in aitrace.read_runs(job_dir(job_id)):
+        start = next((e for e in r["events"] if e["k"] == "inizio"), {})
+        end = next((e for e in r["events"] if e["k"] == "fine"), None)
+        out.append({"id": r["id"], "tipo": start.get("tipo", "?"), "titolo": start.get("titolo", ""), "durata": end["dt"] if end else None, "eventi": len(r["events"])})
+    return {"runs": out[-30:]}
+
+
+@app.delete("/api/jobs/{job_id}/ai-trace")
+def ai_trace_clear(job_id: str, request: Request):
+    require_header(request)
+    aitrace.clear(job_dir(job_id))
+    return {"cleared": True}
 
 
 @app.get("/api/jobs/{job_id}/report")
@@ -2553,13 +3117,44 @@ def unknown_traffic(job_id: str):
     return {"data": report, "text": diagnose.as_text(report)}
 
 
+def packet_charts(job_id: str) -> dict:
+    out: dict = {"unit": "pacchetti"}
+    try:
+        with database(job_id, "packets") as db:
+            have = {r[0] for r in db.execute("DESCRIBE packets").fetchall()}
+            out["bytes"] = True
+            if "src_ip" in have:
+                out["hosts"] = rows(db.execute(
+                    "SELECT host, sum(sent) AS sent, sum(received) AS received FROM ("
+                    " SELECT src_ip AS host, sum(length) AS sent, 0 AS received FROM packets WHERE src_ip IS NOT NULL GROUP BY 1"
+                    " UNION ALL SELECT dst_ip, 0, sum(length) FROM packets WHERE dst_ip IS NOT NULL GROUP BY 1)"
+                    " GROUP BY host ORDER BY sum(sent) + sum(received) DESC LIMIT 10"))
+            if "src_port" in have:
+                parts = []
+                for name, v in SERVICES.items():
+                    ports = ",".join(str(int(p)) for p in (v if isinstance(v, tuple) else (v,)))
+                    parts.append(f"SELECT '{name}' AS label, count(*) AS conns, sum(length) AS bytes FROM packets WHERE dst_port IN ({ports}) OR src_port IN ({ports})")
+                out["services"] = [r for r in rows(db.execute(" UNION ALL ".join(parts) + " ORDER BY 2 DESC")) if r["conns"]][:10]
+            out["protocols"] = rows(db.execute("SELECT coalesce(transport, '(non IP)') AS label, count(*) AS conns, sum(length) AS bytes FROM packets GROUP BY 1 ORDER BY 2 DESC"))
+    except HTTPException:
+        pass
+    return out
+
+
 @app.get("/api/jobs/{job_id}/charts")
 def charts(job_id: str):
-    key = ("charts", job_id, data_sig(job_id))
+    st = current_settings()
+    key = ("charts", job_id, data_sig(job_id), st.version)  # il perimetro cambia direzioni e colori: non è la stessa cache
     if key not in memo:
         out = {"bytes": False, "hosts": [], "services": [], "protocols": [], "durations": [], "sizes": []}
-        with database(job_id, "zeek") as db:
-            cols = conn_columns(db)
+        try:
+            zdb = database(job_id, "zeek")
+        except HTTPException:
+            zdb = None
+        with (zdb if zdb is not None else contextlib.nullcontext()) as db:
+            cols = conn_columns(db) if zdb is not None else None
+            if cols is None:  # senza Zeek (o senza conn.log): grafici dai pacchetti, in pacchetti e byte
+                out.update(packet_charts(job_id))
             if cols is not None:
                 b = bytes_sql(cols)
                 out["bytes"] = b != "0"
@@ -2583,8 +3178,35 @@ def charts(job_id: str):
                 if out["bytes"]:
                     out["sizes"] = histogram(db, b, [(100, "< 100 B"), (1e3, "< 1 KB"), (1e4, "< 10 KB"), (1e5, "< 100 KB"),
                                                      (1e6, "< 1 MB"), (1e7, "< 10 MB")], ">= 10 MB")
+        for h in out.get("hosts", []):  # mio / esterno secondo il perimetro attuale
+            h["zone"] = "mio" if st.is_mine(h["host"]) else ("esterno" if st.is_external(h["host"]) else "altro")
+            h["role"] = findings.ROLE_NAME.get(st.role(h["host"]), "")  # host in uscita / server esposto / fidato / IP sospetto
+        out["directions"] = direction_chart(job_id, st)
         memo[key] = out
     return memo[key]
+
+
+def direction_chart(job_id: str, st: settings.State) -> dict | None:
+    """Traffico per direzione secondo il perimetro: connessioni e byte (Zeek) oppure pacchetti e byte (solo indice dei pacchetti)."""
+    try:
+        zdb = database(job_id, "zeek")
+    except HTTPException:
+        zdb = None
+    if zdb is not None:
+        with zdb as db:
+            cols = conn_columns(db)
+            if cols is not None:
+                st.install(db)
+                b = bytes_sql(cols)
+                items = []
+                for label in settings.LABELS:
+                    n, size = db.execute(f"SELECT count(*), coalesce(sum({b}), 0) FROM zeek_conn WHERE {st.direction_where(label)}").fetchone()
+                    items.append({"label": label, "conns": n, "bytes": int(size or 0)})
+                return {"unit": "connessioni", "items": items, "custom": st.custom}
+    found = packet_directions(job_id, st)
+    if found is None:
+        return None
+    return {"unit": "pacchetti", "items": [{"label": k, "conns": found["packets"][k], "bytes": found["bytes"][k]} for k in settings.LABELS], "custom": st.custom}
 
 
 TL_SPLITS = {"none": None, "service": "service", "proto": "proto", "state": "conn_state"}
@@ -2603,6 +3225,12 @@ def timeline_api(job_id: str, start: float | None = None, end: float | None = No
     except ValueError:
         raise HTTPException(400, "Indirizzo IP non valido")
     from_packets = metric in ("packets", "pkt_bytes")
+    try:
+        database(job_id, "packets" if from_packets else "zeek").close()
+    except HTTPException:
+        if from_packets:
+            raise
+        return {"available": False}  # senza Zeek non ci sono connessioni: la pagina passa ai pacchetti
     with database(job_id, "packets" if from_packets else "zeek") as db:
         if from_packets:
             table, cols = "packets", {r[0] for r in db.execute("DESCRIBE packets").fetchall()}

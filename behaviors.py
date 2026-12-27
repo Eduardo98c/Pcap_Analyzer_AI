@@ -16,12 +16,19 @@ from pathlib import Path
 
 import duckdb
 
+import diskcache
+
 # filtro -> (SQL sulla tabella packets, livelli richiesti, descrizione)
 FILTERS = {
     "syn": ("transport = 'tcp' AND (tcp_flags & 18) = 2", ("L3", "L4"), "TCP SYN (apertura di connessione, senza ACK)"),
     "rst": ("transport = 'tcp' AND (tcp_flags & 4) = 4", ("L3", "L4"), "TCP RST (connessione rifiutata o chiusa di colpo)"),
     "synack": ("transport = 'tcp' AND (tcp_flags & 18) = 18", ("L3", "L4"), "TCP SYN+ACK (porta aperta che risponde)"),
     "flag_anomali": ("transport = 'tcp' AND (tcp_flags = 0 OR (tcp_flags & 41) = 41 OR (tcp_flags & 63) = 1)", ("L3", "L4"), "TCP con flag anomali (NULL, Xmas, solo FIN)"),
+    "null": ("transport = 'tcp' AND tcp_flags = 0", ("L3", "L4"), "TCP NULL (nessun flag)"),
+    "fin": ("transport = 'tcp' AND tcp_flags = 1", ("L3", "L4"), "TCP solo FIN"),
+    "xmas": ("transport = 'tcp' AND (tcp_flags & 41) = 41 AND (tcp_flags & 6) = 0", ("L3", "L4"), "TCP Xmas (FIN+PSH+URG)"),
+    "fin_ack": ("transport = 'tcp' AND tcp_flags = 17", ("L3", "L4"), "TCP FIN+ACK"),
+    "ack_bare": ("transport = 'tcp' AND tcp_flags = 16", ("L3", "L4"), "TCP solo ACK"),
     "tcp": ("transport = 'tcp'", ("L3", "L4"), "qualsiasi TCP"),
     "udp": ("transport = 'udp'", ("L3", "L4"), "qualsiasi UDP"),
     "dns": ("transport = 'udp' AND dst_port = 53", ("L3", "L4"), "richieste DNS (UDP verso la porta 53)"),
@@ -31,6 +38,22 @@ FILTERS = {
     "icmp": ("transport IN ('icmp', 'icmpv6')", ("L3",), "qualsiasi ICMP"),
     "arp_req": ("transport = 'arp' AND arp_op = 1", ("L2",), "ARP request (chi ha questo IP?)"),
     "arp_rep": ("transport = 'arp' AND arp_op = 2", ("L2",), "ARP reply (anche non richieste)"),
+    "syn_fin": ("transport = 'tcp' AND (tcp_flags & 3) = 3", ("L3", "L4"), "TCP SYN+FIN (combinazione illegale)"),
+    "syn_rst": ("transport = 'tcp' AND (tcp_flags & 6) = 6", ("L3", "L4"), "TCP SYN+RST (combinazione illegale)"),
+    "all_flags": ("transport = 'tcp' AND (tcp_flags & 47) = 47", ("L3", "L4"), "TCP con FIN, SYN, RST, PSH e URG insieme"),
+    "psh_urg": ("transport = 'tcp' AND (tcp_flags & 41) IN (8, 32, 40) AND (tcp_flags & 23) = 0", ("L3", "L4"), "TCP solo PSH e/o URG, senza ACK"),
+    "syn_smb": ("transport = 'tcp' AND (tcp_flags & 18) = 2 AND dst_port IN (139, 445)", ("L3", "L4"), "SYN verso SMB (139/445)"),
+    "syn_rdp": ("transport = 'tcp' AND (tcp_flags & 18) = 2 AND dst_port = 3389", ("L3", "L4"), "SYN verso RDP (3389)"),
+    "syn_ssh": ("transport = 'tcp' AND (tcp_flags & 18) = 2 AND dst_port IN (22, 23)", ("L3", "L4"), "SYN verso SSH/Telnet (22/23)"),
+    "syn_db": ("transport = 'tcp' AND (tcp_flags & 18) = 2 AND dst_port IN (1433, 3306, 5432, 1521, 6379, 27017, 9200)", ("L3", "L4"), "SYN verso database e cache (SQL, Redis, MongoDB, Elasticsearch)"),
+    "udp_snmp": ("transport = 'udp' AND dst_port IN (161, 162)", ("L3", "L4"), "UDP verso SNMP (161/162)"),
+    "udp_sip": ("transport = 'udp' AND dst_port IN (5060, 5061)", ("L3", "L4"), "UDP verso SIP (5060)"),
+    "udp_netbios": ("transport = 'udp' AND dst_port IN (137, 138, 5355)", ("L3", "L4"), "UDP NetBIOS/LLMNR (137/138/5355)"),
+    "udp_tftp": ("transport = 'udp' AND dst_port IN (69, 1434, 11211, 19)", ("L3", "L4"), "UDP verso TFTP, SQL Browser, memcached, chargen"),
+    "udp_high": ("transport = 'udp' AND dst_port >= 1024 AND dst_port NOT IN (1900, 3702, 5353, 5355, 5060, 5061, 10001, 51820, 1194, 3478)", ("L3", "L4"), "UDP verso porte alte non note"),
+    "udp_backdoor": ("transport = 'udp' AND dst_port IN (1243, 1337, 2745, 3127, 4444, 5554, 9996, 12345, 12346, 20034, 27374, 31337, 31338, 54321, 65000)", ("L3", "L4"), "UDP verso porte tipiche di backdoor (NetBus, Back Orifice, Metasploit…)"),
+    "udp_tunnel": ("transport = 'udp' AND dst_port IN (1194, 51820, 1701, 4789, 6081, 3544)", ("L3", "L4"), "UDP verso porte di tunnel/VPN (OpenVPN, WireGuard, L2TP, VXLAN, Teredo)"),
+    "udp_amp_resp": ("transport = 'udp' AND src_port IN (53, 123, 161, 389, 1900, 11211, 19, 17, 1434, 3702) AND length >= 200", ("L3", "L4"), "risposte UDP grandi da servizi amplificabili (DNS, NTP, SNMP, CLDAP, SSDP, memcached…)"),
     "ip": ("src_ip IS NOT NULL AND coalesce(transport, '') <> 'arp'", ("L3",), "qualsiasi pacchetto IP"),
 }
 METRICS = {"count": "numero di pacchetti", "distinct_dst_ip": "destinatari diversi", "distinct_dst_port": "porte di destinazione diverse",
@@ -44,7 +67,7 @@ BUILTIN = [
      "meaning": "Un host apre moltissime connessioni TCP in pochi secondi: scansione veloce, SYN flood o strumento automatico."},
     {"id": "syn_rst", "title": "SYN seguiti da RST", "kind": "sequence", "filter": "syn", "then": "rst", "min": 20, "min_then": 10, "window": 5, "severity": "media",
      "meaning": "Un host lancia molti SYN e riceve RST: sta bussando a porte chiuse (scansione, tentativo di servizi inesistenti)."},
-    {"id": "port_scan", "title": "Scansione di porte", "kind": "burst", "filter": "syn", "group": "src", "metric": "distinct_dst_port", "min": 20, "window": 10, "severity": "alta",
+    {"id": "port_scan", "title": "Scansione di porte TCP SYN (half-open)", "kind": "burst", "filter": "syn", "group": "src", "metric": "distinct_dst_port", "min": 20, "window": 10, "severity": "alta",
      "meaning": "Un host prova tante porte diverse in pochi secondi: ricognizione dei servizi esposti."},
     {"id": "host_sweep_tcp", "title": "Scansione di molti host (TCP)", "kind": "burst", "filter": "syn", "group": "src", "metric": "distinct_dst_ip", "min": 20, "window": 10, "severity": "alta",
      "meaning": "Un host contatta tanti indirizzi diversi con SYN: ricerca di macchine con un servizio aperto."},
@@ -60,6 +83,18 @@ BUILTIN = [
      "meaning": "Un host manda moltissimi RST: risponde a una scansione, chiude connessioni di massa o è sotto attacco."},
     {"id": "flag_anomali", "title": "Flag TCP anomali ripetuti", "kind": "burst", "filter": "flag_anomali", "group": "src", "metric": "count", "min": 10, "window": 10, "severity": "alta",
      "meaning": "Pacchetti NULL, Xmas o solo FIN in serie: scansione stealth (nmap -sN/-sX/-sF)."},
+    {"id": "scan_null", "title": "Scansione TCP NULL", "kind": "burst", "filter": "null", "group": "src", "metric": "distinct_dst_port", "min": 10, "window": 30, "severity": "alta",
+     "meaning": "Pacchetti TCP senza flag a molte porte diverse: scansione stealth NULL (nmap -sN)."},
+    {"id": "scan_fin", "title": "Scansione TCP FIN", "kind": "burst", "filter": "fin", "group": "src", "metric": "distinct_dst_port", "min": 10, "window": 30, "severity": "alta",
+     "meaning": "Solo FIN a molte porte senza connessione: scansione stealth FIN (nmap -sF)."},
+    {"id": "scan_xmas", "title": "Scansione TCP Xmas", "kind": "burst", "filter": "xmas", "group": "src", "metric": "distinct_dst_port", "min": 10, "window": 30, "severity": "alta",
+     "meaning": "FIN+PSH+URG a molte porte: scansione «albero di Natale» (nmap -sX)."},
+    {"id": "scan_maimon", "title": "Scansione TCP Maimon (FIN/ACK)", "kind": "burst", "filter": "fin_ack", "group": "src", "metric": "distinct_dst_port", "min": 10, "window": 30, "severity": "media",
+     "meaning": "FIN+ACK a molte porte diverse: scansione Maimon (nmap -sM) per aggirare filtri."},
+    {"id": "scan_ack", "title": "Scansione TCP ACK / Window", "kind": "burst", "filter": "ack_bare", "group": "src", "metric": "distinct_dst_port", "min": 20, "window": 30, "severity": "media",
+     "meaning": "Solo ACK a molte porte senza connessione: mappa le regole del firewall (nmap -sA / -sW)."},
+    {"id": "scan_udp", "title": "Scansione UDP", "kind": "burst", "filter": "udp", "group": "src", "metric": "distinct_dst_port", "min": 20, "window": 30, "severity": "media",
+     "meaning": "Datagrammi UDP a molte porte diverse dello stesso bersaglio: scansione UDP (nmap -sU); le porte chiuse rispondono «irraggiungibile»."},
     {"id": "udp_flood", "title": "Raffica di UDP verso un host", "kind": "burst", "filter": "udp", "group": "dst", "metric": "count", "min": 500, "window": 5, "severity": "media",
      "meaning": "Moltissimi datagrammi UDP verso lo stesso destinatario: flood o amplificazione."},
     {"id": "icmp_unreach", "title": "Molte «destinazione irraggiungibile»", "kind": "burst", "filter": "icmp_unreach", "group": "dst", "metric": "count", "min": 50, "window": 10, "severity": "bassa",
@@ -72,6 +107,46 @@ BUILTIN = [
      "meaning": "Un host chiede «chi ha questo IP» per tanti indirizzi: scoperta degli host della rete locale."},
     {"id": "arp_reply_burst", "title": "Raffica di ARP reply", "kind": "burst", "filter": "arp_rep", "group": "src", "metric": "count", "min": 30, "window": 10, "severity": "alta",
      "meaning": "Molte ARP reply dallo stesso host, anche non richieste: possibile ARP spoofing/poisoning."},
+    # --- tipi di scansione di porte, uno per uno (si vede quale tecnica è stata usata)
+    {"id": "scan_synfin", "title": "Scansione TCP SYN+FIN", "kind": "burst", "filter": "syn_fin", "group": "src", "metric": "distinct_dst_port", "min": 5, "window": 30, "severity": "alta",
+     "meaning": "SYN e FIN insieme non esistono nel traffico normale: strumenti di scansione o evasione di firewall/IDS."},
+    {"id": "scan_synrst", "title": "Scansione TCP SYN+RST", "kind": "burst", "filter": "syn_rst", "group": "src", "metric": "distinct_dst_port", "min": 5, "window": 30, "severity": "alta",
+     "meaning": "SYN e RST insieme sono illegali: sonda per riconoscere lo stack o aggirare i filtri."},
+    {"id": "scan_allflags", "title": "Scansione TCP con tutti i flag", "kind": "burst", "filter": "all_flags", "group": "src", "metric": "distinct_dst_port", "min": 5, "window": 30, "severity": "alta",
+     "meaning": "Tutti i flag TCP accesi: variante «albero di Natale» completo, usata per riconoscere il sistema operativo."},
+    {"id": "scan_pshurg", "title": "Scansione TCP solo PSH/URG", "kind": "burst", "filter": "psh_urg", "group": "src", "metric": "distinct_dst_port", "min": 5, "window": 30, "severity": "media",
+     "meaning": "PSH o URG senza ACK a porte diverse: sonde di fingerprint (nmap -O) o scanner non standard."},
+    {"id": "scan_slow", "title": "Scansione lenta di porte (SYN)", "kind": "burst", "filter": "syn", "group": "src", "metric": "distinct_dst_port", "min": 15, "window": 900, "severity": "media",
+     "meaning": "Poche porte per volta ma molte in 15 minuti: scansione lenta (nmap -T1/-T2) per non far scattare le soglie veloci."},
+    {"id": "sweep_smb", "title": "Ricerca di SMB (139/445) su molti host", "kind": "burst", "filter": "syn_smb", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "alta",
+     "meaning": "Un host cerca condivisioni di file Windows su tanti indirizzi: diffusione di worm, ransomware o ricognizione interna."},
+    {"id": "sweep_rdp", "title": "Ricerca di RDP (3389) su molti host", "kind": "burst", "filter": "syn_rdp", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "alta",
+     "meaning": "Un host cerca desktop remoti su tanti indirizzi: preparazione a brute force o movimento laterale."},
+    {"id": "sweep_ssh", "title": "Ricerca di SSH/Telnet su molti host", "kind": "burst", "filter": "syn_ssh", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "media",
+     "meaning": "Un host cerca accessi a riga di comando su tanti indirizzi: botnet (Mirai) o brute force."},
+    {"id": "sweep_db", "title": "Ricerca di database su molti host", "kind": "burst", "filter": "syn_db", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "media",
+     "meaning": "SYN verso SQL, Redis, MongoDB o Elasticsearch su tanti host: ricerca di database esposti."},
+    # --- UDP
+    {"id": "udp_sweep", "title": "Datagrammi UDP verso molti host", "kind": "burst", "filter": "udp", "group": "src", "metric": "distinct_dst_ip", "min": 20, "window": 30, "severity": "media",
+     "meaning": "Un host manda UDP a tanti indirizzi diversi: ricerca di servizi UDP o diffusione di un payload."},
+    {"id": "udp_target", "title": "Molti host contro un solo bersaglio (UDP)", "kind": "burst", "filter": "udp", "group": "dst", "metric": "distinct_src_ip", "min": 20, "window": 10, "severity": "alta",
+     "meaning": "Molti mittenti mandano UDP allo stesso destinatario nello stesso momento: DDoS UDP o riflessione."},
+    {"id": "udp_snmp_sweep", "title": "Ricerca di SNMP su molti host", "kind": "burst", "filter": "udp_snmp", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "media",
+     "meaning": "UDP 161/162 verso molti indirizzi: prova di community SNMP (public/private) per mappare e configurare i dispositivi."},
+    {"id": "udp_sip_sweep", "title": "Ricerca di SIP/VoIP su molti host", "kind": "burst", "filter": "udp_sip", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "media",
+     "meaning": "UDP 5060 verso molti indirizzi: scansione di centralini e telefoni VoIP (sipvicious) prima di frodi o brute force."},
+    {"id": "udp_netbios_sweep", "title": "Interrogazioni NetBIOS/LLMNR su molti host", "kind": "burst", "filter": "udp_netbios", "group": "src", "metric": "distinct_dst_ip", "min": 10, "window": 60, "severity": "bassa",
+     "meaning": "NBNS/LLMNR inviati a molti host: enumerazione Windows oppure risposte da Responder/Inveigh."},
+    {"id": "udp_services_probe", "title": "Sonde UDP a servizi amplificabili", "kind": "burst", "filter": "udp_tftp", "group": "src", "metric": "distinct_dst_ip", "min": 5, "window": 60, "severity": "media",
+     "meaning": "UDP verso TFTP, SQL Browser, memcached o chargen su più host: ricerca di servizi usabili per amplificazione."},
+    {"id": "udp_amp", "title": "Risposte UDP grandi verso un host (amplificazione)", "kind": "burst", "filter": "udp_amp_resp", "group": "dst", "metric": "count", "min": 50, "window": 10, "severity": "alta",
+     "meaning": "Un host riceve molte risposte UDP grandi da servizi come DNS, NTP o SSDP che non ha chiesto: riflessione/amplificazione."},
+    {"id": "udp_backdoor", "title": "UDP verso porte di backdoor", "kind": "burst", "filter": "udp_backdoor", "group": "src", "metric": "count", "min": 5, "window": 60, "severity": "alta",
+     "meaning": "Datagrammi UDP verso porte tipiche di trojan e backdoor (NetBus 12345, Back Orifice 31337, Metasploit 4444…): canale di controllo o test di tunnel."},
+    {"id": "udp_tunnel", "title": "Traffico UDP di tunnel/VPN", "kind": "burst", "filter": "udp_tunnel", "group": "src", "metric": "count", "min": 50, "window": 30, "severity": "bassa",
+     "meaning": "UDP verso OpenVPN, WireGuard, L2TP, VXLAN o Teredo: un tunnel nasconde il traffico interno ai controlli; verifica che sia autorizzato."},
+    {"id": "udp_stream_high", "title": "Flusso UDP intenso su porta alta", "kind": "burst", "filter": "udp_high", "group": "src", "metric": "count", "min": 100, "window": 30, "severity": "bassa",
+     "meaning": "Molti datagrammi su porte alte non note: tunnel o canale personalizzato (ma anche streaming, giochi, VoIP)."},
 ]
 ALLOWED = {"id", "title", "kind", "filter", "group", "metric", "min", "window", "then", "min_then", "severity", "meaning", "gap"}
 MAX_EPISODES = 600
@@ -150,10 +225,10 @@ def _metric_sql(metric: str) -> str:
             "distinct_src_ip": "count(DISTINCT src_ip)", "bytes": "coalesce(sum(length), 0)"}[metric]
 
 
-def _bins(db, pred: str, actor: str, peer: str, metric: str, window: float) -> dict:
+def _bins(db, pred: str, actor: str, peer: str, metric: str, window: float, table: str = "packets") -> dict:
     """{(attore, finestra): (valore, pacchetti, primo, ultimo, peer più frequente)} per le finestre con almeno un pacchetto."""
     rows = db.execute(f"SELECT {actor} AS a, floor(ts / {float(window)})::BIGINT AS b, {_metric_sql(metric)} AS v, count(*) AS n, min(ts), max(ts), mode({peer}) "
-                      f"FROM packets WHERE ({pred}) AND {actor} IS NOT NULL GROUP BY 1, 2").fetchall()
+                      f"FROM {table} WHERE ({pred}) AND {actor} IS NOT NULL GROUP BY 1, 2").fetchall()
     return {(a, b): (v, n, t0, t1, p) for a, b, v, n, t0, t1, p in rows}
 
 
@@ -181,14 +256,21 @@ def _merge(hits: list[tuple], window: float, gap: int) -> list[dict]:
     return out
 
 
-def _run_rule(db, rule: dict) -> list[dict]:
+# filtri che descrivono ciò che fa il CLIENT (apre, sonda, invia): si contano solo i pacchetti client → server (vedi flowdir), così le risposte
+# dei server (RST, ACK, risposte UDP) non fanno comparire il server come «scanner». RST e SYN/ACK sono per natura risposte: restano come sono.
+CLIENT_FILTERS = {"syn", "flag_anomali", "null", "fin", "xmas", "fin_ack", "ack_bare", "udp", "dns", "tcp", "syn_fin", "syn_rst", "all_flags", "psh_urg", "syn_smb", "syn_rdp", "syn_ssh",
+                  "syn_db", "udp_snmp", "udp_sip", "udp_netbios", "udp_tftp", "udp_high", "udp_backdoor", "udp_tunnel"}
+
+
+def _run_rule(db, rule: dict, oriented: bool = False) -> list[dict]:
     window, gap = float(rule["window"]), int(rule.get("gap", 3))
+    table = "cpk" if oriented and rule["filter"] in CLIENT_FILTERS else "packets"
     if rule["kind"] == "burst":
         actor, peer = ("src_ip", "dst_ip") if rule["group"] == "src" else ("dst_ip", "src_ip")
-        bins = _bins(db, FILTERS[rule["filter"]][0], actor, peer, rule["metric"], window)
+        bins = _bins(db, FILTERS[rule["filter"]][0], actor, peer, rule["metric"], window, table)
         hits = [(a, b, v, n, t0, t1, p) for (a, b), (v, n, t0, t1, p) in bins.items() if v >= rule["min"]]
     else:  # sequenza: l'attore manda A, poi (nella stessa finestra o nella successiva) riceve B
-        first = _bins(db, FILTERS[rule["filter"]][0], "src_ip", "dst_ip", "count", window)
+        first = _bins(db, FILTERS[rule["filter"]][0], "src_ip", "dst_ip", "count", window, table)
         second = _bins(db, FILTERS[rule["then"]][0], "dst_ip", "src_ip", "count", window)
         hits = []
         for (a, b), (v, n, t0, t1, p) in first.items():
@@ -207,13 +289,24 @@ def levels_for(rule: dict) -> tuple:
     return tuple(sorted(need))
 
 
-def run(db, loaded: set, job_dir: Path, sig: str = "") -> dict:
-    """db: connessione con la tabella `packets`; loaded: livelli disponibili (in modalità completa tutti)."""
+def run(db, loaded: set, job_dir: Path, sig: str = "", state=None) -> dict:
+    """db: connessione con la tabella `packets`; loaded: livelli disponibili (in modalità completa tutti). state: impostazioni (host in uscita,
+    server esposti) per decidere chi è client e chi server."""
     key = (str(job_dir), sig)
     rules = all_rules(job_dir)
-    stamp = (key, json.dumps([r for r in rules if r.get("custom")], sort_keys=True), tuple(sorted(loaded)))
+    stamp = (key, json.dumps([r for r in rules if r.get("custom")], sort_keys=True), tuple(sorted(loaded)), getattr(state, "version", ""))
     if sig and stamp in _memo:
         return _memo[stamp]
+    if sig:  # già calcolato in una sessione precedente con gli stessi dati e le stesse regole
+        saved = diskcache.load(job_dir, "behaviors", stamp)
+        if saved is not None:
+            _memo.clear()
+            _memo[stamp] = saved
+            return saved
+    oriented = False
+    if {"L3", "L4"} <= set(loaded):
+        import flowdir
+        oriented = flowdir.ensure(db, state, "packets")
     lo, hi = db.execute("SELECT min(ts), max(ts) FROM packets").fetchone()
     patterns, episodes = [], []
     for rule in rules:
@@ -225,7 +318,7 @@ def run(db, loaded: set, job_dir: Path, sig: str = "") -> dict:
             patterns.append({**info, "status": "non_eseguito", "missing": missing, "episodes": 0, "actors": 0})
             continue
         try:
-            eps = _run_rule(db, rule)
+            eps = _run_rule(db, rule, oriented)
         except duckdb.Error as exc:
             patterns.append({**info, "status": "errore", "error": str(exc).splitlines()[0], "episodes": 0, "actors": 0})
             continue
@@ -240,24 +333,101 @@ def run(db, loaded: set, job_dir: Path, sig: str = "") -> dict:
     ran = [p for p in patterns if p["status"] == "eseguito"]
     seqs = find_sequences(episodes, ran) if episodes else {"alphabet": {}, "sequences": [], "strings": {}, "gap": SEQ_GAP}
     out = {"sequences": seqs, "span": {"start": lo, "end": hi} if lo is not None else None, "patterns": patterns, "episodes": episodes,
-           "filters": {k: {"label": v[2], "needs": list(v[1])} for k, v in FILTERS.items()}, "metrics": METRICS, "groups": GROUPS, "kinds": KINDS}
+           "filters": {k: {"label": v[2], "needs": list(v[1])} for k, v in FILTERS.items()}, "metrics": METRICS, "groups": GROUPS, "kinds": KINDS,
+           "oriented": oriented}
     if sig:
         _memo.clear()
         _memo[stamp] = out
+        diskcache.save(job_dir, "behaviors", stamp, out)
     return out
+
+# --------------------------------------------------------------------------- chi è chi: zone, ruoli e livello di attenzione degli episodi
+LEVELS = ("alert", "watch", "outward", "", "expected", "-")  # dal più urgente al meno; «-» = nessuna informazione
+LEVEL_TEXT = {"alert": "da guardare subito", "watch": "da controllare", "outward": "dal tuo perimetro verso l'esterno", "expected": "atteso"}
+
+
+def annotate(res: dict, st) -> dict:
+    """Aggiunge a ogni episodio chi è l'ATTACCANTE (l'attore se la regola guarda chi invia, i mittenti se guarda chi riceve), zone e ruoli secondo il perimetro,
+    e un livello di attenzione:
+    - alert: un IP esterno che attacca/scansiona (soprattutto verso di te: inbound), un IP dell'elenco «IP sospetti», o un host con ruolo (in uscita/server/fidato)
+      che ha a che fare con un IP sospetto;
+    - watch: un tuo host che scansiona la rete interna;
+    - outward: un tuo host che sonda solo bersagli esterni (come per i problemi: dipende da «scansioni in uscita»);
+    - expected: comportamento normale di un host con ruolo dichiarato (proxy che apre molte connessioni, server che risponde).
+    La copia in cache non si tocca."""
+    if st is None or not res.get("episodes"):
+        return res
+    pats = {p["id"]: p for p in res["patterns"]}
+
+    def zone(ip):
+        return "mio" if st.is_mine(ip) else ("esterno" if st.is_external(ip) else "altro")
+    attack_like = lambda p: p.get("kind") != "evento" and p.get("severity") in ("alta", "media")  # noqa: E731
+    suspects = set()
+    for e in res["episodes"]:
+        p = pats.get(e["pattern"], {})
+        if attack_like(p) and p.get("group") != "dst":
+            if zone(e["actor"]) == "esterno" and not st.is_trusted(e["actor"]):
+                suspects.add(e["actor"])
+        elif attack_like(p):
+            suspects |= {x for x in e.get("peers", []) if zone(x) == "esterno" and not st.is_trusted(x)}
+    out, hosts = [], {}
+
+    def note(ip, level):
+        h = hosts.setdefault(ip, {"zone": zone(ip), "role": st.role(ip), "level": "-"})
+        if LEVELS.index(level) < LEVELS.index(h["level"]):
+            h["level"] = level
+
+    for e in res["episodes"]:
+        p = pats.get(e["pattern"], {})
+        victim_side = p.get("group") == "dst" and p.get("kind") != "evento"
+        att = list(e.get("peers", [])) if victim_side else [e["actor"]]
+        vic = [e["actor"]] if victim_side else list(e.get("peers", []))
+        level, why = "", ""
+        if att and attack_like(p):
+            a = att[0]
+            za, ra = zone(a), st.role(a)
+            vz = {zone(v) for v in vic}
+            bad_peer = next((v for v in vic if v in suspects or st.is_watched(v)), None)
+            if ra == "sospetto" or (za == "esterno" and not st.is_trusted(a)):
+                level = "alert" if "mio" in vz or not vz else "watch"
+                why = "IP esterno" + (" verso un tuo host (inbound)" if "mio" in vz else "") + (" nell'elenco «IP sospetti»" if ra == "sospetto" else "")
+            elif ra in ("uscita", "server", "fidato"):
+                if bad_peer:
+                    level, why = "alert", f"{ra if ra != 'uscita' else 'host in uscita'} in contatto con un IP sospetto ({bad_peer})"
+                else:
+                    level, why = "expected", f"{'host in uscita' if ra == 'uscita' else 'server esposto' if ra == 'server' else 'host fidato'}: comportamento atteso"
+            elif za == "mio":
+                if vz <= {"esterno"}:
+                    level = "expected" if st.data.get("scan_out") == "ignore" else "outward"
+                    why = "verso soli bersagli esterni"
+                elif "mio" in vz:
+                    level, why = "watch", "scansione della rete interna"
+        e2 = {**e, "attackers": att if attack_like(p) else [], "victims": vic, "level": level, "why": why}
+        if att and attack_like(p):
+            e2["direction"] = st.direction(att[0], vic[0])[0] if vic else ""
+            note(att[0], level or "")
+        for ip in vic + [e["actor"]]:
+            note(ip, "-")
+        out.append(e2)
+    return {**res, "episodes": out, "hosts": hosts, "level_text": LEVEL_TEXT}
+
 
 # --------------------------------------------------------------------------- sequenze: successioni di comportamenti che si ripetono
 # Ogni comportamento (regola) ha una lettera. Per ogni host gli episodi, in ordine di tempo, formano una «frase» (es. S → P → W);
 # le frasi di 2-5 passi che compaiono più volte (sullo stesso host o su host diversi) sono le sequenze, con un codice stabile Q-xxx.
 CODES = {"syn_burst": "S", "syn_rst": "Y", "port_scan": "P", "host_sweep_tcp": "H", "ping_sweep": "G", "icmp_flood": "F", "smurf": "M", "syn_target": "T", "rst_storm": "R",
-         "flag_anomali": "X", "udp_flood": "U", "icmp_unreach": "N", "dns_burst": "D", "volume": "V", "arp_scan": "A", "arp_reply_burst": "B", "new_host": "K", "rare_port": "Q"}
+         "flag_anomali": "X", "scan_null": "O", "scan_fin": "I", "scan_xmas": "Z", "scan_maimon": "W", "scan_ack": "C", "scan_udp": "E", "udp_flood": "U", "icmp_unreach": "N", "dns_burst": "D", "volume": "V", "arp_scan": "A", "arp_reply_burst": "B", "new_host": "K", "rare_port": "Q",
+         "scan_synfin": "a", "scan_synrst": "b", "scan_allflags": "c", "scan_pshurg": "d", "scan_slow": "e", "sweep_smb": "f", "sweep_rdp": "g", "sweep_ssh": "h", "sweep_db": "i",
+         "udp_sweep": "j", "udp_target": "k", "udp_snmp_sweep": "l", "udp_sip_sweep": "m", "udp_netbios_sweep": "n", "udp_services_probe": "o", "udp_amp": "p", "udp_backdoor": "q",
+         "udp_tunnel": "r", "udp_stream_high": "s"}
 SEQ_GAP = 900.0      # pausa massima (s) fra due passi della stessa sequenza
 SEQ_MIN, SEQ_MAX = 2, 5
 MAX_SEQUENCES = 12
 
 
 def _codes(patterns: list[dict]) -> dict:
-    out, free = {}, iter("abcdefghijklmnopqrstuvwxyz")
+    used = set(CODES.values())
+    out, free = {}, iter([c for c in "abcdefghijklmnopqrstuvwxyz0123456789" if c not in used])
     for p in patterns:
         out[p["id"]] = CODES.get(p["id"]) or next(free, "?")
     return out

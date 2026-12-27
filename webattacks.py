@@ -115,7 +115,8 @@ def scan(payload: bytes, dst_port=None) -> list[tuple[str, str]]:
 
 
 def tsv_line(frame, ts, src, dst, port, ident, sample) -> str:
-    return f"{frame}\t{ts:.9f}\t{src}\t{dst}\t{port if port is not None else ''}\t{ident}\t{sample.replace(chr(9), ' ')}\n"
+    sample = re.sub(r"[^\x20-\x7e]", ".", str(sample))  # il campione viene dal payload: byte binari o non-UTF-8 non devono finire nel TSV
+    return f"{frame}\t{ts:.9f}\t{src}\t{dst}\t{port if port is not None else ''}\t{ident}\t{sample}\n"
 
 
 COLUMNS = {"frame": "BIGINT", "ts": "DOUBLE", "src_ip": "VARCHAR", "dst_ip": "VARCHAR", "dst_port": "INTEGER",

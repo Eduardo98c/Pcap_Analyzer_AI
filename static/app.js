@@ -14,9 +14,9 @@ const api = async (url, opts) => {
   return body;
 };
 const SEV = ["critica", "alta", "media", "bassa"];
-const MENU = [["Analisi", ["Riepilogo", "Problemi", "Fascicolo", "Pattern"]],
+const MENU = [["Analisi", ["Riepilogo", "Problemi", "Caso", "Comportamento", "Analisi livelli"]],
   ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "File", "Log Zeek", "Pacchetti"]],
-  ["Strumenti", ["Assistente IA", "Report", "Perimetro"]]];
+  ["Strumenti", ["Assistente IA", "Report", "Threat intelligence", "Perimetro"]]];
 const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
                findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""};
@@ -103,7 +103,7 @@ async function sendChat(text, focus = "") {
   try {
     const r = await post(`/api/jobs/${id}/chat`, {model: engine === "locale" ? savedModelName() : "", focus, engine,
       messages: history.filter(m => m.role === "user" || m.role === "assistant").map(m => ({role: m.role, content: m.content}))});
-    history.push({role: "assistant", content: r.answer, queries: r.queries});
+    history.push({role: "assistant", content: r.answer, queries: r.queries, timings: r.timings});
   } catch (e) { history.pop(); alert(e.message); }
   saveChat(id, engine);
   state.busy = null;
@@ -124,7 +124,8 @@ async function refreshList() {
     el("button", {textContent: j.name, title: j.name, className: state.job?.id === j.id ? "active" : "", onclick: () => openJob(j.id)}),
     el("button", {textContent: "✕", title: "Elimina analisi", disabled: j.status === "in corso", onclick: async () => {
       if (!confirm("Eliminare l'analisi e il PCAP copiato?")) return;
-      await api(`/api/jobs/${j.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}});
+      try { await api(`/api/jobs/${j.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}); }
+      catch (e) { alert("Eliminazione non riuscita: " + (e.message || e)); refreshList(); return; }
       if (state.job?.id === j.id) location.reload(); else refreshList();
     }}))));
 }
@@ -150,9 +151,12 @@ async function poll(id) {
     chip("Zeek", job.zeek, secs(job.zeek_s) + ((job.zeek_info || {}).parts > 1 ? ` · ${job.zeek_info.parts} parti` : "")+ ((job.zeek_info || {}).fallback ? " · parallelo non riuscito, usato Zeek singolo" : "")),
     chip("Pacchetti", job.index, job.index === "in corso" ? ` ${job.progress || 0}%` : secs(job.index_s)),
     ...(job.warnings || []).map(w => el("div", {className: "warn", textContent: w})),
-    el("button", {className: "btn mini", type: "button", disabled: job.status === "in corso", textContent: job.mode === "livelli" ? "Passa a «completa»" : "Passa a «a livelli»",
-      title: "Cambia modalità di QUESTO file (il pcap resta, i dati calcolati si rifanno)", onclick: () => switchMode(job)}));
-  if ($("#mode") && job.status !== undefined) $("#mode").value = job.mode === "livelli" ? "livelli" : "completa";  // il selettore mostra la modalità del file aperto
+    ...(job.status === "in corso" || job.zeek === "in corso" ? [el("button", {className: "btn mini", type: "button", textContent: "Annulla", title: "Ferma l'analisi in corso",
+      onclick: () => post(`/api/jobs/${job.id}/cancel`).catch(e => alert(e.message))})] : []),
+    job.mode === "livelli"
+      ? ""
+      : el("button", {className: "btn mini", type: "button", disabled: job.status === "in corso", textContent: "Passa a «a livelli»",
+        title: "Questo file usa la vecchia modalità completa: convertilo (il pcap resta, i dati calcolati si rifanno)", onclick: () => switchMode(job)}));
   const ready = `${job.zeek}|${job.index}|${job.layers_rev || ""}`;
   if (ready !== state.seen) { state.seen = ready; state.findings = null; draw(); }
   if (job.status === "in corso") state.timer = setTimeout(() => poll(id).catch(showError), 1500);
@@ -172,17 +176,6 @@ async function switchMode(job, confirmed = false) {
   } catch (e) { alert(e.message); }
 }
 
-// cambiando il selettore con un file aperto, si propone di convertire anche quel file (altrimenti vale solo per i prossimi)
-document.addEventListener("DOMContentLoaded", () => {
-  const sel = $("#mode");
-  if (!sel) return;
-  sel.addEventListener("change", () => {
-    const job = state.job;
-    if (!job?.id || !job.name || job.status === "in corso" || (job.mode || "completa") === sel.value) return;
-    if (confirm(`Vuoi passare anche «${job.name}» alla modalità ${sel.value === "livelli" ? "a livelli (vuota, carichi tu i livelli)" : "completa (analisi automatica)"}?\n\nOK = converti questo file (indice, Zeek e livelli calcolati si rifanno, il pcap resta).\nAnnulla = la scelta vale solo per i prossimi file.`)) switchMode(job, true);
-  });
-});
-
 const showError = e => $("#view").replaceChildren(el("p", {className: "warn", textContent: e.message}));
 
 function menu() {
@@ -190,7 +183,7 @@ function menu() {
   const wifi = state.job?.index_info?.wifi_frames;
   // a livelli: la mappa dei MAC e la mappa di rete stanno in Grafici (L2 e L3)
   const groups = state.job?.mode === "livelli"
-    ? [["Modalità a livelli", ["Livelli", "Grafici", "Pattern"]], ...MENU.map(([g, tabs]) => [g, tabs.filter(t => !["Livello 2", "Rete", "Pattern"].includes(t))])] : MENU;
+    ? [["Modalità a livelli", ["Livelli", "Grafici"]], ...MENU.map(([g, tabs]) => [g, tabs.filter(t => !["Livello 2", "Rete", "Pattern"].includes(t))])] : MENU;
   $("#menu").replaceChildren(...groups.flatMap(([group, tabs]) => [el("h4", {textContent: group}),
     ...tabs.filter(t => t !== "Wi-Fi" || wifi).map(t => el("button", {className: t === state.tab ? "active" : "",
       onclick: () => { if (t === "Problemi") { state.only = ""; state.range = null; } go(t); }},
@@ -199,9 +192,10 @@ function menu() {
 
 // ---------- Cronologia di navigazione: «Indietro» (pulsante, Alt+←, tasto indietro del mouse o del browser) ----------
 const nav = {stack: [], cur: null, job: null, restoring: false};
-const NAV_KEYS = ["tab", "log", "pk", "filter", "status", "caseIp", "host", "net", "only", "range"];
+const NAV_KEYS = ["hub", "tab", "log", "pk", "filter", "status", "caseIp", "host", "net", "only", "range"];
 function navSig() {
   const t = state.tab, base = [t, state.caseIp, state.only, state.range];
+  if (t === "Caso" || t === "Comportamento") base.push(state.hub.caseView, state.hub.behView);
   if (t === "Problemi") base.push(state.filter, state.status);
   if (t === "Log Zeek") { const l = state.log; base.push(l.table, l.q, l.start, l.end, l.dir); }
   if (t === "Pacchetti") { const {page, ...rest} = state.pk; base.push(rest); }
@@ -244,6 +238,7 @@ window.addEventListener("keydown", ev => {
 
 async function draw() {
   const ticket = ++state.render;
+  state.tab = hubResolve(state.tab);  // vecchi nomi (Fascicolo, Mappa d'attacco, Anomalie, Evoluzione, Pattern) → Caso / Comportamento
   await refreshEngine();
   document.body.classList.toggle("ai-compact", state.tab === "Assistente IA");  // intestazione ridotta: più spazio alla chat
   if (state.job) navTrack();
@@ -255,16 +250,16 @@ async function draw() {
     } catch (e) { if (ticket === state.render) showError(e); return; }
   }
   const layered = state.job.mode === "livelli";
-  const need = state.tab === "Perimetro" ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi", "Pattern"].includes(state.tab) ? (layered ? "pronto" : state.job.index) : layered ? "pronto" : state.job.zeek;
+  const need = ["Perimetro", "Threat intelligence", "Analisi livelli"].includes(state.tab) ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi", "Pattern", "Comportamento"].includes(state.tab) ? (layered ? "pronto" : state.job.index) : layered ? "pronto" : state.job.zeek;
   if (need !== "pronto") return $("#view").replaceChildren(el("p", {textContent: need === "errore" ? "Questa fase è fallita: vedi gli avvisi." : "Analisi in corso: la sezione compare appena pronta."}));
   try {
-    if (!state.findings && state.tab !== "Perimetro") {
+    if (!state.findings && !["Perimetro", "Threat intelligence", "Analisi livelli"].includes(state.tab)) {
       const id = state.job.id, found = await api(`/api/jobs/${id}/findings`);
       if (state.job.id !== id) return;
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Fascicolo": caseView, "Pattern": bhPage, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Caso": hubCase, "Comportamento": hubBehavior, "Fascicolo": caseView, "Pattern": bhPage, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter, "Threat intelligence": tiPage, "Analisi livelli": lrPage};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
@@ -327,10 +322,16 @@ function problemCard(f) {
     el("summary", {}, el("span", {className: "sev", textContent: f.severity}), el("b", {textContent: f.title}),
       ...(st ? [el("span", {className: `tag t-${st}`, textContent: TRIAGE[st]})] : f.triage ? [el("span", {className: "tag", textContent: "Nota"})] : []),
       ...(trusted ? [el("span", {className: "tag t-falso_positivo", textContent: "Host fidato"})] : []),
+      ...(f.direction ? [el("span", {className: "tag", textContent: f.direction, title: "Direzione secondo il perimetro: inbound = da fuori verso di te, outbound = da te verso fuori"})]
+        : f.src_zone ? [el("span", {className: "tag", textContent: `origine ${f.src_zone}`, title: "L'IP di origine è dentro (mio) o fuori (esterno) dal perimetro attuale"})] : []),
+      ...[[f.src, f.src_role, "origine"], [f.dst, f.dst_role, "destinazione"]].filter(([ip, role]) => ip && role).map(([ip, role, side]) =>
+        el("span", {className: "tag", textContent: `${side}: ${{uscita: "host in uscita", server: "server esposto", fidato: "host fidato", sospetto: "IP sospetto"}[role] || role}`,
+          title: `${ip} ha questo ruolo nella scheda Perimetro`})),
       ...(f.manual ? [el("span", {className: "tag", textContent: f.origin === "ia" ? "Manuale (bozza IA)" : "Manuale"})] : []),
       el("span", {className: "who", textContent: [f.src, f.dst].filter(Boolean).join(" → ")})),
     el("p", {textContent: f.meaning}),
     el("p", {}, el("b", {textContent: "Cosa fare: "}), f.action),
+    ...(f.intel || []).map(n => el("p", {className: n.bad ? "warn" : "note", textContent: `Reputazione di ${n.ip}: ${n.source}: ${n.text}`})),
     ...(f.triage && f.triage.note ? [el("p", {className: "note", textContent: "Nota: " + f.triage.note})] : []),
     el("small", {textContent: `${f.id} · ${f.category} · dal ${when(f.first)} al ${when(f.last)} UTC`}),
     el("div", {className: "toolbar"},
@@ -343,6 +344,16 @@ function problemCard(f) {
         askAssistant(`Analizza il problema ${f.id}: ${f.title}. Cosa è successo, quanto è plausibile un falso positivo e cosa verificare?`, f.id);
       }),
       ...[hostBtn(f.src), f.dst !== f.src ? hostBtn(f.dst) : null].filter(Boolean),
+      ...(f.src && !trusted && !f.manual && /^[0-9a-fA-F:.]+$/.test(f.src) ? [btn("Autorizza questo IP", async () => {
+        if (!confirm(`${f.src} verrà aggiunto agli host fidati (scanner o strumenti autorizzati): i suoi problemi saranno messi da parte, non cancellati.`)) return;
+        try {
+          const cfg = await api("/api/settings");
+          if (!(cfg.trusted || []).some(e => e.net === f.src || e.net === f.src + "/32" || e.net === f.src + "/128"))
+            cfg.trusted = [...(cfg.trusted || []), {net: f.src, note: `autorizzato da ${f.id}`}];
+          await api("/api/settings", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"}, body: JSON.stringify(cfg)});
+          state.findings = await api(`/api/jobs/${state.job.id}/findings`); draw();
+        } catch (e) { alert(e.message); }
+      })] : []),
       ...(f.manual ? [btn("Elimina problema manuale", async () => {
         if (!confirm(`Eliminare ${f.id}?`)) return;
         await api(`/api/jobs/${state.job.id}/problems/${f.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}});
@@ -357,10 +368,29 @@ const SEVCOL = {critica: "#b3002d", alta: "#d9480f", media: "#a87b00", bassa: "#
 const human = n => { n = Number(n || 0); let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${["B", "KB", "MB", "GB", "TB"][i]}`; };
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+// Stati di conn.log di Zeek: nome breve, cosa è successo e se di solito è normale
+const CONN_STATE_INFO = {
+  S0: ["Nessuna risposta", "SYN inviato, nessuna risposta: porta filtrata o host spento. Tanti = scansione."],
+  S1: ["Aperta, mai chiusa", "Connessione stabilita ma non vista chiudersi (cattura interrotta o traffico lungo)."],
+  SF: ["Normale", "Connessione completa: apertura e chiusura regolari."],
+  REJ: ["Rifiutata", "Il server ha risposto con RST al SYN: porta chiusa. Tanti = scansione di porte."],
+  S2: ["Chiusa dal client (parziale)", "Aperta e poi chiusa solo dal client; il server non ha confermato."],
+  S3: ["Chiusa dal server (parziale)", "Aperta e poi chiusa solo dal server; il client non ha confermato."],
+  RSTO: ["Interrotta dal client", "Il client ha chiuso di colpo con RST (dopo aver stabilito la connessione)."],
+  RSTR: ["Interrotta dal server", "Il server ha chiuso di colpo con RST."],
+  RSTOS0: ["Client: SYN poi RST", "Il client ha mandato SYN e poi RST senza risposta: tipico di scansioni."],
+  RSTRH: ["Server: SYN-ACK poi RST", "Solo risposta del server vista, poi RST: scansione o traffico asimmetrico."],
+  SH: ["Client: SYN poi FIN", "Visto solo SYN seguito da FIN, senza risposta: scansione «half-open»."],
+  SHR: ["Server: SYN-ACK poi FIN", "Il server ha risposto e chiuso, senza che si veda il client: traffico asimmetrico."],
+  OTH: ["Altro / a metà", "Nessun SYN visto: la cattura è partita a connessione già in corso."],
+};
+const connStateItem = r => { const k = String(r.value), i = CONN_STATE_INFO[k]; return {label: k, value: r.n, hint: i ? i[0] : "", title: i ? `${k} · ${i[0]}\n${i[1]}` : k}; };
+
 function hbars(items, fmt = num) {
   const max = Math.max(...items.map(i => i.value), 1);
   return items.map(i => {
-    const row = el("div", {className: "bar"}, el("span", {textContent: i.label}), el("span", {textContent: fmt(i.value)}));
+    const row = el("div", {className: "bar"}, el("span", {}, i.label, ...(i.hint ? [el("small", {className: "barhint", textContent: i.hint})] : [])), el("span", {textContent: fmt(i.value)}));
+    if (i.title) row.title = i.title;
     row.style.background = `linear-gradient(90deg,#2563eb22 ${100 * i.value / max}%,transparent 0)`;
     return row;
   });
@@ -627,6 +657,7 @@ function timelinePanel(items) {
 async function summary() {
   const id = state.job.id, f = state.findings;
   const [o, c] = await Promise.all([api(`/api/jobs/${id}/overview`), api(`/api/jobs/${id}/charts`)]);
+  const zeek = state.job.zeek === "pronto" && o.unit !== "pacchetti", unit = o.unit || "connessioni";  // senza Zeek: stesso riepilogo, calcolato dai pacchetti
   const kpis = el("div", {className: "kpis"}, ...SEV.map(s => el("button", {className: `kpi ${s}`,
     onclick: () => { state.filter = s; go("Problemi"); }}, el("b", {textContent: f.counts[s]}), `Gravità ${s}`)));
   const list = key => el("div", {className: "card"}, el("h3", {textContent: {sources: "Sorgenti più attive", destinations: "Destinazioni", ports: "Porte di destinazione"}[key]}),
@@ -635,7 +666,9 @@ async function summary() {
   const out = [kpis, el("h2", {textContent: "Da guardare per primi"}),
     ...(live.length ? live.slice(0, 5).map(problemCard) : [el("p", {textContent: "Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."})])];
   if (live.length > 5) out.push(btn(`Tutti i ${live.length} problemi`, () => { state.filter = ""; go("Problemi"); }));
+  if (!zeek && TL.job !== state.job.id) { TL.job = state.job.id; Object.assign(TL, {start: null, end: null, metric: "packets", split: "none", host: "", hidden: new Set()}); }
   if (o.timeline || state.job.index === "pronto") out.push(el("h2", {textContent: "Traffico nel tempo"}), timelinePanel(f.items));
+  if (!zeek) out.push(el("p", {className: "note", textContent: "Riepilogo calcolato dai pacchetti caricati (conteggi in pacchetti, non in connessioni). Applicando Zeek compaiono anche connessioni, durate, stati, servizi riconosciuti e log."}));
   const cards = [];
   if (c.hosts.length) {
     const max = Math.max(...c.hosts.map(h => Number(h.sent) + Number(h.received)), 1);
@@ -645,26 +678,30 @@ async function summary() {
         const a = el("i", {title: `inviati ${human(sent)}`}), b = el("i", {title: `ricevuti ${human(recv)}`});
         a.style.cssText = `width:${100 * sent / max}%;background:#2563eb`;
         b.style.cssText = `width:${100 * recv / max}%;background:#ea580c`;
-        return el("div", {className: "hostbar"}, el("div", {}, el("span", {textContent: h.host}), el("span", {textContent: human(sent + recv)})), el("div", {className: "track"}, a, b));
+        return el("div", {className: "hostbar"}, el("div", {}, el("span", {textContent: h.host + (h.zone ? ` · ${h.zone}` : "") + (h.role ? ` · ${h.role}` : ""), title: "mio / esterno secondo il perimetro attuale"}), el("span", {textContent: human(sent + recv)})), el("div", {className: "track"}, a, b));
       }), el("small", {textContent: "blu = inviati dall'host, arancione = ricevuti"})));
   }
   const unk = r => r.label === "(non riconosciuto)";
   const hide = !!state.hideUnknown, svc = c.services.filter(r => !(hide && unk(r)));
   const toggle = () => el("label", {className: "inline"}, el("input", {type: "checkbox", checked: hide, onchange: ev => { state.hideUnknown = ev.target.checked; draw(); }}), " nascondi «non riconosciuto»");
-  if (c.services.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Servizi (connessioni)"}), donut(svc.map(r => ({label: r.label, value: r.conns}))), toggle()));
+  if (c.services.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: `Servizi (${unit}${zeek ? "" : ", dalla porta"})`}), donut(svc.map(r => ({label: r.label, value: r.conns}))), toggle()));
   if (c.services.length && c.bytes) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Servizi (byte)"}),
     donut(svc.map(r => ({label: r.label, value: Number(r.bytes)})).filter(r => r.value > 0).sort((x, y) => y.value - x.value), human), toggle()));
+  const dirs = (c.directions?.items || []).filter(r => r.conns > 0);
+  if (dirs.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: `Direzione del traffico (${c.directions.unit})`}), donut(dirs.map(r => ({label: r.label, value: r.conns}))),
+    ...(dirs.some(r => r.bytes > 0) ? [el("small", {textContent: "Byte: " + dirs.map(r => `${r.label} ${human(r.bytes)}`).join(" · ")})] : []),
+    el("small", {textContent: c.directions.custom ? "Secondo il perimetro che hai impostato (scheda Perimetro)." : "Perimetro non impostato: «mio» = reti private standard. Impostalo nella scheda Perimetro."})));
   if (c.protocols.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Protocolli di trasporto"}), donut(c.protocols.map(r => ({label: r.label, value: r.conns})))));
   if (c.durations.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Durata delle connessioni"}), columns(c.durations)));
   if (c.sizes.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Byte per connessione"}), columns(c.sizes)));
-  if (o.states) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Stati delle connessioni"}), ...hbars(o.states.map(r => ({label: String(r.value), value: r.n})))));
-  out.push(el("h2", {textContent: "Traffico non riconosciuto"}), unknownCard());
+  if (o.states) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Stati delle connessioni"}), ...hbars(o.states.map(connStateItem))));
+  if (zeek) out.push(el("h2", {textContent: "Traffico non riconosciuto"}), unknownCard());
   if (c.industrial?.length) out.push(el("h2", {textContent: "Protocolli industriali"}), industrialCard(c.industrial, o.tables));
   out.push(el("h2", {textContent: "Statistiche"}), el("div", {className: "cards"}, ...cards, list("sources"), list("destinations"), list("ports"),
-    el("div", {className: "card"}, el("h3", {textContent: "Log disponibili"}), ...o.tables.map(t => {
+    ...(o.tables.length ? [el("div", {className: "card"}, el("h3", {textContent: "Log disponibili"}), ...o.tables.map(t => {
       const n = (state.job.zeek_tables || {})[t];
       return el("button", {className: "btn", textContent: `${t.slice(5)} · ${num(n)}`, onclick: () => { state.tab = "Log Zeek"; state.log = freshLog(t); draw(); }});
-    }))));
+    }))] : [])));
   return out;
 }
 
@@ -711,18 +748,28 @@ function graphView(nodes, edges, o) {
   layout(nodes, edges, W, H);
   const maxSize = Math.max(...nodes.map(o.size), 1), maxWeight = Math.max(...edges.map(o.weight), 1);
   const byId = new Map(nodes.map(v => [v.id, v]));
+  const rOf = v => 5 + 9 * Math.sqrt(o.size(v) / maxSize);
+  // Dopo la disposizione a molle i cerchi vicini possono sovrapporsi: li si allontana finché non si toccano più (nodi molto vicini restano comunque leggibili).
+  for (let it = 0; it < 60; it++) { let moved = false;
+    for (let i = 0; i < nodes.length; i++) for (let k = i + 1; k < nodes.length; k++) {
+      const a = nodes[i], b = nodes[k]; let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+      const min = rOf(a) + rOf(b) + 5; if (d >= min) continue;
+      if (d < 0.01) { dx = Math.cos(i + k); dy = Math.sin(i + k); d = 1; }
+      const p = (min - d) / 2 / d; a.x -= dx * p; a.y -= dy * p; b.x += dx * p; b.y += dy * p; moved = true; }
+    if (!moved) break; }
   const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, class: "graph", role: "img"});
   const lines = edges.map(e => {
     const a = byId.get(e.source), b = byId.get(e.target);
     return sv("line", {x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: "#94a3b8", "stroke-opacity": "0.55",
       "stroke-width": (0.6 + 3.2 * Math.log1p(o.weight(e)) / Math.log1p(maxWeight)).toFixed(2), style: o.edgePanel ? "cursor:pointer" : ""}, sv("title", {}, o.edgeTitle(e)));
   });
-  const panel = el("div", {className: "card"}, el("p", {textContent: "Clicca un nodo per i dettagli. Rotella per ingrandire, trascina per spostare."}));
+  const panel = el("div", {className: "card"}, el("p", {textContent: "Clicca un nodo per i dettagli; trascina un nodo per spostarlo; trascina lo sfondo per muovere la vista; rotella per ingrandire."}));
   const top = new Set([...nodes].sort((a, b) => o.size(b) - o.size(a)).slice(0, 12).map(v => v.id));
   let selected = null;
   const circles = nodes.map(v => {
-    const c = sv("circle", {cx: v.x, cy: v.y, r: (5 + 9 * Math.sqrt(o.size(v) / maxSize)).toFixed(1), style: `fill:${o.color(v)};stroke:#fff;stroke-width:1.5`}, sv("title", {}, o.nodeTitle(v)));
+    const c = sv("circle", {cx: v.x, cy: v.y, r: rOf(v).toFixed(1), style: `fill:${o.color(v)};stroke:#fff;stroke-width:1.5;cursor:grab`}, sv("title", {}, o.nodeTitle(v)));
     c.addEventListener("click", () => {
+      if (v.dragged) { v.dragged = false; return; }
       selected?.setAttribute("style", selected.dataset.base);
       selected = c;
       c.dataset.base = c.getAttribute("style");
@@ -735,6 +782,18 @@ function graphView(nodes, edges, o) {
   if (o.edgePanel) lines.forEach((ln, i) => ln.addEventListener("click", () => panel.replaceChildren(...o.edgePanel(edges[i]))));
   const labels = nodes.filter(v => top.has(v.id) || o.always(v)).map(v => sv("text", {x: v.x + 9, y: v.y - 8}, o.label(v)));
   svg.append(...lines, ...circles, ...labels);
+  // Trascinamento dei singoli nodi: si muovono cerchio, etichetta e linee collegate.
+  const labelOf = new Map(nodes.filter(v => top.has(v.id) || o.always(v)).map((v, i) => [v.id, labels[i]]));
+  const ends = new Map(); edges.forEach((e, i) => { for (const [id, k] of [[e.source, "1"], [e.target, "2"]]) (ends.get(id) || ends.set(id, []).get(id)).push([lines[i], k]); });
+  const place = (v, i) => { circles[i].setAttribute("cx", v.x); circles[i].setAttribute("cy", v.y); const t = labelOf.get(v.id); if (t) { t.setAttribute("x", v.x + 9); t.setAttribute("y", v.y - 8); }
+    for (const [ln, k] of ends.get(v.id) || []) { ln.setAttribute("x" + k, v.x); ln.setAttribute("y" + k, v.y); } };
+  nodes.forEach((v, i) => circles[i].addEventListener("pointerdown", e => {
+    e.stopPropagation(); circles[i].setPointerCapture(e.pointerId); let last = {x: e.clientX, y: e.clientY}, total = 0; v.dragged = false;
+    const move = ev => { const r = svg.getBoundingClientRect(), dx = (ev.clientX - last.x) / r.width * vb.w, dy = (ev.clientY - last.y) / r.height * vb.h; total += Math.abs(ev.clientX - last.x) + Math.abs(ev.clientY - last.y);
+      last = {x: ev.clientX, y: ev.clientY}; if (total < 4) return; v.dragged = true; v.x += dx; v.y += dy; place(v, i); };
+    const up = () => { circles[i].removeEventListener("pointermove", move); circles[i].removeEventListener("pointerup", up); circles[i].removeEventListener("pointercancel", up); };
+    circles[i].addEventListener("pointermove", move); circles[i].addEventListener("pointerup", up); circles[i].addEventListener("pointercancel", up);
+  }));
   // Vista iniziale adattata ai nodi, con lo stesso rapporto d'aspetto dell'area.
   const xs = nodes.map(v => v.x), ys = nodes.map(v => v.y);
   let bw = Math.max(Math.max(...xs) - Math.min(...xs) + 120, 240), bh = Math.max(Math.max(...ys) - Math.min(...ys) + 120, 160);
@@ -1025,7 +1084,14 @@ async function reports() {
       el("p", {textContent: "Panoramica, incidenti ricostruiti (cronologia unica di log, pacchetti e payload), collegamenti, problemi ed evidenze. Non usa l'IA."}), link("Scarica PDF", `/api/jobs/${id}/report`)),
     el("div", {className: "card"}, el("h3", {textContent: "Report con IA"}),
       el("p", {textContent: "Aggiunge la ricostruzione di ogni incidente, l'approfondimento dei problemi principali e la sintesi del modello locale."}),
-      analysis.status === "pronto" ? link("Scarica PDF", `/api/jobs/${id}/report?with_ai=true`) : btn("Prima esegui l'analisi IA", () => go("Assistente IA"))))];
+      analysis.status === "pronto" ? link("Scarica PDF", `/api/jobs/${id}/report?with_ai=true`) : btn("Prima esegui l'analisi IA", () => go("Assistente IA"))),
+    el("div", {className: "card"}, el("h3", {textContent: "Analisi per livello e IA a livelli"}),
+      el("p", {textContent: "Analisi approfondita di un livello alla volta (2, 3, 4, 7, Zeek), anche senza averlo caricato, e report IA a livelli con correlazione. Si scarica in PDF o Markdown."}),
+      btn("Apri «Analisi livelli»", () => go("Analisi livelli"), "primary")),
+    el("div", {className: "card"}, el("h3", {textContent: "Traccia dell'IA"}),
+      el("p", {textContent: "File Markdown con tutto ciò che l'IA ha ricevuto, cercato e risposto (chat e analisi), con i tempi di ogni chiamata e una diagnosi automatica. Serve a rivedere perché una risposta è lenta o povera."}),
+      el("a", {className: "btn", textContent: "Scarica ultima esecuzione", href: `/api/jobs/${id}/ai-trace?run=ultima`}),
+      el("a", {className: "btn", textContent: "Scarica le ultime 12", href: `/api/jobs/${id}/ai-trace?run=tutte`})))];
 }
 
 function pager(s, data) {
@@ -1061,7 +1127,8 @@ async function hostView() {
   const d = await api(`/api/jobs/${state.job.id}/host/${encodeURIComponent(h.ip)}?${q}`);
   const c = d.summary.connections, p = d.summary.packets;
   const facts = [];
-  if (c) facts.push(`${num(c.outgoing)} connessioni in uscita, ${num(c.incoming)} in entrata, ${num(c.peers)} host diversi`,
+  const cu = c?.unit === "pacchetti" ? "pacchetti" : "connessioni";  // senza Zeek i conteggi sono in pacchetti
+  if (c) facts.push(`${num(c.outgoing)} ${cu} in uscita, ${num(c.incoming)} in entrata, ${num(c.peers)} host diversi`,
     ...(c.bytes_sent != null ? [`byte IP: ${human(c.bytes_sent)} inviati, ${human(c.bytes_received)} ricevuti`] : []),
     ...(c.ports_used.length ? [`porte contattate: ${c.ports_used.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", ")}`] : []),
     ...(c.ports_served.length ? [`porte offerte: ${c.ports_served.map(x => `${x.port}/${x.proto} (${num(x.n)})`).join(", ")}`] : []));
@@ -1075,6 +1142,7 @@ async function hostView() {
       ...(state.job.index === "pronto" ? [btn("Pacchetti", () => { state.pk = {page: 0, ip: d.ip}; go("Pacchetti"); })] : []),
       btn("Rete", () => { state.net.host = d.ip; go("Rete"); }),
       btn("Dossier", () => openDossier(d.ip), "primary"),
+      btn("Threat intel", ev => { const r = ev.target.getBoundingClientRect(); tiOpen(d.ip, r.left, r.bottom + 6); }),
       btn(aiText("Chiedi all'IA"), () => {
         askAssistant(`Analizza l'host ${d.ip}: cosa ha fatto, è coerente con un comportamento normale e cosa verificare? Usa i log e i pacchetti.`);
       })));
@@ -1112,36 +1180,111 @@ const linesOf = text => text.split("\n").map(l => l.trim()).filter(l => l && !l.
   const i = l.search(/\s/);
   return i < 0 ? {net: l, name: ""} : {net: l.slice(0, i), name: l.slice(i).trim()};
 });
-const toText = entries => entries.map(e => `${e.net}${(e.name || e.note) ? "  " + (e.name || e.note) : ""}`).join("\n");
+const plainNet = net => net.replace(/\/(32|128)$/, "");  // un IP singolo si mostra come IP: «/32» a vista fa credere che le reti siano state cambiate
+const toText = entries => entries.map(e => `${plainNet(e.net)}${(e.name || e.note) ? "  " + (e.name || e.note) : ""}`).join("\n");
 // Server esposti: «IP o rete  [porte]  nome»; le porte sono facoltative («80,443» o «8000-8100»), senza porte vale per tutte.
 const PORTS_RE = /^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$/;
 const exposedOf = text => linesOf(text).map(e => {
   const [first, ...rest] = e.name.split(/\s+/);
   return PORTS_RE.test(first || "") ? {net: e.net, ports: first, note: rest.join(" ")} : {net: e.net, ports: "", note: e.name};
 });
-const exposedText = entries => entries.map(e => [e.net, e.ports, e.note].filter(Boolean).join("  ")).join("\n");
+const exposedText = entries => entries.map(e => [plainNet(e.net), e.ports, e.note].filter(Boolean).join("  ")).join("\n");
+
+// Indicatori di compromissione: feed locali (nessuna quota), liste proprie, e verifica a richiesta su AbuseIPDB/VirusTotal (chiavi, quote, cache: vedi intel.py)
+// Pagina «Threat intelligence» (prima era il punto 6 della scheda Perimetro): feed, liste proprie, chiavi e verifica degli IP.
+async function tiPage() {
+  const tabs = hubTabs([["trovati", "Indicatori nel pcap"], ["feed", "Feed e aggiornamenti"]], tiState.tab, v => { tiState.tab = v; draw(); });
+  return [el("h2", {textContent: "Threat intelligence"}), tabs,
+    ...(tiState.tab === "feed"
+      ? [el("p", {className: "note", textContent: "Qui gestisci le fonti di indicatori. I feed valgono per tutte le analisi; dopo un aggiornamento i problemi e l'elenco «Indicatori nel pcap» si ricalcolano da soli."}), await intelCard()]
+      : [el("p", {className: "note", textContent: "Gli IP di questa cattura che compaiono nei feed, dal più critico. La criticità tiene conto della fonte (un C2 noto pesa più di una lista di attaccanti), del traffico reale con i tuoi host (comunicazione avvenuta o solo tentativo), delle reputazioni già verificate e dei problemi collegati."}),
+        ...(await tiFoundView())])];
+}
+
+async function intelCard() {
+  const card = el("div", {className: "card perim"}), msg = el("p", {className: "note", textContent: ""});
+  const say = (t, bad = false) => { msg.textContent = t; msg.className = bad ? "warn" : "note"; };
+  const hdr = {"x-pcap-analyzer": "1", "content-type": "application/json"}, post = (u, b) => api(u, {method: "POST", headers: hdr, body: JSON.stringify(b)});
+  const day = t => t ? new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "mai";
+  const build = async () => {
+    const d = await api("/api/intel" + (state.job ? `?job_id=${state.job.id}` : ""));
+    const feeds = el("div", {}, ...d.feeds.map(f => el("div", {className: "row2"}, el("b", {textContent: f.name}),
+      el("small", {textContent: ` ${num(f.count)} indicatori · aggiornato ${day(f.updated)}`}),
+      ...(f.error ? [el("small", {className: "warn", textContent: ` · ultimo scarico non riuscito: ${f.error}` + (f.needs_key && !d.abusech ? " (abuse.ch può richiedere una chiave gratuita: vedi sotto)" : "")})] : []),
+      ...(f.custom ? [] : [btn("Aggiorna", async () => { say("Scarico…"); try { const r = await post("/api/intel/update", {feed: f.id}); say(r.errors.length ? r.errors.join("\n") : `${f.name}: aggiornato.`, !!r.errors.length); card.replaceWith(await intelCard()); } catch (e) { say(e.message, true); } })]),
+      ...(f.count ? [btn("Rimuovi", async () => { await post("/api/intel/remove", {feed: f.id}); card.replaceWith(await intelCard()); })] : []))));
+    const name = el("input", {placeholder: "Nome della lista", size: 24}), text = el("textarea", {rows: 3, spellcheck: false, placeholder: "203.0.113.9  C2 del SOC\n198.51.100.0/24  rete segnalata"});
+    const file = el("input", {type: "file", accept: ".txt,.csv,.list,text/plain", onchange: async () => { const f = file.files[0]; if (f) { text.value = await f.text(); if (!name.value) name.value = f.name.replace(/\.[^.]+$/, ""); } }});
+    const keyBox = (id, label) => el("input", {type: "password", placeholder: d.keys[id] ? `${label}: chiave salvata (scrivi per cambiarla)` : `${label}: incolla la chiave`, size: 36, autocomplete: "off"});
+    const kA = keyBox("abuseipdb", "AbuseIPDB"), kV = keyBox("virustotal", "VirusTotal");
+    const kX = el("input", {type: "password", placeholder: d.abusech ? "abuse.ch: chiave salvata (scrivi per cambiarla)" : "abuse.ch Auth-Key (facoltativa, gratuita)", size: 36, autocomplete: "off"});
+    const auto = el("select", {onchange: async () => { try { await api("/api/intel/auto", {method: "PUT", headers: hdr, body: JSON.stringify({hours: Number(auto.value)})}); say(Number(auto.value) ? "Aggiornamento automatico attivo." : "Aggiornamento automatico disattivato."); } catch (e) { say(e.message, true); } }},
+      ...[[0, "mai (solo a mano)"], [6, "ogni 6 ore"], [24, "ogni giorno"], [72, "ogni 3 giorni"], [168, "ogni settimana"]].map(([v, t]) => el("option", {value: v, textContent: t, selected: v === d.auto_hours})));
+    const q = Object.values(d.usage).map(u => `${u.name} ${u.used}/${u.limit} richieste oggi`).join(" · ");
+    const out = el("div", {});
+    const show = r => out.replaceChildren(...(r.message ? [el("p", {className: "warn", textContent: r.message})] : []),
+      el("p", {className: "note", textContent: r.running ? `Verifica in corso: ${r.done}/${r.total} (VirusTotal ammette 4 richieste al minuto)…` : r.total ? `Verificati ${r.done} IP.` : ""}),
+      ...(r.results || []).length ? [el("div", {className: "lvscroll"}, el("table", {className: "lvtbl"}, el("tr", {}, el("th", {textContent: "IP"}), el("th", {textContent: "Esito"})),
+        ...r.results.map(x => el("tr", {style: x.checks.some(c => c.bad) ? "color:#b91c1c;font-weight:700" : ""}, el("td", {textContent: x.ip}), el("td", {textContent: x.checks.map(c => `${c.source}: ${c.text}`).join(" · ")})))))] : []);
+    show(d.run);
+    const poll = async () => { const r = await api("/api/intel"); show(r.run); if (r.run.running) setTimeout(poll, 3000); else state.findings = null; };
+    if (d.run.running) setTimeout(poll, 3000);
+    const ready = Object.values(d.keys).some(Boolean);
+    return [el("h3", {textContent: "Feed di indicatori di compromissione (IOC) e reputazione degli IP"}),
+      el("p", {textContent: "Gli IP della cattura vengono confrontati con liste di indicatori scaricate sul tuo PC (nessuna quota, nessun IP esce): un tuo host che comunica con un C2 noto diventa un problema «Indicatori di compromissione». "
+        + "Serve internet solo per scaricare: se sei offline importa un file. I feed pronti sono abuse.ch (Feodo, ThreatFox, SSLBL), Spamhaus DROP, Emerging Threats, blocklist.de, CINS, GreenSnow e i nodi di uscita Tor (questi ultimi non sono per forza malevoli). "
+        + "Su qualunque IP, in qualsiasi finestra, il tasto destro apre la scheda «Threat intelligence»: feed locali, reputazione già in cache e collegamenti a VirusTotal, AbuseIPDB, OTX, GreyNoise, Shodan e altri."}),
+      feeds, el("div", {className: "row2"}, el("label", {}, "Scarico automatico dei feed in background (anche all'avvio dell'app): ", auto)),
+      btn("Aggiorna tutti i feed", async () => { say("Scarico…"); try { const r = await post("/api/intel/update", {feed: "all"}); say(r.errors.length ? r.errors.join("\n") : "Feed aggiornati.", !!r.errors.length); card.replaceWith(await intelCard()); } catch (e) { say(e.message, true); } }, "primary"),
+      el("h4", {textContent: "Importa una lista (testo o file)"}), el("div", {className: "row2"}, name, file), text,
+      btn("Importa", async () => { try { const r = await post("/api/intel/import", {name: name.value, text: text.value}); say(`Importati ${r.count} indicatori.`); card.replaceWith(await intelCard()); } catch (e) { say(e.message, true); } }),
+      el("h4", {textContent: "Verifica a richiesta (AbuseIPDB, VirusTotal)"}),
+      el("small", {textContent: "Limiti dei piani gratuiti: VirusTotal 4 richieste al minuto e 500 al giorno (solo uso non commerciale); AbuseIPDB 1.000 al giorno. Si verificano solo i principali IP esterni dei problemi, con cache di 7 giorni. "
+        + "Attenzione: l'IP viene comunicato al servizio (non si può anonimizzare). Le chiavi restano nel file intel_config.json accanto all'app, fuori dallo zip e dal repository."}),
+      el("div", {className: "row2"}, kA), el("div", {className: "row2"}, kV), el("div", {className: "row2"}, kX),
+      btn("Salva chiavi", async () => { try { await api("/api/intel/keys", {method: "PUT", headers: hdr, body: JSON.stringify({abuseipdb: kA.value || null, virustotal: kV.value || null, abusech: kX.value || null})}); say("Chiavi salvate."); card.replaceWith(await intelCard()); } catch (e) { say(e.message, true); } }),
+      el("small", {textContent: " " + q}),
+      el("div", {className: "row2"}, btn(state.job ? `Verifica i principali IP esterni di questa analisi (${(d.candidates || []).length})` : "Apri un'analisi per verificarne gli IP", async () => {
+        if (!state.job) return;
+        try { await post(`/api/jobs/${state.job.id}/intel/check`, {limit: 30}); say("Verifica avviata."); setTimeout(poll, 1500); } catch (e) { say(e.message, true); }
+      }, ready && state.job ? "primary" : "")), out, msg];
+  };
+  card.replaceChildren(...await build());
+  return card;
+}
 
 async function perimeter() {
   const cfg = await api("/api/settings");
   const area = (key, value, rows, placeholder) => keep(key, el("textarea", {rows, value, spellcheck: false, placeholder}));
-  const mine = area("perimetro.mio", toText(cfg.perimeter), 5, "192.168.1.0/24  uffici\n10.20.0.0/16  server\n203.0.113.7  sito web");
+  const mine = area("perimetro.mio", toText(cfg.perimeter), 5, "192.168.88.0/23  uffici\n10.20.0.0 255.255.0.0  server\n10.30.0.10-10.30.0.50  laboratorio\n203.0.113.7  sito web");
   const exposed = area("perimetro.esposti", exposedText(cfg.exposed || []), 4, "203.0.113.7  80,443  sito web\n10.20.0.5  22  bastion SSH\n10.20.0.9  sistema SCADA (tutte le porte)");
   const outbound = area("perimetro.uscita", toText((cfg.outbound || []).map(e => ({net: e.net, name: e.note}))), 4, "192.168.1.0/24  postazioni degli uffici\n10.20.0.30  server aggiornamenti");
+  const watch = area("perimetro.sospetti", toText((cfg.watch || []).map(e => ({net: e.net, name: e.note}))), 3, "203.0.113.50  server C2 noto\n198.51.100.0/24  rete segnalata dal SOC");
   const trusted = area("perimetro.fidati", toText(cfg.trusted.map(e => ({net: e.net, name: e.note}))), 4, "198.51.100.20  scanner di vulnerabilità del fornitore\n192.168.1.5  scanner interno");
-  const msg = el("p", {});
+  const msg = el("p", {className: state.perimWarn ? "warn" : "note", textContent: state.perimMsg || "", style: "white-space:pre-line"});
   const scanMin = keep("perimetro.scan", el("input", {type: "number", min: 20, max: 65535, value: cfg.scan_min, style: "width:110px"}));
   const scanOut = keep("perimetro.scanout", el("select", {}, ...[["normal", "Come le altre scansioni"], ["lower", "Gravità ridotta di un livello"], ["ignore", "Non segnalarle"]]
     .map(([v, t]) => el("option", {value: v, textContent: t, selected: (cfg.scan_out || "lower") === v}))));
   const save = label => btn(label, async () => {
+    const id = state.job?.id, total = f => f ? SEV.reduce((n, k) => n + (f.counts[k] || 0), 0) : 0;
     try {
-      await api("/api/settings", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
+      msg.textContent = "Salvo e rianalizzo…"; msg.className = "note";
+      const before = id ? await api(`/api/jobs/${id}/findings`).catch(() => null) : null;
+      const saved = await api("/api/settings", {method: "PUT", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"},
         body: JSON.stringify({perimeter: linesOf(mine.value), trusted: linesOf(trusted.value).map(e => ({net: e.net, note: e.name})), scan_min: scanMin.value,
-          scan_out: scanOut.value, exposed: exposedOf(exposed.value), outbound: linesOf(outbound.value).map(e => ({net: e.net, note: e.name}))})});
-      forget("perimetro."); state.findings = null; msg.textContent = "Salvato: problemi e mappe ricalcolati sui dati già caricati.";
+          scan_out: scanOut.value, exposed: exposedOf(exposed.value), outbound: linesOf(outbound.value).map(e => ({net: e.net, note: e.name})),
+          watch: linesOf(watch.value).map(e => ({net: e.net, note: e.name}))})});
+      forget("perimetro."); state.findings = null;
+      const after = id ? await api(`/api/jobs/${id}/findings`).catch(() => null) : null;
+      const lines = ["Salvato."];
+      if (before && after) lines[0] = `Salvato e rianalizzato: problemi ${total(before)} → ${total(after)} (` + SEV.map(k => `${k} ${before.counts[k]} → ${after.counts[k]}`).join(", ") + ").";
+      else if (id) lines[0] = "Salvato. I problemi di questa analisi si ricalcolano alla prossima lettura.";
+      if ((saved.notes || []).length) lines.push("Righe lette così: " + saved.notes.join("; "));
+      state.perimMsg = lines.join("\n"); state.perimWarn = false;
       await draw();
-    } catch (e) { msg.textContent = e.message; msg.className = "warn"; }
+    } catch (e) { state.perimMsg = e.message; state.perimWarn = true; msg.textContent = e.message; msg.className = "warn"; }
   }, "primary");
-  const sug = state.job?.zeek === "pronto" ? await api(`/api/jobs/${state.job.id}/perimeter-suggestions`).catch(() => null) : null;
+  const sug = state.job ? await api(`/api/jobs/${state.job.id}/perimeter-suggestions`).catch(() => null) : null;
   // «Suggeriti da questa analisi»: un clic aggiunge la riga alla lista (se non c'è già).
   const chips = (rows, box, text, label) => {
     const fresh = (rows || []).filter(r => !r.listed);
@@ -1153,19 +1296,42 @@ async function perimeter() {
         box.dispatchEvent(new Event("input", {bubbles: true})); ev.target.disabled = true;
       }}, `+ ${text(r)}`)))];
   };
+  // «Aggiungi tutti»: un solo clic per tutti i server rilevati, con le porte raggruppate per IP («IP  80,443,8443»)
+  const addAllServers = (rows, box) => {
+    const fresh = (rows || []).filter(r => !r.listed), byIp = new Map();
+    fresh.forEach(r => byIp.set(r.ip, [...(byIp.get(r.ip) || []), r.port]));
+    if (!fresh.length) return [];
+    return [el("div", {className: "sugg"}, btn(`Aggiungi tutti i server rilevati (${byIp.size} IP, ${fresh.length} porte)`, () => {
+      const have = box.value.split("\n").map(l => l.trim());
+      const lines = [...byIp].map(([ip, ports]) => `${ip}  ${[...new Set(ports)].sort((a, b) => a - b).join(",")}`).filter(l => !have.includes(l));
+      box.value = (box.value.trim() ? box.value.trim() + "\n" : "") + lines.join("\n");
+      box.dispatchEvent(new Event("input", {bubbles: true}));
+      state.perimMsg = `Aggiunte ${lines.length} righe all'elenco: controllale e premi «Salva e rianalizza».`; state.perimWarn = false;
+      msg.textContent = state.perimMsg; msg.className = "note";
+    }, "primary"), el("small", {textContent: " Elenca solo IP del tuo perimetro che hanno risposto (non con un RST) a sessioni iniziate da IP esterni; le porte chiuse e le scansioni non compaiono."}))];
+  };
   const section = (n, title, what, effect, example, box, extra = []) => el("div", {className: "card perim"},
     el("h3", {}, el("span", {className: "stepnum", textContent: n}), title), el("p", {textContent: what}), el("small", {textContent: effect}), box, ...extra);
   let effect = [];
-  if (state.job && state.job.zeek === "pronto") {
+  if (state.job) {
     const d = await api(`/api/jobs/${state.job.id}/directions`).catch(() => null);
     if (d && d.total) effect = [el("h3", {textContent: "Effetto su questa analisi"}),
-      el("p", {textContent: `${num(d.total)} connessioni: ` + Object.entries(d.counts).map(([k, v]) => `${k} ${num(v)}`).join(" · ") +
-        ` · direzione incerta ${num(d.uncertain)}`}),
+      el("p", {textContent: `${num(d.total)} ${d.unit || "connessioni"}: ` + Object.entries(d.counts).map(([k, v]) => `${k} ${num(v)}`).join(" · ") +
+        (d.unit ? "" : ` · direzione incerta ${num(d.uncertain)}`)}),
       el("small", {textContent: "Il verso è quello del primo pacchetto visto (originatore Zeek). Le connessioni TCP che non iniziano con un SYN (cattura partita a metà) sono marcate «incerte»: il verso potrebbe essere invertito."})];
+  }
+  if (state.job) {
+    const q = await api(`/api/jobs/${state.job.id}/direction-quality`).catch(() => null);
+    if (q && q.flows) effect.push(el("h3", {textContent: "Quanto è sicuro il verso delle sessioni (pacchetti)"}),
+      el("p", {textContent: `${num(q.flows)} sessioni TCP/UDP: ` + q.evidence.filter(e => e.flows).map(e => `${num(e.flows)} da ${e.name}`).join(" · ")}),
+      el("small", {textContent: `Il verso di una sessione è quello client → server, non quello del singolo pacchetto: si decide dall'handshake TCP, poi dalle tue indicazioni (host in uscita, server esposti con porte), poi dalle porte (53, 80, 443… contro porte alte), infine dal primo pacchetto. `
+        + (q.weak_share > 20 ? `Attenzione: il ${q.weak_share}% delle sessioni ha una prova debole. Aggiungi i server esposti e gli host in uscita per renderle sicure.` : `Prove deboli: ${q.weak_share}%.`)}));
   }
   return [el("h2", {textContent: "Perimetro, server esposti, host in uscita e scanner"}),
     el("div", {className: "card"}, el("p", {textContent: "Qui dici all'app com'è fatta la tua rete, così capisce cosa è normale. Quattro elenchi, tutti facoltativi, uno per riga: «IP o rete  nome». "
-      + "Le righe che iniziano con # sono ignorate. Dopo aver salvato, i problemi si ricalcolano da soli (Zeek non si rifà)."}),
+      + "Le righe che iniziano con # sono ignorate. Dopo aver salvato, i problemi si ricalcolano da soli (Zeek non si rifà). "
+      + "Scrivi le reti come 192.168.88.0/23, oppure «192.168.88.0 /23», «192.168.88.0 255.255.254.0» o un intervallo «192.168.88.10-192.168.88.50»: "
+      + "un IP scritto da solo vale solo per quell'IP, quindi per una rete serve il prefisso o la maschera."}),
       el("pre", {className: "pre", textContent: "   INTERNET  ──(inbound)──▶  [ server esposti ]  ┐\n"
         + "   scanner noti ─(inbound)─▶                     ├─ il TUO perimetro\n"
         + "   INTERNET  ◀─(outbound)──  [ host in uscita ]  ┘"}),
@@ -1177,14 +1343,23 @@ async function perimeter() {
     section("2", "Server raggiungibili da fuori (inbound attesi)", "I tuoi IP che devono ricevere sessioni da internet, con le porte se vuoi limitarle: «IP  80,443  nome». "
       + "Senza porte vale per tutte.",
       "Se compili questo elenco, ogni sessione dall'esterno verso un IP o una porta che NON c'è diventa un problema («Esposizione»). Vuoto = nessun controllo.", "", exposed,
-      chips(sug?.exposed, exposed, r => `${r.ip}  ${r.port}`, r => `${r.proto}/${r.port}: ${num(r.n)} sessioni da ${num(r.sources)} IP esterni`)),
+      [...addAllServers(sug?.exposed, exposed), ...chips(sug?.exposed, exposed, r => `${r.ip}  ${r.port}`,
+        r => `${r.proto}/${r.port}: ${num(r.n)} sessioni da ${num(r.sources)} IP esterni (da ${r.from || "Zeek"})`)]),
     section("3", "Host che escono verso internet (outbound normali)", "I tuoi IP che è normale vedere connettersi all'esterno (postazioni, server di aggiornamento…).",
       "Se uno di questi prova molti bersagli esterni non viene segnalato come scanner. Le scansioni verso la rete interna restano segnalate.", "", outbound,
-      chips(sug?.outbound, outbound, r => r.ip, r => `${num(r.n)} sessioni verso ${num(r.targets)} host esterni`)),
+      [...(sug?.outbound || []).some(r => !r.listed) ? [el("div", {className: "sugg"}, btn("Aggiungi tutti gli host in uscita rilevati", () => {
+        const have = outbound.value.split("\n").map(l => l.trim()), lines = sug.outbound.filter(r => !r.listed).map(r => r.ip).filter(l => !have.includes(l));
+        outbound.value = (outbound.value.trim() ? outbound.value.trim() + "\n" : "") + lines.join("\n");
+        outbound.dispatchEvent(new Event("input", {bubbles: true}));
+        state.perimMsg = `Aggiunti ${lines.length} host: controllali e premi «Salva e rianalizza».`; msg.textContent = state.perimMsg; msg.className = "note";
+      }, "primary"))] : [], ...chips(sug?.outbound, outbound, r => r.ip, r => `${num(r.n)} sessioni verso ${num(r.targets)} host esterni`)]),
     section("4", "Scanner autorizzati e host fidati", "IP che possono scansionare o fare cose che sembrano attacchi perché è il loro lavoro (scanner di vulnerabilità, monitoraggio). "
       + "Di solito sono esterni e arrivano come inbound.",
-      "I problemi che hanno questi IP come sorgente sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu.", "", trusted,
+      "I problemi che hanno questi IP come sorgente sono messi da parte: non contano nei riepiloghi, nell'IA e nel PDF finché non li valuti tu. "
+      + "Il perimetro (punto 1) NON nasconde i problemi di un tuo host che fa scansioni dentro la rete locale (es. una scansione ARP da un IP interno): per quelli usa questo elenco o il pulsante «Autorizza questo IP» sul problema.", "", trusted,
       chips(sug?.scanners, trusted, r => r.ip, r => `prova ${num(r.ports)} porte su ${num(r.hosts)} host (${num(r.n)} tentativi falliti): aggiungilo solo se è uno scanner tuo`)),
+    section("4b", "IP sospetti (facoltativo)", "IP o reti che consideri malevoli (indicatori del SOC, blocklist, C2 noti). Oltre a questi, l'app considera sospetti gli IP esterni che nell'analisi scansionano o attaccano.",
+      "Gli host con un ruolo (host in uscita, server esposti, fidati) sono di base affidabili, ma se scambiano traffico con un IP sospetto compare un problema «Contatto con IP sospetto» e l'host diventa rosso nei grafici di comportamento.", "", watch),
     el("div", {className: "card perim"}, el("h3", {}, el("span", {className: "stepnum", textContent: "5"}), "Quando segnalare una scansione"),
       el("small", {textContent: "Soglia: una sorgente è una scansione solo se prova almeno questo numero di porte (o host) diversi senza riuscire a connettersi. "
         + "Consigliato 100–200. La gravità cresce con la dimensione: sotto 500 bassa, da 500 media, da 1000 alta, da 10000 critica; conta anche il numero di host e di tentativi."}),
@@ -1679,10 +1854,12 @@ async function rulesCard() {
       btn("Elimina regola", () => save(data.rules.filter(x => x.id !== r.id))))) : [el("p", {textContent: "Nessuna regola."})])];
 }
 
-function sendFile(url, file, onProgress) {
+function sendFile(url, file, onProgress, onRequest) {
   // XMLHttpRequest: è l'unico modo del browser per avere l'avanzamento dell'invio (fetch non lo dà)
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
+    if (onRequest) onRequest(x);
+    x.onabort = () => reject(new Error("Invio annullato"));
     x.open("POST", url);
     x.setRequestHeader("x-pcap-analyzer", "1");
     x.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded, e.total);
@@ -1701,17 +1878,20 @@ async function upload(file) {
   const box = $("#upload");
   box.replaceChildren();
   const bar = el("progress", {max: 100, value: 0}), txt = el("span", {textContent: "Invio del file…"});
-  box.append(bar, txt);
+  let req = null;
+  const stop = btn("Annulla invio", () => { if (req) req.abort(); });
+  box.append(bar, txt, " ", stop);
   const t0 = performance.now();
   const mb = n => (n / 1e6).toFixed(n > 1e8 ? 0 : 1);
   try {
-    const mode = $("#mode")?.value === "livelli" ? "&mode=livelli" : "";
+    const mode = "&mode=livelli";  // un'unica modalità: i livelli (con «Carica tutto + Zeek» nella scheda Livelli)
     const job = await sendFile(`/api/jobs?name=${encodeURIComponent(file.name)}${mode}`, file, (done, total) => {
       bar.value = 100 * done / total;
       const secs = Math.max((performance.now() - t0) / 1000, 0.1), rate = done / secs;
+      if (done >= total) stop.disabled = true;  // l'invio è finito: resta solo il salvataggio
       txt.textContent = done >= total ? "Salvataggio e controllo del file…"
         : `${Math.round(100 * done / total)}% · ${mb(done)} di ${mb(total)} MB · ${mb(rate)} MB/s · ancora ~${Math.ceil((total - done) / rate)} s`;
-    });
+    }, x => { req = x; });
     box.textContent = "";
     await openJob(job.id);
   } catch (e) { box.textContent = e.message; }
@@ -1778,8 +1958,17 @@ async function filesView() {
       el("td", {}, uid ? el("a", {href: "#", textContent: uid, onclick: ev => { ev.preventDefault(); open(uid); }}) : "-"),
       el("td", {}, f.matches.length ? el("span", {className: "tag w-critica", textContent: f.matches.join(", ")}) : f.scanned ? "nessun riscontro" : ""), res);
   });
+  if (!d.files.length && (d.from_packets || []).length) {  // senza Zeek: file riconosciuti dalla firma all'inizio del payload (L7)
+    const rows = d.from_packets.map(r => el("tr", {className: "click", onclick: () => { state.pk = {page: 0, ip: r.src, peer: r.dst}; go("Pacchetti"); }},
+      ...[r.kind, r.src + (r.sport != null ? ":" + r.sport : ""), r.dst + (r.dport != null ? ":" + r.dport : ""), r.proto, num(r.packets), when(r.first)].map(v => el("td", {textContent: v ?? ""}))));
+    out.push(el("h3", {textContent: "File riconosciuti dai pacchetti (senza Zeek)"}),
+      el("p", {className: "note", textContent: "Riconosciuti dalla firma all'inizio del payload (livello 7): è un indizio, non un file estratto né verificato. Clic su una riga per vedere i pacchetti. Con Zeek compaiono nome, tipo, dimensione e hash."}),
+      el("div", {className: "tablewrap"}, el("table", {}, el("thead", {}, el("tr", {}, ...["Tipo", "Da", "A", "Proto", "Pacchetti", "Primo visto (UTC)"].map(t => el("th", {textContent: t})))), el("tbody", {}, ...rows))));
+  }
   out.push(d.files.length ? el("div", {className: "tablewrap"}, el("table", {}, el("thead", {}, el("tr", {}, ...head.map(t => el("th", {textContent: t})))), el("tbody", {}, ...trs)))
-    : el("p", {className: "note", textContent: "Nessun file registrato da Zeek (files.log) in questa analisi."}));
+    : (d.from_packets || []).length ? "" : el("p", {className: "note", textContent: state.job.mode === "livelli" && state.job.zeek !== "pronto"
+        ? "Nessun file riconosciuto dai pacchetti (servono insieme i livelli 3, 4 e 7; i file in chiaro si riconoscono dalla firma iniziale). Con Zeek compaiono anche i file di files.log."
+        : "Nessun file registrato da Zeek (files.log) in questa analisi."}));
   return out;
 }
 

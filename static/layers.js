@@ -2,7 +2,8 @@
 // Modalità «a livelli»: schede Livelli, Grafici e Pattern. Script classico che condivide i globali di app.js (el, btn, api, post, put, state, hbars, donut, columns, human, num, COLORS).
 // Tutto il testo che arriva dalla cattura si scrive con textContent, mai con innerHTML.
 const LV_TABS = ["Livelli", "Grafici", "Pattern"];
-const LV_NEEDS_ZEEK = ["Riepilogo", "Log Zeek", "File", "Rete", "Host"];
+const LV_NEEDS_ZEEK = ["Log Zeek", "Rete"];
+const LV_SOFT_ZEEK = ["Riepilogo", "Host", "File"];  // funzionano anche senza Zeek, dai pacchetti caricati (con Zeek hanno più dettagli)
 const LV_NEEDS_INDEX = ["Pacchetti", "Livello 2", "Wi-Fi"];
 const lvState = {chart: "L2", info: null, timer: null, msg: "", scope: {}, selected: new Set(), patternTab: "comportamenti"};
 const lvApi = id => `/api/jobs/${id}`;
@@ -27,12 +28,22 @@ async function lvDraw() {
   if (t === "Livelli") return lvLevelsPage();
   if (t === "Grafici") return lvChartsPage();
   if (t === "Pattern") return lvPatternsPage();
+  if (LV_SOFT_ZEEK.includes(t) && job.zeek !== "pronto") {
+    const have = new Set((await api(`${lvApi(job.id)}/layers`)).levels.filter(l => l.loaded).map(l => l.id));
+    const names = {L2: "livello 2", L3: "livello 3", L4: "livello 4", L7: "livello 7"};
+    const all = t === "File" ? ["L3", "L4", "L7"] : null;  // i file si riconoscono solo con IP, porte e payload insieme
+    const missing = all ? all.filter(x => !have.has(x)) : (["L2", "L3"].some(x => have.has(x)) ? [] : ["L2"]);
+    if (missing.length) return lvBlocked(all
+      ? `La scheda «File» senza Zeek usa i pacchetti e ha bisogno insieme dei livelli 3, 4 e 7. Mancano: ${missing.map(x => names[x]).join(", ")}. Caricali da «Livelli», oppure applica Zeek.`
+      : `La scheda «${t}» senza Zeek usa i pacchetti: carica da «Livelli» ${t === "Riepilogo" ? "almeno il livello 2 o 3" : "il livello 3"}, oppure applica Zeek.`);
+    return null;
+  }
   if (LV_NEEDS_ZEEK.includes(t) && job.zeek !== "pronto") return lvBlocked(`La scheda «${t}» usa i log di Zeek: ${job.zeek === "in corso" ? "Zeek è ancora in esecuzione, attendi la fine." : "Zeek non è applicato (o è stato scartato: al riavvio dell'app vengono scartati livelli e strumenti non segnati «persistente»)."} Applicalo da «Livelli» (preimpostazione «completo» o «flussi»).`);
   if (LV_NEEDS_INDEX.includes(t)) {  // si decide da ciò che è davvero caricato, non dallo stato del job che può essere rimasto indietro
     const have = new Set((await api(`${lvApi(job.id)}/layers`)).levels.filter(l => l.loaded).map(l => l.id));
     if (have.size) return null;
   }
-  if (LV_NEEDS_INDEX.includes(t)) return lvBlocked(`La scheda «${t}» usa i pacchetti: carica da «Livelli» almeno il livello necessario (L2 per il livello 2 e il Wi-Fi, L3/L4 per i pacchetti).`);
+  if (LV_NEEDS_INDEX.includes(t)) return lvBlocked(`La scheda «${t}» usa i pacchetti: carica da «Livelli» almeno il livello necessario (L2 per il livello 2 e il Wi-Fi, L3/L4 per i pacchetti e il riepilogo).`);
   return null;
 }
 
@@ -68,7 +79,7 @@ async function lvLevelsPage() {
   const info = await api(`${lvApi(id)}/layers`);
   lvState.info = info;
   if (info.running?.status === "in corso") lvWatch(id);
-  else if (info.running?.status === "finito" || info.running?.status === "errore") lvSettled(id, info.running);
+  else if (["finito", "errore", "annullata"].includes(info.running?.status)) lvSettled(id, info.running);
   const msg = lvMsg();
   const out = [];
   const m = info.memory, limit = m.limit || m.total || 1;
@@ -81,7 +92,8 @@ async function lvLevelsPage() {
     }), el("small", {textContent: " per usarli con altri programmi (Grafana, Superset, Python…)"})), msg.node));
   if (info.running) {
     const r = info.running;
-    out.push(el("div", {className: `card ${r.status === "errore" ? "lverr" : ""}`}, el("b", {textContent: r.status === "in corso" ? `In corso: ${r.op}… ${r.progress || 0}%` : r.status === "finito" ? `Finito: ${r.op}` : `Errore: ${r.op}`}),
+    out.push(el("div", {className: `card ${r.status === "errore" ? "lverr" : ""}`}, el("b", {textContent: r.status === "in corso" ? `In corso: ${r.op}… ${r.progress || 0}%` : r.status === "finito" ? `Finito: ${r.op}` : r.status === "annullata" ? `Annullata: ${r.op} (nessun dato modificato)` : `Errore: ${r.op}`}),
+      ...(r.status === "in corso" ? [" ", btn("Annulla", async () => { try { await post(`${lvApi(id)}/cancel`); msg.set("Annullamento in corso: fermo i processi…"); } catch (e) { msg.set(e.message, true); } }, "danger")] : []),
       ...(r.error ? [el("p", {className: "warn", textContent: r.error})] : []),
       ...(r.status === "finito" && r.result?.secs != null ? [el("small", {textContent: ` ${r.result.secs} s`})] : [])));
   }
@@ -110,7 +122,8 @@ async function lvLevelsPage() {
         el("label", {className: "inline"}, pers, " persistente")), );
   });
   out.push(el("div", {className: "cards"}, ...cards));
-  out.push(btn("Carica i livelli selezionati", () => { const l = [...pick]; if (l.length) ask(l); }), " ", btn("Carica L2, L3, L4", () => ask(["L2", "L3", "L4"])), " ", btn("Carica tutto", () => ask(["L2", "L3", "L4", "L7"])));
+  out.push(btn("Carica i livelli selezionati", () => { const l = [...pick]; if (l.length) ask(l); }), " ", btn("Carica L2, L3, L4", () => ask(["L2", "L3", "L4"])), " ", btn("Carica tutto", () => ask(["L2", "L3", "L4", "L7"])), " ",
+    btn("Carica tutto + Zeek", async () => { try { await post(`/api/jobs/${id}/layers/load-all`); draw(); } catch (e) { msg.set(e.message, true); } }, "primary"));
   out.push(el("h2", {textContent: "Strumenti (opzionali)"}), el("p", {textContent: "Si applicano sopra ai livelli caricati, a tutto il file o a una parte. I loro risultati compaiono nei grafici, nelle regole e all'IA."}));
   out.push(el("div", {className: "cards"}, ...info.tools.map(t => lvToolCard(id, t, info, busy, msg))));
   if (info.not_run.length) out.push(el("h2", {textContent: "Regole non eseguite"}),

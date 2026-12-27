@@ -329,7 +329,11 @@ def why(a_findings: list[dict], ip: str, rev: set) -> list[str]:
 SEVERITY_RANK = {"critica": 0, "alta": 1, "media": 2, "bassa": 3}
 
 
-def build(items: list[dict], stored: dict) -> dict:
+NET_ROLE_TEXT = {"uscita": "host in uscita del tuo perimetro (es. proxy)", "server": "server esposto del tuo perimetro", "fidato": "host fidato",
+                 "sospetto": "IP nella tua lista «IP sospetti»"}
+
+
+def build(items: list[dict], stored: dict, net_role=None) -> dict:
     """Attori, cluster e roadmap a partire dai problemi attivi (già senza falsi positivi e host fidati)."""
     actors: dict[str, dict] = {}
     reverse_ids: set = set()
@@ -365,6 +369,9 @@ def build(items: list[dict], stored: dict) -> dict:
     out = []
     for ip, a in actors.items():
         auto = auto_role(a["att"], a["sus"], a["tgt"])
+        nrole = (net_role(ip) if net_role else "") or ""
+        if nrole in ("uscita", "server", "fidato") and auto == "sospetto" and a["att"] == 0:
+            auto = "bersaglio" if a["tgt"] > 0 else "coinvolto"  # contattare o essere contattati non rende sospetto un host del perimetro: contano gli esiti
         manual = (stored["roles"].get(ip) or {})
         role = manual.get("role") or auto
         phases = {p: [] for p in PHASES}
@@ -379,7 +386,7 @@ def build(items: list[dict], stored: dict) -> dict:
                     "score": round(a["att"] + a["sus"] + a["tgt"] * 0.5, 1), "kinds": kinds,
                     "phases": {p: ids for p, ids in phases.items() if ids}, "targets": sorted(a["targets"])[:12],
                     "sources": sorted(a["sources"])[:12], "first": a["first"], "last": a["last"],
-                    "why": why(a["findings"], ip, reverse_ids),
+                    "why": why(a["findings"], ip, reverse_ids), "net_role": nrole, "net_role_text": NET_ROLE_TEXT.get(nrole, ""),
                     "problems": sorted({r["id"] for r in a["findings"]}, key=lambda x: int(re.sub(r"\D", "", x) or 0)),
                     "steps": [{"key": k, "text": t, "done": f"{ip}|{k}" in done} for k, t in steps],
                     "evidence": sum(ip in e.get("ips", []) for e in stored.get("evidence", []))})
@@ -389,14 +396,34 @@ def build(items: list[dict], stored: dict) -> dict:
 
 
 def clusters(actors: list[dict]) -> list[dict]:
-    """Attori con lo stesso comportamento: stesso ruolo e stessi tipi di problema (es. tutti gli scanner)."""
-    groups: dict[tuple, list] = {}
-    for a in actors:
-        if a["role"] in ("attaccante", "sospetto") and a["kinds"]:
-            groups.setdefault((a["role"], tuple(sorted(a["kinds"]))), []).append(a)
-    out = [{"role": role, "kinds": list(kinds), "ips": [a["ip"] for a in members], "score": round(sum(a["score"] for a in members), 1)}
-           for (role, kinds), members in groups.items() if len(members) > 1]
-    return sorted(out, key=lambda c: -c["score"])[:12]
+    """Host con comportamento simile: stesso ruolo e tipi di problema in buona parte uguali (almeno metà dei tipi in comune col più piccolo dei due, non identità: in una cattura vera
+    due scanner non hanno mai esattamente gli stessi tipi). Vale anche per i bersagli (subiscono le stesse cose) e per gli host coinvolti."""
+    groups: list[dict] = []
+    for a in sorted(actors, key=lambda x: -x["score"]):
+        if a["role"] == "normale" or not a["kinds"]:
+            continue
+        mine = set(a["kinds"])
+        best, best_sim = None, 0.0
+        for g in groups:
+            if g["role"] != a["role"]:
+                continue
+            sim = len(mine & g["seed"]) / min(len(mine), len(g["seed"]))
+            if sim > best_sim:
+                best, best_sim = g, sim
+        if best is not None and best_sim >= 0.5:
+            best["members"].append(a)
+            for k in mine:
+                best["count"][k] = best["count"].get(k, 0) + 1
+        else:
+            groups.append({"role": a["role"], "seed": mine, "members": [a], "count": dict.fromkeys(mine, 1)})
+    out = []
+    for g in groups:
+        if len(g["members"]) < 2:
+            continue
+        n = len(g["members"])
+        common = [k for k, c in sorted(g["count"].items(), key=lambda kv: -kv[1]) if c * 2 >= n][:3]
+        out.append({"role": g["role"], "kinds": common, "ips": [a["ip"] for a in g["members"]], "score": round(sum(a["score"] for a in g["members"]), 1)})
+    return sorted(out, key=lambda c: -c["score"])[:16]
 
 
 def memory_text(case: dict, limit: int = 1800) -> str:

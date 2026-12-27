@@ -949,7 +949,16 @@ class Tests(unittest.TestCase):
             ai.complete = orig
         self.assertEqual(len(res["incidents"]), 1)
         self.assertTrue(any("INCIDENTE 1" in c and "Cronologia" in c for c in calls))  # l'IA riceve la cronologia unica
-        self.assertTrue(any("problemi_collegati" in c for c in calls))
+        self.assertFalse(any("problemi_collegati" in c for c in calls))  # i problemi già spiegati da un incidente non si ripetono uno per uno
+        self.assertEqual(res["details"], [])
+        calls.clear()
+        ai.complete = lambda name, messages, **kw: calls.append(messages[-1]["content"]) or {"content": "testo IA"}
+        try:
+            alone = ai.report(items, lambda f: [{"uid": "C0"}], story={"incidents": [], "links": []}, hosts=lambda ip: "HOST " + ip)
+        finally:
+            ai.complete = orig
+        self.assertTrue(any("problemi_collegati" in c for c in calls))  # senza incidente, i problemi importanti vengono approfonditi
+        self.assertTrue(alone["details"])
         pdf = report.build({"name": "t.pcap", "sha256": "x", "packets": 9, "zeek_tables": {"zeek_conn": 7}},
                            {"items": items, "counts": {"critica": 0, "alta": 2, "media": 1, "bassa": 0}, "skipped": []},
                            {}, res, case, st)

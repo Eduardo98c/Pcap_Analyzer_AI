@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 
 import charts_layers
+import cancel
 import layers
 import patterns
 
@@ -42,10 +43,20 @@ def _start(job_id: str, op: str, target, **info) -> None:
             raise HTTPException(409, "C'è già un'operazione in corso su questa analisi: attendi la fine")
         layers.running[job_id] = {"status": "in corso", "op": op, "progress": 0, "started": time.time(), **info}
 
+    cancel.clear(job_id)
+
     def run():
+        cancel.bind(job_id)
+
+        def progress(f):
+            cancel.check()  # «Annulla»: si esce dal passaggio sul pcap al primo avanzamento
+            layers.running[job_id].update(progress=round(f * 100))
         try:
-            result = target(lambda f: layers.running[job_id].update(progress=round(f * 100)))
+            result = target(progress)
+            cancel.check()
             layers.running[job_id] = {"status": "finito", "op": op, "result": result, **info, "ended": time.time()}
+        except cancel.Cancelled:
+            layers.running[job_id] = {"status": "annullata", "op": op, **info, "ended": time.time()}
         except Exception as exc:
             layers.running[job_id] = {"status": "errore", "op": op, "error": str(exc)[:600], **info, "ended": time.time()}
         finally:
@@ -103,16 +114,11 @@ def estimate(job_id: str, body: dict):
     return est
 
 
-@router.post("/api/jobs/{job_id}/layers/load")
-def load_layers(job_id: str, body: dict, request: Request):
+def _load(job_id: str, levels: list, force: bool = False) -> None:
     A = _app()
-    A.require_header(request)
     work = work_of(job_id)
-    levels = [lv for lv in layers.LEVELS if lv in (body.get("levels") or [])]
-    if not levels:
-        raise HTTPException(400, "Indica i livelli")
     pcap = A.job_dir(job_id) / "capture.pcap"
-    if not body.get("force"):
+    if not force:
         est = layers.estimate(pcap, levels, known_packets=int(A.jobs[job_id].get("packets") or 0))
         limit, rss = layers.memory_limit(), layers.memory().get("rss", 0)
         if limit and rss + est["bytes"] * 2 > limit:
@@ -124,7 +130,42 @@ def load_layers(job_id: str, body: dict, request: Request):
         notify = lambda **kw: A.save(job_id, **kw)  # noqa: E731
         return layers.load(work, pcap, levels, progress, notify)
     _start(job_id, "carico " + ", ".join(levels), target, levels=levels)
+
+
+@router.post("/api/jobs/{job_id}/layers/load")
+def load_layers(job_id: str, body: dict, request: Request):
+    A = _app()
+    A.require_header(request)
+    work_of(job_id)
+    levels = [lv for lv in layers.LEVELS if lv in (body.get("levels") or [])]
+    if not levels:
+        raise HTTPException(400, "Indica i livelli")
+    _load(job_id, levels, bool(body.get("force")))
     return {"started": True, "levels": levels}
+
+
+def start_all(job_id: str) -> None:
+    """«Analisi completa»: carica L2-L7 e, finito, applica Zeek (se disponibile). È la modalità a livelli con un solo gesto: nessuna pipeline separata."""
+    _load(job_id, list(layers.LEVELS), force=True)
+
+    def chain():
+        while layers.running.get(job_id, {}).get("status") == "in corso":
+            time.sleep(0.5)
+        if layers.running.get(job_id, {}).get("status") != "finito":
+            return
+        try:
+            _run_tool(job_id, "zeek", {"preset": "completo"})
+        except HTTPException:
+            pass  # Zeek non disponibile (Docker spento): resta l'analisi sui pacchetti, lo si vede in «Livelli»
+    threading.Thread(target=chain, daemon=True).start()
+
+
+@router.post("/api/jobs/{job_id}/layers/load-all")
+def load_all(job_id: str, request: Request):
+    _app().require_header(request)
+    work_of(job_id)
+    start_all(job_id)
+    return {"started": True}
 
 
 @router.post("/api/jobs/{job_id}/layers/unload")
@@ -164,10 +205,13 @@ def export(job_id: str, request: Request):
 
 @router.post("/api/jobs/{job_id}/tools/{name}/run")
 def run_tool(job_id: str, name: str, body: dict, request: Request):
+    _app().require_header(request)
+    return _run_tool(job_id, name, body or {})
+
+
+def _run_tool(job_id: str, name: str, options: dict) -> dict:
     A = _app()
-    A.require_header(request)
     work = work_of(job_id)
-    options = body or {}
     try:
         layers.check_tool(work, name, options)
     except ValueError as exc:
@@ -184,6 +228,11 @@ def run_tool(job_id: str, name: str, body: dict, request: Request):
         notify = lambda **kw: A.save(job_id, **kw)  # noqa: E731
         try:
             res = layers.RUNNERS[name](work, pcap, options, notify)
+        except cancel.Cancelled:
+            layers.tool_set(work, name, status="", error="")  # annullato: come se non fosse mai partito
+            if name == "zeek":
+                A.save(job_id, zeek="non eseguito")
+            raise
         except Exception as exc:
             layers.tool_set(work, name, status="errore", error=str(exc)[:600])
             if name == "zeek":
@@ -289,3 +338,16 @@ def put_pattern_rules(job_id: str, body: dict, request: Request):
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, str(exc))
     return {"custom": saved}
+
+
+@router.post("/api/jobs/{job_id}/cancel")
+def cancel_operation(job_id: str, request: Request):
+    """Annulla l'operazione in corso su questa analisi (caricamento livelli, Zeek, tshark, Suricata, analisi): ferma i processi e scarta i dati parziali."""
+    A = _app()
+    A.require_header(request)
+    A.job_dir(job_id)
+    busy = layers.running.get(job_id, {}).get("status") == "in corso" or A.jobs[job_id].get("status") == "in corso"
+    if not busy:
+        return {"cancelled": False}
+    cancel.request(job_id)
+    return {"cancelled": True}

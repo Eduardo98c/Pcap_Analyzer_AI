@@ -17,6 +17,11 @@ MAX_DEPTH = len(DEPTHS) - 1
 depth_var: contextvars.ContextVar = contextvars.ContextVar("payload_depth", default=0)
 
 
+MODBUS_FUNC = {"1": "lettura coil", "2": "lettura ingressi discreti", "3": "lettura holding register", "4": "lettura input register", "5": "SCRITTURA singolo coil",
+               "6": "SCRITTURA singolo registro", "15": "SCRITTURA più coil", "16": "SCRITTURA più registri", "22": "SCRITTURA con maschera", "23": "lettura/SCRITTURA registri",
+               "43": "identificazione dispositivo"}
+
+
 def limits() -> tuple:
     return DEPTHS[min(max(depth_var.get(), 0), MAX_DEPTH)]
 FIELDS = ["frame.number", "tcp.seq_raw", "tcp.payload", "udp.payload", "modbus.func_code",
@@ -221,6 +226,8 @@ def extract(db, pcap: Path, conn: dict) -> dict:
             if len(result["industrial"]) < 40:
                 item = {"frame": frame, "da": side}
                 item.update({k: values[k][:200] for k in FIELDS[4:] if values[k]})
+                if values["modbus.func_code"]:
+                    item["modbus_funzione"] = MODBUS_FUNC.get(values["modbus.func_code"].split(",")[0], "altra funzione")
                 result["industrial"].append(item)
         payload = values["tcp.payload"] or values["udp.payload"]
         if not payload:
