@@ -667,6 +667,25 @@ def cleanup(work: Path) -> None:
         ensure_stub(work)
         st["tools"].pop("zeek", None)
         write_state(work, st)
+    if "yara" in st["tools"] and not st["tools"]["yara"].get("persistent"):  # i riscontri YARA stanno in yara.json
+        with contextlib.suppress(Exception):
+            import yarascan
+            yarascan.save_results(work.parent, {"flows": {}})
+        st["tools"].pop("yara", None)
+        write_state(work, st)
+    # tshark e Suricata tengono i risultati in tabelle di packets.duckdb: se non sono «persistenti» vanno tolti anche quando i livelli restano
+    st = read_state(work)
+    gone = [t for t in ("tshark", "suricata") if t in st["tools"] and not st["tools"][t].get("persistent")]
+    if gone:
+        path = work / "packets.duckdb"
+        if path.exists():
+            with duckdb.connect(str(path)) as db:
+                tables = {"tshark": "tshark_pkts", "suricata": "suricata_alerts"}
+                for t in gone:
+                    db.execute(f'DROP TABLE IF EXISTS "{tables[t]}"')
+        for t in gone:
+            st["tools"].pop(t, None)
+        write_state(work, st)
 
 
 def export_parquet(work: Path, folder: Path) -> list[str]:
@@ -697,7 +716,11 @@ TOOLS = {
     "tshark": {"label": "tshark", "levels": ["L2", "L3", "L4", "L7"], "requires": ["L3"], "cost": "medio, solo su un sottoinsieme",
                "what": "campi decodificati (HTTP, DNS, TLS) di un host, flusso o intervallo", "options": {"scope": "host / intervallo di tempo / filtro di visualizzazione"}},
     "suricata": {"label": "Suricata", "levels": ["L3", "L4", "L7"], "requires": [], "cost": "alto",
-                 "what": "allarmi a firma (ET Open) sul traffico IP; nessun valore sul livello 2", "options": {}},
+                 "what": "allarmi a firma (regole ET Open, scaricate la prima volta e poi riusate) sul traffico IP; risultati nella scheda «Suricata»; nessun valore sul livello 2",
+                 "options": {"update_rules": "scarica/aggiorna le regole (serve internet, solo per questo passaggio)"}},
+    "yara": {"label": "YARA", "levels": ["L3", "L4", "L7"], "requires": [], "cost": "medio (dipende dal numero di file)",
+             "what": "estrae i file trasferiti (da files.log di Zeek) e li scansiona con le regole YARA attive, scelte nella scheda «YARA»; i riscontri compaiono tra i Problemi (id Y…) e nella scheda File; i file estratti si cancellano subito",
+             "options": {}},
 }
 
 
@@ -722,6 +745,9 @@ def tool_available(name: str) -> tuple[bool, str]:
         return (docker_ok(), "Docker non risponde (Docker Desktop avviato?)")
     if name == "suricata":
         return (docker_ok(), "Docker non risponde (Docker Desktop avviato?)")
+    if name == "yara":
+        import yarascan
+        return (yarascan.available(), "yara-python non è installato: pip install yara-python e riavvia l'app")
     if name == "tshark":
         try:
             engine.find_tshark()
@@ -860,19 +886,65 @@ def run_tshark(work: Path, pcap: Path, options: dict, notify) -> dict:
     return {"rows": seen, "secs": round(time.perf_counter() - t0, 1), "scope": scope, "truncated": seen >= int(options.get("limit") or 500_000)}
 
 
+SURI_RULES_DIR = Path(os.getenv("SURICATA_RULES_DIR") or Path(__file__).resolve().parent / "suricata_rules")
+_rules_cache: dict = {}
+
+
+def suri_rules_info() -> dict:
+    """Regole ET Open già scaricate (cartella suricata_rules/): quante, e quando. Senza regole Suricata gira ma non genera MAI allarmi."""
+    f = SURI_RULES_DIR / "rules" / "suricata.rules"
+    try:
+        mt = f.stat().st_mtime
+    except OSError:
+        return {"present": False, "n": 0, "updated": None}
+    if _rules_cache.get("mt") != mt:
+        n = 0
+        with f.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                t = line.strip()
+                if t and not t.startswith("#"):
+                    n += 1
+        _rules_cache.update(mt=mt, n=n)
+    return {"present": _rules_cache["n"] > 0, "n": _rules_cache["n"], "updated": mt}
+
+
+def update_suricata_rules() -> dict:
+    """Scarica le regole con `suricata-update` (unico passaggio con rete) usando le fonti scelte nella scheda Suricata (di default ET Open)."""
+    import suricata_rules as sr
+    st = sr.load_state()
+    sr.apply_sources(st["enabled"], st["custom"], offline=False)
+    return suri_rules_info()
+
+
+def parse_suri_rules(text: str) -> tuple[int | None, int]:
+    """(regole caricate, regole fallite) dal log di Suricata, None se il log non lo dice."""
+    m = re.search(r"(\d+) rules successfully loaded, (\d+) rules failed", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, 0)
+
+
 def run_suricata(work: Path, pcap: Path, options: dict, notify) -> dict:
     t0 = time.perf_counter()
     scope = options.get("scope") or {}
+    rules = suri_rules_info()
+    if options.get("update_rules") or not rules["present"]:
+        rules = update_suricata_rules()
     sub, _ = write_scope_pcap(pcap, work, scope, work / "scope_suri.pcap")
     out_dir = work / "suricata"
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir()
-    cmd = ["docker", "run", "--rm", "--name", cancel.container_name(), "--network", "none", "--mount", f"type=bind,source={sub},target=/data/input.pcap,readonly",
-           "--mount", f"type=bind,source={out_dir},target=/out", SURICATA_IMAGE, "-r", "/data/input.pcap", "-l", "/out", "-k", "none"]
+    inner = ("suricata -v -c /etc/suricata/suricata.yaml -S /var/lib/suricata/rules/suricata.rules -r /data/input.pcap -l /out -k none 2>&1")
+    cmd = ["docker", "run", "--rm", "--name", cancel.container_name(), "--network", "none", "--entrypoint", "/bin/sh",
+           "--mount", f"type=bind,source={sub},target=/data/input.pcap,readonly", "--mount", f"type=bind,source={out_dir},target=/out",
+           "--mount", f"type=bind,source={SURI_RULES_DIR.resolve()},target=/var/lib/suricata,readonly", SURICATA_IMAGE, "-c", inner]
     res = cancel.run(cmd)
     eve = out_dir / "eve.json"
+    log = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or not eve.exists():
-        raise RuntimeError(f"Suricata fallito: {(res.stderr or res.stdout).strip()[-1200:]}")
+        raise RuntimeError(f"Suricata fallito: {log.strip()[-1200:]}")
+    loaded, failed = parse_suri_rules(log)
+    if loaded == 0:
+        raise RuntimeError("Suricata non ha caricato nessuna regola, quindi non può generare allarmi. Riprova con «scarica/aggiorna le regole». "
+                           f"Log: {log.strip()[-500:]}")
     rows = []
     with eve.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -889,8 +961,14 @@ def run_suricata(work: Path, pcap: Path, options: dict, notify) -> dict:
                 epoch = dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
             except Exception:
                 epoch = None
+            extra = {k: e[k] for k in ("http", "dns", "tls", "smtp", "ssh", "fileinfo", "flow", "direction", "pkt_src", "community_id", "vlan") if e.get(k)}
+            if a.get("metadata"):
+                extra["metadata"] = a["metadata"]
+            extra_s = json.dumps(extra, ensure_ascii=False)
             rows.append((epoch, e.get("src_ip"), e.get("dest_ip"), e.get("src_port"), e.get("dest_port"), e.get("proto"),
-                         a.get("signature"), a.get("category"), a.get("severity"), a.get("signature_id")))
+                         a.get("signature"), a.get("category"), a.get("severity"), a.get("signature_id"),
+                         e.get("flow_id"), e.get("pcap_cnt"), a.get("rev"), a.get("action"), e.get("app_proto"),
+                         (e.get("payload_printable") or "")[:2000], extra_s[:6000] if len(extra_s) > 6000 else extra_s))
     path, tmp = work / "packets.duckdb", work / "packets.tmp"
     if not path.exists():
         duckdb.connect(str(path)).close()
@@ -899,15 +977,16 @@ def run_suricata(work: Path, pcap: Path, options: dict, notify) -> dict:
     with duckdb.connect(str(tmp)) as db:
         db.execute("DROP TABLE IF EXISTS suricata_alerts")
         db.execute("CREATE TABLE suricata_alerts (ts DOUBLE, src_ip VARCHAR, dst_ip VARCHAR, src_port INTEGER, dst_port INTEGER, proto VARCHAR, "
-                   "signature VARCHAR, category VARCHAR, severity INTEGER, sid BIGINT)")
+                   "signature VARCHAR, category VARCHAR, severity INTEGER, sid BIGINT, flow_id BIGINT, pcap_cnt BIGINT, rev INTEGER, action VARCHAR, "
+                   "app_proto VARCHAR, payload_text VARCHAR, extra VARCHAR)")
         if rows:
-            db.executemany("INSERT INTO suricata_alerts VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+            db.executemany("INSERT INTO suricata_alerts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     with file_lock:
         _replace(tmp, path)
     shutil.rmtree(out_dir, ignore_errors=True)
     (work / "scope_suri.pcap").unlink(missing_ok=True)
     notify(layers_rev=time.time())
-    return {"rows": len(rows), "secs": round(time.perf_counter() - t0, 1), "scope": scope}
+    return {"rows": len(rows), "secs": round(time.perf_counter() - t0, 1), "scope": scope, "rules": loaded if loaded is not None else rules["n"], "rules_failed": failed}
 
 
 RUNNERS = {"zeek": run_zeek, "tshark": run_tshark, "suricata": run_suricata}
@@ -919,6 +998,8 @@ def check_tool(work: Path, name: str, options: dict) -> None:
     ok, why = tool_available(name)
     if not ok:
         raise ValueError(f"{TOOLS[name]['label']} non disponibile: {why}")
+    if name == "yara":
+        return  # i requisiti (Zeek, regole attive) li controlla l'API, che conosce l'analisi
     have = set(loaded(work))
     if name == "zeek" and not ({"L3", "L4", "L7"} & have):
         raise ValueError("Zeek lavora sui livelli caricati: carica prima almeno il livello 3")

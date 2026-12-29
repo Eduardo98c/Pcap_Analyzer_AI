@@ -1,7 +1,7 @@
 "use strict";
 // Modalità «a livelli»: schede Livelli, Grafici e Pattern. Script classico che condivide i globali di app.js (el, btn, api, post, put, state, hbars, donut, columns, human, num, COLORS).
 // Tutto il testo che arriva dalla cattura si scrive con textContent, mai con innerHTML.
-const LV_TABS = ["Livelli", "Grafici", "Pattern"];
+const LV_TABS = ["Livelli", "Grafici", "Pattern", "Suricata"];
 const LV_NEEDS_ZEEK = ["Log Zeek", "Rete"];
 const LV_SOFT_ZEEK = ["Riepilogo", "Host", "File"];  // funzionano anche senza Zeek, dai pacchetti caricati (con Zeek hanno più dettagli)
 const LV_NEEDS_INDEX = ["Pacchetti", "Livello 2", "Wi-Fi"];
@@ -19,8 +19,13 @@ function lvBlocked(text) {
 // chiamato da draw(): ritorna i nodi da mostrare, oppure null per proseguire normalmente
 async function lvDraw() {
   if (!lvIsLayered()) return null;
-  const t = state.tab, job = state.job;
-  if (!state.findings && ["Livelli", "Grafici", "Pattern"].includes(t) && job.index === "pronto" && !lvState.fetching) {
+  const hub = HUB_INNER[state.tab] ? state.tab : null;  // «Rilevamenti» e «Dati»: la scheda interna decide quale pagina mostrare
+  const r = await lvDrawCore(hub ? HUB_INNER[hub]() : state.tab);
+  return r && hub ? [hubBar(hub), ...r] : r;
+}
+async function lvDrawCore(t) {
+  const job = state.job;
+  if (!state.findings && ["Livelli", "Grafici", "Pattern", "Suricata"].includes(t) && job.index === "pronto" && !lvState.fetching) {
     // il numero accanto a «Problemi» si aggiorna anche restando su queste schede (prima restava quello vecchio o spariva)
     lvState.fetching = true;
     api(`/api/jobs/${job.id}/findings`).then(f => { if (state.job?.id === job.id && !state.findings) { state.findings = f; menu(); } }).catch(() => {}).finally(() => { lvState.fetching = false; });
@@ -28,6 +33,8 @@ async function lvDraw() {
   if (t === "Livelli") return lvLevelsPage();
   if (t === "Grafici") return lvChartsPage();
   if (t === "Pattern") return lvPatternsPage();
+  if (t === "Suricata") return lvSuricataPage();
+  if (t === "YARA") return yaraPage();
   if (LV_SOFT_ZEEK.includes(t) && job.zeek !== "pronto") {
     const have = new Set((await api(`${lvApi(job.id)}/layers`)).levels.filter(l => l.loaded).map(l => l.id));
     const names = {L2: "livello 2", L3: "livello 3", L4: "livello 4", L7: "livello 7"};
@@ -58,7 +65,7 @@ function lvWatch(id) {
     try {
       const info = await api(`${lvApi(id)}/layers`);
       if (info.running?.status === "in corso") {
-        if (state.tab === "Livelli") draw(); else lvWatch(id);
+        if (state.tab === "Dati" && hubDataView() === "livelli") draw(); else lvWatch(id);
       } else await lvSettled(id, info.running);
     } catch (_) { lvWatch(id); }
   }, 1200);
@@ -150,10 +157,17 @@ function lvToolCard(id, t, info, busy, msg) {
     row.append(f.preset);
     if (!l7) box.append(el("small", {textContent: "Con L7 non caricato Zeek produce solo i log di connessione: carica L7 per http, dns, ssl, file."}));
   }
-  row.append(field("host", "solo host (IP, richiede L3)", {size: 18}), field("start", "da (epoch)", {size: 12}), field("end", "a (epoch)", {size: 12}));
+  if (t.id === "suricata") {
+    const ri = t.rules_info || {};
+    box.append(el("small", {className: ri.present ? "" : "warn", textContent: ri.present ? `Regole ET Open: ${num(ri.n)} · scaricate il ${when(ri.updated)}` : "Regole ET Open non ancora scaricate: al primo avvio le scarico io (serve internet solo per quel passaggio). Senza regole Suricata non genera allarmi."}));
+    f.update_rules = el("input", {type: "checkbox"});
+    box.append(el("label", {className: "inline"}, f.update_rules, " scarica/aggiorna le regole prima di avviare"));
+  }
+  if (t.id === "yara") box.append(el("small", {textContent: `Regole YARA attive: ${num(t.rules || 0)}. `}), btn("Scegli le regole (scheda YARA)", () => go("YARA")));
+  else row.append(field("host", "solo host (IP, richiede L3)", {size: 18}), field("start", "da (epoch)", {size: 12}), field("end", "a (epoch)", {size: 12}));
   if (t.id === "tshark") row.append(field("filter", "filtro tshark (es. http)", {size: 18}), field("limit", "righe max", {size: 8, value: "200000"}));
   box.append(row);
-  const status = t.status === "pronto" ? `✓ applicato · ${num(t.rows)} righe · ${lvSecs(t.secs)}${t.scope && Object.values(t.scope).some(Boolean) ? " · su una parte" : ""}` : t.status === "in corso" ? "in corso…" : t.status === "errore" ? `errore: ${t.error}` : "non applicato";
+  const status = t.status === "pronto" ? `✓ applicato · ${num(t.rows)} ${t.id === "suricata" ? "allarmi" : t.id === "yara" ? "riscontri" : "righe"} · ${lvSecs(t.secs)}${t.id === "suricata" && t.rules ? ` · ${num(t.rules)} regole` : ""}${t.scope && Object.values(t.scope).some(Boolean) ? " · su una parte" : ""}` : t.status === "in corso" ? "in corso…" : t.status === "errore" ? `errore: ${t.error}` : "non applicato";
   box.append(el("div", {textContent: status, className: t.status === "pronto" ? "lvok" : "lvoff"}));
   if (missing.length) box.append(el("small", {className: "warn", textContent: `Richiede prima il livello ${missing.join(", ")}`}));
   const pers = el("input", {type: "checkbox", checked: t.persistent, disabled: t.status !== "pronto", onchange: async ev => { await post(`${lvApi(id)}/layers/persist`, {names: [t.id], value: ev.target.checked}); }});
@@ -166,6 +180,7 @@ function lvToolCard(id, t, info, busy, msg) {
     if (f.preset) body.preset = f.preset.value;
     if (f.filter?.value.trim()) body.filter = f.filter.value.trim();
     if (f.limit?.value) body.limit = Number(f.limit.value);
+    if (f.update_rules?.checked) body.update_rules = true;
     try { await post(`${lvApi(id)}/tools/${t.id}/run`, body); draw(); } catch (e) { msg.set(e.message, true); }
   }, "primary"), ...(t.status === "pronto" ? [btn("Rimuovi", async () => { try { await api(`${lvApi(id)}/tools/${t.id}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}); draw(); } catch (e) { msg.set(e.message, true); } })] : []),
     el("label", {className: "inline"}, pers, " persistente")));
@@ -175,7 +190,7 @@ function lvToolCard(id, t, info, busy, msg) {
 }
 
 // ---- grafici
-const LVCOLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#ca8a04", "#0891b2", "#dc2626", "#64748b"];
+const LVCOLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#ca8a04", "#0891b2", "#dc2626", "#8394b0"];
 function lvLine(data, height = 150) {
   const W = 640, H = height, pad = 26, names = Object.keys(data.series);
   const max = Math.max(1, ...names.flatMap(n => data.series[n]));
@@ -250,7 +265,7 @@ async function lvNetMap(id) {
   if (!data.nodes.length) return [el("p", {textContent: "Nessun collegamento IP nei dati caricati."})];
   const graph = graphView(data.nodes, data.edges, {
     size: v => v.bytes, weight: e => e.bytes,
-    color: v => v.severity ? SEVCOL[v.severity] : v.internal ? "#2563eb" : "#64748b",
+    color: v => v.severity ? SEVCOL[v.severity] : v.internal ? "#2563eb" : "#8394b0",
     label: v => v.id, always: v => !!v.severity,
     edgeTitle: e => `${e.source} ↔ ${e.target} · ${num(e.conns)} pacchetti · ${human(e.bytes)}`,
     nodeTitle: v => `${v.id} · ${num(v.conns)} pacchetti`,
@@ -320,3 +335,151 @@ function lvRulesEditor(id, data) {
 }
 
 window.lvDraw = lvDraw;
+
+
+// ---- scheda «Suricata»: allarmi a firma per gravità, firma e coppia di host, con elenco filtrabile
+const lvSuri = {tab: "allarmi", sig: "", ip: "", sev: 0, limit: 200};
+const lvSuriR = {q: "", classtype: "", action: "", offset: 0, limit: 100};
+const SURI_SEV = {1: ["alta", "#dc2626"], 2: ["media", "#ea580c"], 3: ["bassa", "#ca8a04"]};
+async function lvSuriAlerts() {
+  const id = state.job.id, q = new URLSearchParams({sig: lvSuri.sig, ip: lvSuri.ip, sev: lvSuri.sev, limit: lvSuri.limit});
+  const d = await api(`${lvApi(id)}/suricata?${q}`);
+  const out = [el("p", {className: "muted", textContent: "Allarmi a firma di Suricata (regole ET Open) sul traffico IP caricato. Sono segnalazioni da verificare, non prove: una firma può scattare su traffico lecito."})];
+  if (!d.ready) {
+    const why = d.status === "errore" ? `Suricata è finito in errore: ${d.error}` : d.status === "in corso" ? "Suricata è in esecuzione…"
+      : "Suricata non è ancora stato applicato a questa analisi.";
+    out.push(el("div", {className: "card"}, el("h3", {textContent: "Nessun risultato"}), el("p", {textContent: why}),
+      el("p", {className: "muted", textContent: d.rules_info?.present ? `Regole ET Open pronte: ${num(d.rules_info.n)}.` : "Le regole ET Open si scaricano da sole al primo avvio (serve internet solo per quel passaggio)."}),
+      btn("Apri «Livelli» per applicare Suricata", () => { state.tab = "Livelli"; draw(); }, "primary")));
+    return out;
+  }
+  const sevName = n => (SURI_SEV[n] || ["?", "#8394b0"])[0];
+  const badge = n => el("span", {textContent: sevName(n), style: `background:${(SURI_SEV[n] || ["", "#8394b0"])[1]};color:#fff;border-radius:8px;padding:1px 8px;font-size:12px`});
+  const tbl = (heads, rows) => el("div", {className: "scroll", style: "max-height:380px"}, el("table", {}, el("thead", {}, el("tr", {}, ...heads.map(h => el("th", {textContent: h})))), el("tbody", {}, ...rows)));
+  const filt = (k, v) => () => { lvSuri[k] = v; draw(); };
+  out.push(el("div", {className: "cards"},
+    el("div", {className: "card"}, el("h3", {textContent: `${num(d.total)} allarmi`}), el("p", {textContent: `${num(d.n_signatures)} firme · regole usate: ${num(d.rules || d.rules_info?.n || 0)} · ${lvSecs(d.secs)}${d.scope && Object.values(d.scope).some(Boolean) ? " · su una parte del file" : ""}`}),
+      ...d.by_severity.map(x => el("div", {}, badge(x.severity), el("span", {textContent: ` ${num(x.n)}`}), " ", btn("filtra", filt("sev", x.severity))))),
+    el("div", {className: "card"}, el("h3", {textContent: "Cosa farne"}), el("p", {textContent: "Clicca una firma o una coppia di host per filtrare l'elenco. «Chiedi all'IA» manda all'assistente le firme più gravi con i dati, perché le spieghi e dica cosa controllare."}),
+      btn("Chiedi all'IA di commentarle", () => askAssistant("Commenta gli allarmi di Suricata di questa analisi: quali sono più credibili, quali probabili falsi positivi, e cosa controllare per ciascuno. Usa interroga_dati sulla tabella suricata_alerts."), "primary"))));
+  if (lvSuri.sig || lvSuri.ip || lvSuri.sev) out.push(el("div", {className: "toolbar"}, el("span", {textContent: `Filtro: ${[lvSuri.sig && `firma «${lvSuri.sig}»`, lvSuri.ip && `host ${lvSuri.ip}`, lvSuri.sev && `gravità ${sevName(lvSuri.sev)}`].filter(Boolean).join(", ")} · ${num(d.filtered)} allarmi `}),
+    btn("Azzera filtro", () => { lvSuri.sig = ""; lvSuri.ip = ""; lvSuri.sev = 0; draw(); })));
+  out.push(el("h2", {textContent: "Firme"}), tbl(["Gravità", "Firma", "Categoria", "Allarmi", "Origini", "Bersagli", "Primo", "Ultimo", "Esempio", ""],
+    d.signatures.map(x => el("tr", {}, el("td", {}, badge(x.severity)), el("td", {textContent: x.signature}), el("td", {textContent: x.category || ""}), el("td", {textContent: num(x.n)}),
+      el("td", {textContent: num(x.sources)}), el("td", {textContent: num(x.targets)}), el("td", {textContent: x.first ? when(x.first) : ""}), el("td", {textContent: x.last ? when(x.last) : ""}),
+      el("td", {textContent: `${x.src} → ${x.dst}${x.port ? ":" + x.port : ""}`}), el("td", {}, btn("Elenco", filt("sig", x.signature)))))));
+  out.push(el("h2", {textContent: "Coppie di host"}), tbl(["Gravità", "Origine", "Bersaglio", "Allarmi", "Firme diverse", ""],
+    d.pairs.map(x => el("tr", {}, el("td", {}, badge(x.severity)), el("td", {textContent: x.src}), el("td", {textContent: x.dst}), el("td", {textContent: num(x.n)}), el("td", {textContent: num(x.signatures)}),
+      el("td", {}, btn("Elenco", filt("ip", x.src), ""), " ", btn("Pacchetti", () => { state.pk = {page: 0, ip: x.src, peer: x.dst}; go("Pacchetti"); }))))));
+  out.push(el("h2", {textContent: `Elenco allarmi (${num(d.alerts.length)} di ${num(d.filtered)})`}), tbl(["Ora", "Gravità", "Origine", "Bersaglio", "Proto", "Applicazione", "Firma"],
+    d.alerts.map(x => el("tr", {className: "click", title: "Clicca per i dettagli e per aprire il pacchetto che ha fatto scattare l'allarme", onclick: () => lvSuriDetail(x)}, el("td", {textContent: x.ts ? when(x.ts) : ""}), el("td", {}, badge(x.severity)), el("td", {textContent: `${x.src}${x.src_port ? ":" + x.src_port : ""}`}),
+      el("td", {textContent: `${x.dst}${x.dst_port ? ":" + x.dst_port : ""}`}), el("td", {textContent: x.proto || ""}), el("td", {textContent: x.app_proto || ""}), el("td", {textContent: x.signature})))));
+  if (d.filtered > d.alerts.length) out.push(btn("Mostra altri 500", () => { lvSuri.limit += 500; draw(); }));
+  return out;
+}
+
+
+// Dettaglio di un allarme: campi di Suricata, regola e collegamento al pacchetto (e alla conversazione) che l'ha fatto scattare.
+async function lvSuriDetail(x) {
+  const pre = $("#detail pre"), tools = $("#detail-tools");
+  pre.textContent = "Carico…";
+  tools.replaceChildren();
+  $("#detail").showModal();
+  try {
+    const d = await api(`${lvApi(state.job.id)}/suricata/alert/${x.id}`), a = d.alert, e = d.extra || {};
+    const L = [`Allarme Suricata · SID ${a.sid ?? "?"}${a.rev != null ? ` rev ${a.rev}` : ""}`, "", a.signature || "", ""];
+    const row = (k, v) => { if (v !== null && v !== undefined && v !== "") L.push(`${k.padEnd(18)}${v}`); };
+    row("Ora (UTC)", a.ts ? when(a.ts) : "");
+    row("Gravità", `${a.severity ?? "?"} (1 = alta, 3 = bassa)`);
+    row("Azione", a.action);
+    row("Categoria", a.category);
+    row("Protocollo", [a.proto, a.app_proto].filter(Boolean).join(" / "));
+    row("Origine", `${a.src_ip}${a.src_port != null ? ":" + a.src_port : ""}`);
+    row("Bersaglio", `${a.dst_ip}${a.dst_port != null ? ":" + a.dst_port : ""}`);
+    row("Flusso (Suricata)", a.flow_id);
+    row("Direzione", e.direction);
+    for (const k of ["http", "dns", "tls", "smtp", "ssh", "fileinfo", "flow", "metadata"]) if (e[k]) { L.push("", `— ${k} —`); for (const [kk, vv] of Object.entries(e[k])) row("  " + kk, typeof vv === "object" ? JSON.stringify(vv) : vv); }
+    if (a.payload_text) L.push("", "— Contenuto che ha fatto scattare la regola —", a.payload_text);
+    if (d.rule) L.push("", "— Regola —", d.rule);
+    L.push("", d.frame != null ? `Pacchetto nel file: n. ${d.frame}${d.frame_exact ? "" : " (il più vicino per orario)"}.` : "Pacchetto non trovato nell'indice: carica i livelli 3 e 4 per poterlo aprire (puoi comunque vedere la conversazione).");
+    pre.textContent = L.join("\n");
+    const flow = {ip: d.packet_filter.ip, peer: d.packet_filter.peer, proto: d.packet_filter.proto || "", ...(d.packet_filter.port != null ? {port: d.packet_filter.port} : {})};
+    tools.replaceChildren(el("div", {className: "toolbar"},
+      ...(d.frame != null ? [btn(`Apri il pacchetto n. ${d.frame}`, () => showPacket(d.frame), "primary")] : []),
+      btn("Conversazione (pacchetti)", () => { $("#detail").close(); state.pk = {page: 0, ...d.packet_filter}; go("Pacchetti"); }, d.frame != null ? "" : "primary"),
+      btn("Tutti gli allarmi di questo host", () => { $("#detail").close(); lvSuri.sig = ""; lvSuri.sev = 0; lvSuri.ip = a.src_ip; draw(); }),
+      btn("Segnala come problema", () => { $("#detail").close(); openProblemForm(flow); }),
+      pin("Aggiungi l'allarme al fascicolo", "nota", `Suricata ${a.sid ?? ""}: ${a.signature || ""}`.slice(0, 120), () => L.join("\n").slice(0, 2500), "", [a.src_ip, a.dst_ip].filter(Boolean))));
+  } catch (err) { pre.textContent = err.message; }
+}
+
+async function lvSuricataPage() {
+  const strip = el("div", {className: "subtabs"}, ...[["allarmi", "Allarmi"], ["regole", "Regole (scarica, sfoglia, elimina)"]].map(([k, l]) =>
+    el("button", {className: k === lvSuri.tab ? "active" : "", textContent: l, onclick: () => { lvSuri.tab = k; draw(); }})));
+  return [strip, ...(lvSuri.tab === "regole" ? await lvSuriRules() : await lvSuriAlerts())];
+}
+
+// segue l'operazione in background sulle regole (download, ricostruzione) e ridisegna a fine lavoro
+function lvSuriWatch(box, pre) {
+  const tick = async () => {
+    if (state.tab !== "Rilevamenti" || hubDetView() !== "suricata" || lvSuri.tab !== "regole") return;
+    let o;
+    try { o = await api("/api/suricata/op"); } catch (e) { return; }
+    box.textContent = o.status === "in corso" ? `${o.what}… (${Math.round(Date.now() / 1000 - o.started)} s: la prima volta può richiedere qualche minuto)` : o.status === "errore" ? `Errore: ${o.error}` : o.status === "pronto" ? `${o.what}: fatto (${o.secs} s).` : "";
+    box.className = o.status === "errore" ? "warn" : "note";
+    if (o.log && pre) pre.textContent = o.log;
+    if (o.status === "in corso") setTimeout(tick, 2000); else if (o.status === "pronto" && !box.dataset.done) { box.dataset.done = "1"; draw(); }
+  };
+  tick();
+}
+
+async function lvSuriRules() {
+  const [src, rl] = await Promise.all([api("/api/suricata/sources"), api(`/api/suricata/rules?${new URLSearchParams(lvSuriR)}`)]);
+  const out = [], msg = msgLine(), opBox = el("p", {className: "note"}), logBox = el("pre", {style: "max-height:160px;overflow:auto;font-size:12px"});
+  const ri = src.rules_info, sel = new Set(src.items.filter(x => x.enabled).map(x => x.id)), busy = src.op.status === "in corso";
+  const startOp = async (url, body) => { try { await post(url, body); opBox.dataset.done = ""; lvSuriWatch(opBox, logBox); } catch (e) { opBox.className = "warn"; opBox.textContent = e.message; } };
+  out.push(el("div", {className: "card"}, el("h3", {textContent: ri.present ? `${num(ri.n)} regole attive` : "Nessuna regola scaricata"}),
+    el("p", {textContent: ri.present ? `Ultimo aggiornamento: ${when(ri.updated).slice(0, 16)} UTC · eliminate da te: ${num(rl.deleted)} (restano fuori anche dopo gli aggiornamenti).` : "Scegli le fonti qui sotto e premi «Scarica / aggiorna le selezionate»: serve internet solo per questo passaggio. L'analisi vera gira sempre senza rete."}),
+    src.docker ? "" : el("p", {className: "warn", textContent: "Docker non risponde: serve Docker Desktop acceso per scaricare le regole."}),
+    src.applied ? el("small", {textContent: `Fonti dell'ultimo scaricamento: ${[...(src.applied.enabled || []), ...(src.applied.custom || [])].join(", ")}${src.applied.offline ? " (ricostruite dalla cache)" : ""}`}) : ""));
+  // fonti
+  const boxes = new Map();
+  const rows = src.items.map(x => { const b = el("input", {type: "checkbox", checked: sel.has(x.id)}); boxes.set(x.id, b);
+    return el("tr", {}, el("td", {}, b), el("td", {}, el("b", {textContent: x.id}), el("br"), el("small", {textContent: x.vendor})), el("td", {textContent: x.summary}), el("td", {textContent: x.license})); });
+  const chosen = () => [...boxes].filter(([, b]) => b.checked).map(([k]) => k);
+  const cname = el("input", {placeholder: "nome (es. mia-fonte)", size: 16}), curl = el("input", {placeholder: "https://…/regole.rules o .tar.gz", size: 40});
+  out.push(el("div", {className: "card"}, el("h3", {textContent: "Fonti di regole"}),
+    el("p", {textContent: `Elenco: ${src.catalog_source}${src.catalog_at ? " · " + when(src.catalog_at).slice(0, 10) : ""}. Spunta quelle che vuoi: «Scarica» le installa e le unisce; togliere la spunta e riapplicare le toglie (anche senza internet, dalla cache). Più fonti = più allarmi e più falsi positivi.`}),
+    el("div", {className: "scroll", style: "max-height:340px"}, el("table", {}, el("thead", {}, el("tr", {}, ...["", "Fonte", "Cosa contiene", "Licenza"].map(h => el("th", {textContent: h})))), el("tbody", {}, ...rows))),
+    ...(src.custom.length ? [el("div", {}, el("b", {textContent: "Fonti personalizzate: "}), ...src.custom.map(c => el("span", {}, el("code", {textContent: `${c.name} → ${c.url}`}), " ",
+      btn("Rimuovi", () => startOp("/api/suricata/sources/apply", {enabled: chosen(), custom: src.custom.filter(x => x.name !== c.name), offline: true})), " ")))] : []),
+    el("div", {className: "toolbar"}, btn("Scarica / aggiorna le selezionate", () => startOp("/api/suricata/sources/apply", {enabled: chosen(), custom: src.custom}), "primary"),
+      btn("Ricostruisci dalla cache (senza internet)", () => startOp("/api/suricata/sources/apply", {enabled: chosen(), custom: src.custom, offline: true})),
+      btn("Aggiorna l'elenco delle fonti", () => startOp("/api/suricata/sources/refresh"))),
+    el("div", {className: "toolbar"}, el("label", {textContent: "Fonte personalizzata (URL): "}), cname, curl, btn("Aggiungi e scarica", () => {
+      if (!cname.value.trim() || !curl.value.trim()) { opBox.className = "warn"; opBox.textContent = "Scrivi nome e indirizzo"; return; }
+      startOp("/api/suricata/sources/apply", {enabled: chosen(), custom: [...src.custom, {name: cname.value.trim(), url: curl.value.trim()}]});
+    })), opBox, logBox));
+  if (busy) lvSuriWatch(opBox, logBox);
+  // elenco e eliminazione
+  if (ri.present) {
+    const q = el("input", {type: "search", placeholder: "testo, SID o classtype", value: lvSuriR.q, size: 28});
+    const cls = el("select", {}, el("option", {value: "", textContent: "tutte le categorie"}), ...rl.classtypes.map(([c, n]) => el("option", {value: c, textContent: `${c} (${num(n)})`, selected: c === lvSuriR.classtype})));
+    const act = el("select", {}, ...[["", "ogni azione"], ["alert", "alert"], ["drop", "drop"]].map(([v, t]) => el("option", {value: v, textContent: t, selected: v === lvSuriR.action})));
+    const go1 = () => { lvSuriR.q = q.value.trim(); lvSuriR.classtype = cls.value; lvSuriR.action = act.value; lvSuriR.offset = 0; draw(); };
+    q.onkeydown = ev => { if (ev.key === "Enter") go1(); };
+    const filtered = lvSuriR.q || lvSuriR.classtype || lvSuriR.action;
+    const del = async (body, what) => { if (!confirm(`${what}\n\nLe regole eliminate restano fuori anche dopo i prossimi aggiornamenti (puoi ripristinarle).`)) return; await msg.run(() => post("/api/suricata/rules/delete", body), r => `${num(r.removed)} regole eliminate.`); draw(); };
+    const tr = rl.items.map(r => el("tr", {title: r.rule}, el("td", {textContent: r.sid}), el("td", {textContent: r.action}), el("td", {textContent: r.proto}), el("td", {textContent: r.classtype}), el("td", {textContent: r.msg}),
+      el("td", {}, btn("Elimina", () => del({sids: [r.sid]}, `Eliminare la regola ${r.sid}?\n${r.msg}`)))));
+    out.push(el("div", {className: "card"}, el("h3", {textContent: `Regole (${num(rl.filtered)}${filtered ? " col filtro" : ""} su ${num(rl.total)})`}),
+      el("div", {className: "toolbar"}, q, cls, act, btn("Cerca", go1, "primary"), btn("Azzera", () => { Object.assign(lvSuriR, {q: "", classtype: "", action: "", offset: 0}); draw(); }),
+        ...(filtered && rl.filtered ? [btn(`Elimina le ${num(rl.filtered)} regole del filtro`, () => del({filter: {q: lvSuriR.q, classtype: lvSuriR.classtype, action: lvSuriR.action}}, `Eliminare TUTTE le ${num(rl.filtered)} regole che corrispondono al filtro?`))] : []),
+        ...(rl.deleted ? [btn(`Ripristina le ${num(rl.deleted)} eliminate`, () => startOp("/api/suricata/rules/restore"))] : [])),
+      el("div", {className: "scroll", style: "max-height:460px"}, el("table", {}, el("thead", {}, el("tr", {}, ...["SID", "Azione", "Proto", "Categoria", "Messaggio", ""].map(h => el("th", {textContent: h})))), el("tbody", {}, ...tr))),
+      el("div", {className: "toolbar"}, btn("← Precedenti", () => { lvSuriR.offset = Math.max(0, lvSuriR.offset - lvSuriR.limit); draw(); }), el("span", {textContent: ` ${num(rl.offset + 1)}–${num(rl.offset + rl.items.length)} `}),
+        btn("Successive →", () => { if (rl.offset + rl.items.length < rl.filtered) { lvSuriR.offset += lvSuriR.limit; draw(); } })),
+      el("small", {textContent: "Passa il mouse su una riga per leggere la regola intera."}), msg));
+  }
+  return out;
+}

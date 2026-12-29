@@ -312,3 +312,107 @@ def generate(size: str, seed: int, pcaps: Path, truth_dir: Path) -> tuple[Path, 
              "note": "falsi amici (non devono comparire): monitoraggio 10.20.0.50, backup 10.20.1.30→10.20.1.40, git SSH di " + dev + ", nomi DNS lunghi CDN di " + clients[5]}
     (truth_dir / f"{name}.json").write_text(json.dumps(truth, indent=2, ensure_ascii=False), encoding="utf-8")
     return pcaps / f"{name}.pcap", n
+
+
+def generate_sweep(seed: int, pcaps: Path, truth_dir: Path) -> tuple[Path, int]:
+    """Pcap «a soglie»: ogni famiglia di attacco è ripetuta a intensità crescente (ognuna con un attaccante diverso).
+    Il rapporto mostra, per famiglia, da quale intensità in su il tool la vede: è la curva di sensibilità, non un voto unico."""
+    b = Builder(seed)
+    rnd = b.rnd
+    span = 2 * 3600
+    DNS_S, WEB, FILE = "10.20.0.2", "10.20.1.10", "10.20.1.11"
+    clients = [f"10.20.2.{10 + i}" for i in range(60)]
+    ext = [f"{rnd.choice([23, 34, 52, 104, 142, 151, 172])}.{rnd.randint(1, 250)}.{rnd.randint(1, 250)}.{rnd.randint(2, 250)}" for _ in range(40)]
+    for _ in range(20000):  # fondo: web, DNS, file server
+        t = T0 + span * min(0.999, max(0.0, rnd.gauss(0.5, 0.28)))
+        c, sp = rnd.choice(clients), rnd.randint(1025, 65000)
+        k = rnd.random()
+        if k < 0.5:
+            b.dns(t, c, DNS_S, rnd.choice(["www.example.com", "cdn.shop.test", "api.social.test"]))
+            b.session(t + 0.05, c, rnd.choice(ext), sp, 443, bytes(rnd.getrandbits(8) for _ in range(300)), bytes(rnd.getrandbits(8) for _ in range(int(rnd.lognormvariate(7.5, 1.2)) % 20000 + 200)))
+        elif k < 0.8:
+            b.dns(t, c, DNS_S, rnd.choice(["www.example.com", "mail.corp.test"]))
+        else:
+            b.session(t, c, FILE, sp, 445, b"x" * 300, bytes(rnd.getrandbits(8) for _ in range(rnd.randint(500, 9000))))
+    attacks: list[dict] = []
+    ips: list[str] = []
+    victims: list[str] = []
+    counter = [0]
+
+    def attacker() -> str:
+        counter[0] += 1
+        ip = f"45.{40 + counter[0] // 250}.{counter[0] % 250}.{rnd.randint(2, 250)}"
+        ips.append(ip)
+        return ip
+
+    def add(family: str, label: str, param: str, match: str, who: list[str], order: int) -> None:
+        attacks.append({"match": match, "desc": f"{label} · {param}", "ips": who, "family": label, "param": param, "order": order})
+
+    for order, n in enumerate([5, 10, 15, 20, 30, 60]):  # forza bruta SSH
+        a, t = attacker(), T0 + rnd.uniform(0.1, 0.9) * span
+        for i in range(n):
+            t = b.session(t + 2, a, WEB, 30000 + i, 22, b"SSH-2.0-libssh_0.9\r\n" + b"x" * 60, b"SSH-2.0-OpenSSH_8\r\n")
+        add("ssh", "forza bruta SSH (tentativi)", str(n), r"(?i)forza bruta|brute|ssh", [a], order)
+    for order, n in enumerate([5, 10, 20, 50, 200, 1000]):  # scansione porte
+        a, t = attacker(), T0 + rnd.uniform(0.1, 0.9) * span
+        for i in range(n):
+            t += 0.01
+            b.tcp(t, a, FILE, 44444, 1 + i * (1000 // n or 1), 0x02)
+            b.tcp(t + 0.001, FILE, a, 1 + i * (1000 // n or 1), 44444, 0x14, 0, 1001)
+        add("scan", "scansione porte (porte provate)", str(n), r"(?i)scansion|port ?scan|ricognizione", [a], order)
+    order = 0
+    for count in (8, 12, 20, 50):  # beaconing: numero di contatti × jitter
+        for jit in (0.0, 0.2, 0.5, 0.8):
+            c2, c, t = attacker(), rnd.choice(clients), T0 + rnd.uniform(0.02, 0.4) * span
+            for i in range(count):
+                t = b.session(t, c, c2, 52000 + i, 443, bytes(rnd.getrandbits(8) for _ in range(120)), bytes(rnd.getrandbits(8) for _ in range(80)))
+                t += 60 * (1 + rnd.uniform(-jit, jit))
+            add("beacon", "beaconing ogni 60 s (contatti / jitter)", f"{count} / ±{int(jit * 100)}%", r"(?i)beacon|periodic|regolar|c2", [c2], order)
+            order += 1
+    for order, mb in enumerate([2, 10, 20, 40]):  # esfiltrazione
+        a, c = attacker(), rnd.choice(clients)
+        b.session(T0 + rnd.uniform(0.7, 0.95) * span, c, a, 45000 + order, 443, b"x" * (mb * 1_000_000), b"ok", rtt=0.004)
+        add("exfil", "upload verso l'esterno (MB)", str(mb), r"(?i)upload|esfiltr|asimmetr|trasferimento|dati", [a], order)
+    for order, n in enumerate([10, 30, 60, 150, 300]):  # tunnel DNS
+        c, t = rnd.choice(clients), T0 + rnd.uniform(0.1, 0.8) * span
+        for i in range(n):
+            b.dns(t + i * 1.5, c, DNS_S, "".join(rnd.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(50)) + f".t.tun{order}-evil.test")
+            b.dns(t + i * 1.5 + 0.7, c, DNS_S, "www.example.com")  # e DNS normale dello stesso client
+        add("dnstun", "tunnel DNS (query lunghe)", str(n), r"(?i)tunnel|dns", [c], order)
+    for order, n in enumerate([10, 30, 100, 400]):  # tunnel ICMP
+        a, c = attacker(), rnd.choice(clients)
+        t = T0 + rnd.uniform(0.1, 0.8) * span
+        for i in range(n):
+            b.icmp(t + i * 0.1, c, a, 8, 9, i, bytes(rnd.getrandbits(8) for _ in range(800)))
+        add("icmp", "tunnel ICMP (echo con payload grande)", str(n), r"(?i)icmp", [a], order)
+    for order, n in enumerate([1, 3, 10, 40]):  # attacchi web
+        a, t = attacker(), T0 + rnd.uniform(0.1, 0.9) * span
+        for i in range(n):
+            t = b.session(t + 2, a, WEB, 33000 + i, 80, b"GET /item.php?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users-- HTTP/1.1\r\nHost: shop.test\r\n\r\n", b"HTTP/1.1 404 Not Found\r\n\r\n")
+        add("web", "SQL injection (richieste)", str(n), r"(?i)sql|injection|web|attacc", [a], order)
+    for order, n in enumerate([100, 500, 2000, 8000]):  # SYN flood
+        t = T0 + rnd.uniform(0.1, 0.9) * span
+        for i in range(n):
+            t += 0.0005
+            b.tcp(t, f"{rnd.randint(11, 44)}.{rnd.randint(1, 250)}.{rnd.randint(1, 250)}.{rnd.randint(2, 250)}", f"10.20.1.{200 + order}", rnd.randint(1025, 65000), 80, 0x02)
+        victims.append(f"10.20.1.{200 + order}")
+        add("synflood", "SYN flood (SYN)", str(n), r"(?i)syn|flood|dos", [], order)
+    for order, hosts in enumerate([3, 6, 10, 20, 40]):  # password spraying RDP
+        a, t = attacker(), T0 + rnd.uniform(0.1, 0.9) * span
+        for h in range(hosts):
+            for k in range(3):
+                t = b.session(t + 1, a, f"10.20.{50 + order}.{h + 1}", 32000 + h * 3 + k, 3389, b"\x03\x00\x00\x2a" + b"x" * 40, b"\x03\x00\x00\x13" + b"y" * 10)
+            victims.append(f"10.20.{50 + order}.{h + 1}")
+        add("spray", "password spraying RDP (host)", str(hosts), r"(?i)rdp|3389|spray|forza bruta|ricognizione|scansion", [a], order)
+    for order, hosts in enumerate([3, 8, 15, 40]):  # movimento laterale SMB
+        c, t = clients[40 + order], T0 + rnd.uniform(0.1, 0.9) * span
+        for h in range(hosts):
+            t = b.session(t + 0.5, c, f"10.20.{70 + order}.{h + 1}", 47000 + h, 445, b"x" * 200, b"y" * 100)
+            victims.append(f"10.20.{70 + order}.{h + 1}")
+        add("lateral", "movimento laterale SMB (host)", str(hosts), r"(?i)smb|445|laterale|scansion|ricognizione|spraying", [c], order)
+
+    n = b.write(pcaps / "synth_soglie.pcap")
+    truth = {"kind": "synthetic", "complete": True, "sweep": True, "ips": ips, "domains": [], "urls": [], "hashes": [], "ok_hosts": sorted(set(victims)), "attacks": attacks,
+             "note": "pcap a soglie: ogni famiglia a intensità crescente; guarda la sezione «Soglie di rilevamento» del rapporto"}
+    (truth_dir / "synth_soglie.json").write_text(json.dumps(truth, indent=2, ensure_ascii=False), encoding="utf-8")
+    return pcaps / "synth_soglie.pcap", n

@@ -45,7 +45,8 @@ def _is_reply(db, src, dst, sport, dport, first) -> bool:
 
 
 def _period(ts: list[float]):
-    """(periodo mediano, quota di intervalli entro ±50% del periodo) ignorando i grandi vuoti iniziali/finali."""
+    """(periodo, quota di intervalli «regolari»). Prima il ritmo globale: intervalli entro ±50% della mediana. Se non basta, il ritmo LOCALE:
+    un beacon che cambia cadenza nel tempo (10 s, poi 100 s, poi 120 s) è regolare a tratti, non rispetto a un'unica mediana."""
     gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
     if len(gaps) < 9:
         return None, 0.0
@@ -53,7 +54,25 @@ def _period(ts: list[float]):
     if med <= 0:
         return None, 0.0
     ok = sum(1 for g in gaps if 0.5 * med <= g <= 1.5 * med)
+    if ok / len(gaps) >= 0.8:
+        return med, ok / len(gaps)
+    loc = [g for p, g in zip(gaps, gaps[1:]) if 0.5 * p <= g <= 1.5 * p]  # intervalli simili al precedente
+    if len(loc) >= 0.8 * (len(gaps) - 1) and len(loc) >= 9:
+        return statistics.median(loc), len(loc) / (len(gaps) - 1)
     return med, ok / len(gaps)
+
+
+def _dedupe_syn(rows) -> list[float]:
+    """Una connessione TCP = un SYN: i SYN ripetuti con la STESSA porta sorgente entro 60 s sono ritrasmissioni (destinazione che non risponde), non nuovi contatti."""
+    last: dict = {}
+    out = []
+    for ts, sp in rows:
+        if sp is not None and ts - last.get(sp, -1e18) <= 60:
+            last[sp] = ts
+            continue
+        last[sp] = ts
+        out.append(ts)
+    return out
 
 
 def periodic_flows(db):
@@ -62,31 +81,40 @@ def periodic_flows(db):
     PK = F.PK
     # Prefiltro IN SQL su TUTTI i flussi (non solo i 300 più numerosi): si tengono quelli con ritmo regolare (≥75% degli intervalli entro ±50% della mediana)
     keys = db.execute(f"""
-        WITH s AS (
+        WITH s0 AS (
           SELECT src_ip, dst_ip, transport, dst_port, coalesce(dst_port, -1) AS dp, ts, length, src_port FROM {PK}
           WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND NOT regexp_matches(dst_ip, '{BROADCAST_OR_MCAST}')
             AND ((transport IN ('udp', 'ip/17')) OR (transport IN ('tcp', 'ip/6') AND tcp_flags IS NOT NULL AND (tcp_flags & 18) = 2)
                  OR (transport = 'icmp' AND icmp_type = 8))
             AND coalesce(dst_port, 0) NOT IN {_in(NOISE_UDP)}),
+        s1 AS (SELECT *, ts - lag(ts) OVER (PARTITION BY src_ip, dst_ip, transport, dp, src_port ORDER BY ts) AS rg FROM s0),
+        s AS (SELECT src_ip, dst_ip, transport, dst_port, dp, ts, length, src_port FROM s1
+              WHERE transport NOT IN ('tcp', 'ip/6') OR rg IS NULL OR rg > 60),  -- SYN ritrasmessi (stessa porta sorgente) = un solo contatto
         a AS (SELECT src_ip, dst_ip, transport, dp, any_value(dst_port) AS dst_port, count(*) n, min(ts) t0, max(ts) t1, avg(length) avg_len,
                      coalesce(stddev_pop(length), 0) sd_len, min(src_port) sp0, max(src_port) sp1
               FROM s GROUP BY src_ip, dst_ip, transport, dp HAVING count(*) >= 10),
-        g AS (SELECT s.src_ip, s.dst_ip, s.transport, s.dp, s.ts - lag(s.ts) OVER (PARTITION BY s.src_ip, s.dst_ip, s.transport, s.dp ORDER BY s.ts) AS gap
+        g AS (SELECT s.src_ip, s.dst_ip, s.transport, s.dp, s.ts, s.ts - lag(s.ts) OVER (PARTITION BY s.src_ip, s.dst_ip, s.transport, s.dp ORDER BY s.ts) AS gap
               FROM s JOIN a ON a.src_ip = s.src_ip AND a.dst_ip = s.dst_ip AND a.transport = s.transport AND a.dp = s.dp),
         m AS (SELECT src_ip, dst_ip, transport, dp, median(gap) AS med FROM g WHERE gap > 0 GROUP BY ALL HAVING count(*) >= 9),
-        r AS (SELECT g.src_ip, g.dst_ip, g.transport, g.dp, any_value(m.med) AS med, avg((g.gap BETWEEN 0.5 * m.med AND 1.5 * m.med)::INT) AS share
-              FROM g JOIN m ON m.src_ip = g.src_ip AND m.dst_ip = g.dst_ip AND m.transport = g.transport AND m.dp = g.dp WHERE g.gap > 0 GROUP BY ALL)
+        g2 AS (SELECT *, lag(gap) OVER (PARTITION BY src_ip, dst_ip, transport, dp ORDER BY ts) AS pgap FROM g),
+        r AS (SELECT g2.src_ip, g2.dst_ip, g2.transport, g2.dp, any_value(m.med) AS med, avg((g2.gap BETWEEN 0.5 * m.med AND 1.5 * m.med)::INT) AS share,
+                     avg((g2.gap BETWEEN 0.5 * g2.pgap AND 1.5 * g2.pgap)::INT) FILTER (WHERE g2.pgap IS NOT NULL) AS loc
+              FROM g2 JOIN m ON m.src_ip = g2.src_ip AND m.dst_ip = g2.dst_ip AND m.transport = g2.transport AND m.dp = g2.dp WHERE g2.gap > 0 GROUP BY ALL)
         SELECT a.src_ip, a.dst_ip, a.transport, a.dst_port, a.n, a.t0, a.t1, a.avg_len, a.sd_len, a.sp0, a.sp1
         FROM a JOIN r ON r.src_ip = a.src_ip AND r.dst_ip = a.dst_ip AND r.transport = a.transport AND r.dp = a.dp
-        WHERE r.share >= 0.75 AND r.med BETWEEN 0.05 AND 3600 ORDER BY a.n DESC LIMIT 500""").fetchall()
+        WHERE (r.share >= 0.75 OR r.loc >= 0.8) AND r.med BETWEEN 0.05 AND 3600 ORDER BY a.n DESC LIMIT 500""").fetchall()
     for src, dst, tr, port, n, a, b, avg_len, sd_len, sp0, sp1 in keys:
         udp = tr in ("udp", "ip/17")
         if udp and _is_reply(db, src, dst, sp0 if sp0 == sp1 else None, port, a):
             continue  # è la risposta di un server, non un flusso verso quella porta: si segnala solo chi inizia
         cond = {"udp": UDP, "ip/17": UDP, "icmp": "transport = 'icmp' AND icmp_type = 8"}.get(tr, f"{TCP} AND (tcp_flags & 18) = 2")
-        ts = [r[0] for r in db.execute(
-            f"SELECT ts FROM {PK} WHERE src_ip = ? AND dst_ip = ? AND {cond} AND coalesce(dst_port, -1) = ? ORDER BY ts LIMIT 20000",
-            [src, dst, port if port is not None else -1]).fetchall()]
+        rows = db.execute(
+            f"SELECT ts, src_port FROM {PK} WHERE src_ip = ? AND dst_ip = ? AND {cond} AND coalesce(dst_port, -1) = ? ORDER BY ts LIMIT 20000",
+            [src, dst, port if port is not None else -1]).fetchall()
+        ts = _dedupe_syn(rows) if tr in ("tcp", "ip/6") else [r[0] for r in rows]
+        n = len(ts)  # contatti veri (senza SYN ritrasmessi)
+        if n < 10:
+            continue
         med, share = _period(ts)
         if med is None or share < 0.8 or not (0.05 <= med <= 3600):
             continue

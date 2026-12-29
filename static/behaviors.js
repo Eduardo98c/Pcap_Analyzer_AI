@@ -4,13 +4,13 @@
 
 const bhState = {tab: "linea", hidden: new Set(), pick: null, model: null, seq: "", view: null, exHosts: new Set(), exSeqs: new Set(), hostPer: 25, hostPage: 0, seqOpen: false, hideExpected: false};
 // Livelli di attenzione degli episodi (calcolati dal server con perimetro, ruoli e verso client → server): colore e sigla accanto all'host.
-const BH_LEVEL_COLOR = {alert: "#b91c1c", watch: "#c2410c", outward: "#64748b", expected: "#94a3b8"};
+const BH_LEVEL_COLOR = {alert: "#b91c1c", watch: "#c2410c", outward: "#8394b0", expected: "#94a3b8"};
 const BH_ROLE_SHORT = {uscita: "USC", server: "SRV", fidato: "FID", sospetto: "SUSP"};
 const BH_ROLE_NAME = {uscita: "host in uscita", server: "server esposto", fidato: "host fidato", sospetto: "IP sospetto"};
 const bhHost = (res, ip) => (res.hosts || {})[ip] || {};
 const bhBadge = (res, ip) => { const h = bhHost(res, ip); return h.role ? BH_ROLE_SHORT[h.role] : h.zone === "esterno" ? "EST" : h.zone === "mio" ? "MIO" : ""; };
 const bhHostText = (res, ip) => { const h = bhHost(res, ip); return [h.zone ? (h.zone === "esterno" ? "esterno" : h.zone === "mio" ? "tuo perimetro" : "altro") : "", h.role ? BH_ROLE_NAME[h.role] : ""].filter(Boolean).join(" · "); };
-const BH_SEQ_COLORS = ["#0f172a", "#be123c", "#047857", "#6d28d9", "#b45309", "#1d4ed8", "#a21caf", "#0e7490", "#4d7c0f", "#9f1239", "#334155", "#c2410c"];
+const BH_SEQ_COLORS = ["#38bdf8", "#fb7185", "#047857", "#6d28d9", "#b45309", "#1d4ed8", "#a21caf", "#0e7490", "#4d7c0f", "#9f1239", "#a3b1c6", "#f97316"];
 const bhSeqColor = (res, id) => BH_SEQ_COLORS[Math.max(0, (res.sequences?.sequences || []).findIndex(q => q.id === id)) % BH_SEQ_COLORS.length];
 const bhSeqShort = (res, id) => {  // sigla breve: P1, P2… per le ricorrenti, I1, I2… per le insolite (il codice stabile Q-xxxx resta nei dettagli)
   const all = res.sequences?.sequences || [], q = all.find(x => x.id === id);
@@ -19,7 +19,7 @@ const bhSeqShort = (res, id) => {  // sigla breve: P1, P2… per le ricorrenti, 
   return (q.kind === "insolita" ? "I" : "P") + (1 + same.findIndex(x => x.id === id));
 };
 const bhSeqName = q => q.custom_name || q.name;
-const BH_PALETTE = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#a16207", "#475569", "#dc2626", "#0d9488", "#7c3aed", "#65a30d", "#c026d3", "#0369a1", "#b45309", "#be123c"];
+const BH_PALETTE = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#a16207", "#8b9bb4", "#ef4444", "#0d9488", "#7c3aed", "#65a30d", "#c026d3", "#0369a1", "#b45309", "#be123c"];
 const bhColor = (patterns, id) => BH_PALETTE[Math.max(0, patterns.findIndex(p => p.id === id)) % BH_PALETTE.length];
 const bhTime = t => { try { return new Date(t * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC"; } catch { return ""; } };
 const bhDur = s => s < 1 ? "meno di 1 s" : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
@@ -119,11 +119,11 @@ function bhOverview(res) {
   const [f0, f1] = [res.span.start, Math.max(res.span.end, res.span.start + 1)], W = 960, left = 150, right = 12, H = 44;
   const x = t => left + (W - left - right) * (t - f0) / (f1 - f0), tAt = px => f0 + (f1 - f0) * Math.min(1, Math.max(0, (px - left) / (W - left - right)));
   const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, class: "bhsvg", role: "img", "aria-label": "Intero periodo: trascina per scegliere la finestra"});
-  svg.append(sv("text", {x: 4, y: 26, "font-size": 11, "font-weight": 700}, "Tutto il periodo"), sv("rect", {x: left, y: 10, width: W - left - right, height: 22, rx: 3, fill: "#e2e8f0"}));
+  svg.append(sv("text", {x: 4, y: 26, "font-size": 11, "font-weight": 700}, "Tutto il periodo"), sv("rect", {x: left, y: 10, width: W - left - right, height: 22, rx: 3, fill: "var(--track)"}));
   for (const e of res.episodes) svg.append(sv("rect", {x: x(e.start), y: 12, width: Math.max(1.5, x(e.end) - x(e.start)), height: 18, fill: bhColor(res.patterns, e.pattern), opacity: 0.55}));
   const [a, z] = bhWindow(res);
   const win = sv("rect", {x: x(a), y: 7, width: Math.max(4, x(z) - x(a)), height: 28, rx: 3, fill: "rgba(79,70,229,.12)", stroke: "#4f46e5", "stroke-width": 1.5});
-  svg.append(win, sv("text", {x: left, y: H - 1, "font-size": 9, fill: "#64748b"}, bhTime(f0).slice(0, 16)), sv("text", {x: W - right, y: H - 1, "font-size": 9, "text-anchor": "end", fill: "#64748b"}, bhTime(f1).slice(0, 16)));
+  svg.append(win, sv("text", {x: left, y: H - 1, "font-size": 9, fill: "var(--mute)"}, bhTime(f0).slice(0, 16)), sv("text", {x: W - right, y: H - 1, "font-size": 9, "text-anchor": "end", fill: "var(--mute)"}, bhTime(f1).slice(0, 16)));
   let drag = null;
   const point = ev => { const r = svg.getBoundingClientRect(); return (ev.clientX - r.left) * W / r.width; };
   svg.addEventListener("pointerdown", ev => { drag = point(ev); svg.setPointerCapture(ev.pointerId); });
@@ -152,12 +152,12 @@ function bhTimeline(res, found) {
   bhState.hostPage = Math.min(bhState.hostPage, pages - 1);
   const actors = ranked.slice(bhState.hostPage * per, (bhState.hostPage + 1) * per);
   const heights = actors.map(([, a]) => Math.max(22, a.pats.size * sub + 12));
-  const axis = sv("svg", {viewBox: `0 0 ${W} 34`, class: "bhsvg bhaxis", role: "img", "aria-label": "Asse del tempo", style: "position:sticky;top:0;background:#fff;z-index:2;display:block"});
+  const axis = sv("svg", {viewBox: `0 0 ${W} 34`, class: "bhsvg bhaxis", role: "img", "aria-label": "Asse del tempo", style: "position:sticky;top:0;background:var(--paper);z-index:2;display:block"});
   axis.append(sv("line", {x1: left, y1: 28, x2: W - right, y2: 28, stroke: "#94a3b8"}));
   for (let i = 0; i <= 5; i++) {
     const t = t0 + (t1 - t0) * i / 5;
     axis.append(sv("line", {x1: x(t), y1: 24, x2: x(t), y2: 32, stroke: "#94a3b8"}),
-      sv("text", {x: x(t), y: 16, "font-size": 10, "text-anchor": i === 0 ? "start" : i === 5 ? "end" : "middle", fill: "#64748b"}, bhTime(t).slice(5, 16)));
+      sv("text", {x: x(t), y: 16, "font-size": 10, "text-anchor": i === 0 ? "start" : i === 5 ? "end" : "middle", fill: "var(--mute)"}, bhTime(t).slice(5, 16)));
   }
   const H = top + 26 + heights.reduce((s, h) => s + h, 0) + 8;
   const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, class: "bhsvg", role: "img", "aria-label": "Episodi dei comportamenti per host"});
@@ -168,20 +168,20 @@ function bhTimeline(res, found) {
     const g = sv("g", {class: "bhseg", tabindex: 0, style: "cursor:pointer"});
     // area sensibile più grande del tratto visibile: i pallini piccoli si colpiscono senza precisione
     g.append(sv("rect", {x: x0 - 2, y: y - 2, width: w + 4, height: h + 4, fill: "transparent"}),
-      sv("rect", {x: x0, y, width: w, height: h, rx: 2, fill: bhColor(res.patterns, e.pattern), opacity: picked ? 1 : e.level === "expected" ? 0.35 : 0.9, stroke: picked ? "#0f172a" : e.level === "alert" ? "#b91c1c" : e.level === "watch" ? "#c2410c" : "none", "stroke-width": picked || e.level === "alert" ? 1.5 : 1}));
+      sv("rect", {x: x0, y, width: w, height: h, rx: 2, fill: bhColor(res.patterns, e.pattern), opacity: picked ? 1 : e.level === "expected" ? 0.35 : 0.9, stroke: picked ? "var(--ink)" : e.level === "alert" ? "#b91c1c" : e.level === "watch" ? "#c2410c" : "none", "stroke-width": picked || e.level === "alert" ? 1.5 : 1}));
     g.append(sv("title", {}, text));  // descrizione rapida del browser; i dettagli veri sono nel pannello laterale
     g.onclick = () => { bhState.pick = e; bhDrawerEpisode(res, e); draw(); };
     g.onkeydown = ev => { if (ev.key === "Enter") g.onclick(); };
     return g;
   };
   let y = top;
-  svg.append(sv("text", {x: 4, y: y + 14, "font-size": 11, "font-weight": 700}, "Tutto il traffico"), sv("rect", {x: left, y: y + 4, width: W - left - right, height: 14, rx: 3, fill: "#e2e8f0"}));
+  svg.append(sv("text", {x: 4, y: y + 14, "font-size": 11, "font-weight": 700}, "Tutto il traffico"), sv("rect", {x: left, y: y + 4, width: W - left - right, height: 14, rx: 3, fill: "var(--track)"}));
   for (const e of eps) svg.append(seg(e, y + 4, 14));
   y += 26;
   const chosen = (res.sequences?.sequences || []).find(q => q.id === bhState.seq);
   for (const [i, [actor, a]] of actors.entries()) {
     const h = heights[i];
-    svg.append(sv("line", {x1: 0, y1: y - 2, x2: W, y2: y - 2, stroke: "#e2e8f0"}));
+    svg.append(sv("line", {x1: 0, y1: y - 2, x2: W, y2: y - 2, stroke: "var(--grid)"}));
     // sequenza scelta: una banda sfumata dietro gli episodi, dall'inizio alla fine di ogni occorrenza su questo host
     if (chosen) for (const o of chosen.occurrences) if (o.actor === actor && o.end >= t0 && o.start <= t1)
       svg.append(sv("rect", {x: x(o.start) - 2, y: y - 1, width: Math.max(8, x(o.end) - x(o.start) + 4), height: h - 2, rx: 4, fill: bhSeqColor(res, chosen.id), opacity: 0.16, stroke: bhSeqColor(res, chosen.id), "stroke-dasharray": "3 2"}));
@@ -190,12 +190,12 @@ function bhTimeline(res, found) {
     label.append(sv("title", {}, `${actor}${bhHostText(res, actor) ? " · " + bhHostText(res, actor) : ""}${lvl ? " · " + (res.level_text || {})[lvl] : ""}`));
     label.onclick = () => hubSelect(actor);
     const badge = bhBadge(res, actor);
-    if (badge) svg.append(sv("rect", {x: 96, y: y + 3, width: 30, height: 12, rx: 3, fill: BH_LEVEL_COLOR[lvl] || "#cbd5e1", opacity: 0.9}),
-      sv("text", {x: 111, y: y + 12, "font-size": 8, "text-anchor": "middle", fill: lvl ? "#fff" : "#334155", "font-weight": 700, style: "pointer-events:none"}, badge));
+    if (badge) svg.append(sv("rect", {x: 96, y: y + 3, width: 30, height: 12, rx: 3, fill: BH_LEVEL_COLOR[lvl] || "var(--line2)", opacity: 0.9}),
+      sv("text", {x: 111, y: y + 12, "font-size": 8, "text-anchor": "middle", fill: lvl ? "#fff" : "var(--ink)", "font-weight": 700, style: "pointer-events:none"}, badge));
     const off = sv("text", {x: left - 14, y: y + 12, "font-size": 12, fill: "#94a3b8", style: "cursor:pointer"}, "✕");
     off.append(sv("title", {}, `Escludi ${actor} dai grafici`));
     off.onclick = () => { bhState.exHosts.add(actor); draw(); };
-    svg.append(label, off, sv("rect", {x: left, y: y + 3, width: W - left - right, height: 2, fill: "#e2e8f0"}));
+    svg.append(label, off, sv("rect", {x: left, y: y + 3, width: W - left - right, height: 2, fill: "var(--track)"}));
     for (const e of a.eps) svg.append(seg(e, y + 6 + a.pats.get(e.pattern) * sub, sub - 1));
     y += h;
   }
@@ -224,18 +224,18 @@ function bhSeqChart(res) {
   const H = 24 + sq.length * row + 8;
   const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, class: "bhsvg", role: "img", "aria-label": "Occorrenze delle sequenze nel tempo"});
   for (let i = 0; i <= 5; i++) { const t = t0 + (t1 - t0) * i / 5;
-    svg.append(sv("line", {x1: x(t), y1: 14, x2: x(t), y2: H - 4, stroke: "#e2e8f0"}), sv("text", {x: x(t), y: 10, "font-size": 9, "text-anchor": i === 0 ? "start" : i === 5 ? "end" : "middle", fill: "#64748b"}, bhTime(t).slice(5, 16))); }
+    svg.append(sv("line", {x1: x(t), y1: 14, x2: x(t), y2: H - 4, stroke: "var(--grid)"}), sv("text", {x: x(t), y: 10, "font-size": 9, "text-anchor": i === 0 ? "start" : i === 5 ? "end" : "middle", fill: "var(--mute)"}, bhTime(t).slice(5, 16))); }
   const pick = q => { bhState.seq = bhState.seq === q.id ? "" : q.id; if (bhState.seq) bhDrawerSeq(res, q); draw(); };
   sq.forEach((q, i) => {
     const y = 20 + i * row, on = !bhState.seq || bhState.seq === q.id, short = bhSeqShort(res, q.id);
     const rowText = `${short} · ${bhSeqName(q)}\n${q.story}${q.why ? "\nInsolita: " + q.why : ""}`;
-    const lab = sv("text", {x: 18, y: y + 15, "font-size": 11, "font-weight": 700, fill: q.kind === "insolita" ? "#b91c1c" : "#0f172a", style: "cursor:pointer"}, `${short} ${bhSeqName(q).slice(0, 26)}${bhSeqName(q).length > 26 ? "…" : ""}`);
+    const lab = sv("text", {x: 18, y: y + 15, "font-size": 11, "font-weight": 700, fill: q.kind === "insolita" ? "var(--critica)" : "var(--ink)", style: "cursor:pointer"}, `${short} ${bhSeqName(q).slice(0, 26)}${bhSeqName(q).length > 26 ? "…" : ""}`);
     lab.onclick = () => pick(q);
     lab.append(sv("title", {}, rowText));
     const off = sv("text", {x: 3, y: y + 15, "font-size": 12, fill: "#94a3b8", style: "cursor:pointer"}, "✕");
     off.append(sv("title", {}, `Escludi ${short} dal grafico`));
     off.onclick = () => { bhState.exSeqs.add(q.id); if (bhState.seq === q.id) bhState.seq = ""; draw(); };
-    svg.append(sv("line", {x1: left, y1: y + 11, x2: W - right, y2: y + 11, stroke: "#f1f5f9"}), off, lab);
+    svg.append(sv("line", {x1: left, y1: y + 11, x2: W - right, y2: y + 11, stroke: "var(--grid)"}), off, lab);
     for (const o of q.occurrences.filter(vis)) {
       if (o.end < t0 || o.start > t1) continue;
       const w = Math.max(8, x(o.end) - x(o.start)), x0 = x(o.start);
@@ -303,7 +303,7 @@ function bhDrawerEpisode(res, e) {
   const sevCol = {alta: "#ea580c", media: "#ca8a04", bassa: "#2563eb"};
   bhDrawerOpen(
     el("h3", {style: `margin:0 0 6px;border-left:6px solid ${bhColor(res.patterns, p.id)};padding-left:8px`, textContent: p.title}),
-    el("p", {}, el("span", {className: "tag", style: `background:${sevCol[p.severity] || "#64748b"};color:#fff`, textContent: p.severity || ""}), ` ${p.episodes ?? same.length} episodi · ${p.actors ?? new Set(same.map(x => x.actor)).size} host`),
+    el("p", {}, el("span", {className: "tag", style: `background:${sevCol[p.severity] || "#8394b0"};color:#fff`, textContent: p.severity || ""}), ` ${p.episodes ?? same.length} episodi · ${p.actors ?? new Set(same.map(x => x.actor)).size} host`),
     el("p", {textContent: p.meaning || ""}),
     ...(p.described ? [el("p", {}, el("b", {textContent: "Cosa guarda: "}), p.described)] : []),
     el("h4", {textContent: "Questo episodio"}),

@@ -73,7 +73,8 @@ EXTERNALS = {"filename": "", "filepath": "", "extension": "", "filetype": "", "o
 def rule_files() -> list[Path]:
     if not RULES_DIR.is_dir():
         return []
-    return sorted(p for p in RULES_DIR.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() in (".yar", ".yara") and p.stat().st_size < 5 * MB)
+    return sorted(p for p in RULES_DIR.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() in (".yar", ".yara") and p.stat().st_size < 5 * MB
+                  and not any(x.endswith(".tmp") for x in p.relative_to(RULES_DIR).parts))
 
 
 def rel(p: Path) -> str:
@@ -120,7 +121,7 @@ def status(cfg: dict) -> dict:
     files = []
     for name, info in c["inventory"].items():
         rules = [{**r, "on": f"{name}::{r['name']}" not in off_rules} for r in info["rules"]]
-        files.append({"file": name, "on": name not in cfg["off_files"], "error": info["error"], "rules": rules})
+        files.append({"file": name, "set": name.split("/")[0][4:] if name.startswith("set-") and "/" in name else "", "on": name not in cfg["off_files"], "error": info["error"], "rules": rules})
     active = sum(1 for f in files if f["on"] and not f["error"] for r in f["rules"] if r["on"])
     return {**cfg, "installed": yara is not None, "rules_dir": str(RULES_DIR), "files": files, "rules_ok": c.get("ok", 0), "rules_active": active,
             "rules_total": sum(len(f["rules"]) for f in files), "errors": c["errors"], "signature": c["sig"]}
@@ -128,6 +129,13 @@ def status(cfg: dict) -> dict:
 
 def valid_rule_name(name: str) -> bool:
     return bool(re.fullmatch(r"[\w][\w .\-]{0,80}\.(yar|yara)", name)) and ".." not in name
+
+
+def valid_rule_path(name: str) -> bool:
+    """Nome semplice (file caricato a mano) oppure percorso dentro un set scaricato (set-<id>/sotto/cartella/file.yar)."""
+    parts = name.split("/")
+    return bool(re.fullmatch(r"[\w][\w .\-]{0,80}", parts[0].rsplit(".", 1)[0] if len(parts) == 1 else parts[0])) and all(
+        re.fullmatch(r"[\w][\w .\-]{0,100}", x) and x not in ("..",) for x in parts) and name.lower().endswith((".yar", ".yara")) and (len(parts) == 1 or parts[0].startswith("set-"))
 
 
 def add_rule_file(name: str, content: bytes) -> dict:
@@ -152,7 +160,7 @@ def add_rule_file(name: str, content: bytes) -> dict:
 
 
 def delete_rule_file(name: str) -> None:
-    if not valid_rule_name(name) or not (RULES_DIR / name).is_file():
+    if not valid_rule_path(name) or not (RULES_DIR / name).is_file():
         raise ValueError("File non trovato")
     (RULES_DIR / name).unlink()
     _cache["sig"] = None
@@ -304,25 +312,32 @@ def save_results(folder: Path, data: dict) -> None:
 
 
 def problems(folder: Path, cfg: dict | None = None) -> list[dict]:
-    """Riscontri YARA come problemi (id Y1, Y2…), nello stesso formato delle regole."""
+    """Riscontri YARA come problemi (id Y1, Y2…), nello stesso formato delle regole.
+    Un solo problema per file di un flusso, con tutte le regole che lo riguardano (gravità = la più alta): prima ce n'era uno per regola e lo stesso file ne generava decine."""
     import hashlib as _h
     out = []
+    rank = {s: i for i, s in enumerate(SEVERITIES)}  # indice basso = più grave
     flows = load_results(folder)["flows"]
     for uid, entry in sorted(flows.items()):
         src, dst, first = entry.get("src"), entry.get("dst"), entry.get("first")
         for f in entry.get("files", []):
-            for m in f.get("matches", []):
-                if cfg and (f"{m.get('namespace')}::{m['rule']}" in cfg["off_rules"] or m.get("namespace") in cfg["off_files"]):
-                    continue
-                n = len(out) + 1
-                key = _h.sha1(f"yara|{uid}|{f['sha256'] or f['name']}|{m['rule']}".encode()).hexdigest()[:12]
-                what = m["description"] or "Il contenuto del file corrisponde a una regola YARA."
-                out.append({"id": f"Y{n}", "severity": m["severity"], "category": "File", "title": f"Regola YARA «{m['rule']}» sul file {f['name']}",
-                            "meaning": f"{what} File di {f['size']} byte (sha256 {f['sha256'][:16]}…), trasferito via {f.get('protocol', '?')}"
-                                       + (" (scansione parziale: file molto grande)" if f.get("partial") else "") + ". Riscontri: " + ("; ".join(m["strings"]) or "-"),
-                            "action": "Non aprire il file. Cerca l'hash su un servizio di reputazione e verifica da dove è stato scaricato e chi lo ha ricevuto.",
-                            "src": src, "dst": dst, "count": 1, "first": first, "last": first, "uids": [uid], "table": "zeek_conn", "search": uid,
-                            "key": key, "yara": True})
+            ms = [m for m in f.get("matches", []) if not (cfg and (f"{m.get('namespace')}::{m['rule']}" in cfg["off_rules"] or m.get("namespace") in cfg["off_files"]))]
+            if not ms:
+                continue
+            ms.sort(key=lambda m: (rank.get(m["severity"], len(rank)), m["rule"]))
+            n = len(out) + 1
+            key = _h.sha1(f"yara|{uid}|{f['sha256'] or f['name']}".encode()).hexdigest()[:12]
+            names = [m["rule"] for m in ms]
+            title = (f"Regola YARA «{names[0]}» sul file {f['name']}" if len(ms) == 1
+                     else f"{len(ms)} regole YARA sul file {f['name']}: {', '.join(names[:3])}" + ("…" if len(names) > 3 else ""))
+            detail = "\n".join(f"• {m['rule']} [{m['severity']}]: {m['description'] or 'corrispondenza con una regola YARA'}"
+                               + (" — riscontri: " + "; ".join(m["strings"][:3]) if m["strings"] else "") for m in ms)
+            out.append({"id": f"Y{n}", "severity": ms[0]["severity"], "category": "File", "title": title,
+                        "meaning": f"Il contenuto del file corrisponde a {len(ms)} regola/e YARA. File di {f['size']} byte (sha256 {f['sha256'][:16]}…), trasferito via {f.get('protocol', '?')}"
+                                   + (" (scansione parziale: file molto grande)" if f.get("partial") else "") + f".\n{detail}",
+                        "action": "Non aprire il file. Cerca l'hash su un servizio di reputazione e verifica da dove è stato scaricato e chi lo ha ricevuto.",
+                        "src": src, "dst": dst, "count": len(ms), "first": first, "last": first, "uids": [uid], "table": "zeek_conn", "search": uid,
+                        "key": key, "yara": True, "rules": names})
     return out
 
 

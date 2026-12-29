@@ -57,6 +57,7 @@ import sessions
 import settings
 import timeline
 import triage
+import yararules
 import yarascan
 
 ROOT = Path(__file__).resolve().parent
@@ -741,7 +742,7 @@ def get_findings(job_id: str) -> dict:
                         pass
         stored_rules = groups.load()
         base = cache[job_id][2]
-        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id), yara_cfg()) if yara_cfg()["enabled"] and has_files_data(job_id) else [])
+        extra = fascicolo.manual_items(job_dir(job_id)) + (yarascan.problems(job_dir(job_id), yara_cfg()) if has_files_data(job_id) else [])
         if extra:  # problemi segnalati dall'analista: dopo la cache, come le regole di gruppo
             rank = {s: i for i, s in enumerate(fascicolo.SEVERITIES)}
             base = {**base, "items": sorted(base["items"] + extra, key=lambda f: rank.get(f["severity"], 9))}
@@ -1560,14 +1561,14 @@ def attack_map(job_id: str):
     if not has_data(job_id):  # nessun livello caricato: nulla da disegnare (le prove salvate tornano quando si ricaricano i dati)
         return {"empty": True, "reason": "Nessun livello caricato: apri «Livelli» e carica almeno il livello 3 per costruire la mappa.", "nodes": [], "edges": [], "roles": {}, "phases": [],
                 "evidence": {}, "l2": {"available": False, "macs": [], "links": []}, "tmin": None, "tmax": None,
-                "anomalies": {"available": False, "reason": "", "limits": [], "hosts": [], "bucket": None}}
+                "anomalies": {"available": False, "reason": "", "limits": [], "hosts": [], "bucket": None}, "campaigns": {"campaigns": [], "of": {}, "note": ""}, "hypotheses": []}
     items = active_items(job_id)
     case = fascicolo.build(items, fascicolo.load(job_dir(job_id)), current_settings().role)
     hidden = []
     if not has_ip_data(job_id) and case.get("evidence"):  # note e ipotesi dell'IA parlano di IP: senza livello 3 non si mostrano
         hidden.append(f"{len(case['evidence'])} prove salvate (note, ipotesi dell'IA)")
         case = {**case, "evidence": []}
-    if yara_cfg()["enabled"] and not has_files_data(job_id):
+    if not has_files_data(job_id):
         n = len(yarascan.problems(job_dir(job_id), yara_cfg()))
         if n:
             hidden.append(f"{n} riscontri YARA salvati")
@@ -1578,7 +1579,73 @@ def attack_map(job_id: str):
         n["zone"], n["net_role"] = z, st.role(n["id"])
         n["where"] = z + (" · " + findings.ROLE_NAME[n["net_role"]] if n["net_role"] else "")
     data["hidden"] = hidden
+    import campaigns
+    data["campaigns"] = campaigns.build(data)
+    for h in data.get("hypotheses", []):  # a quale campagna appartengono gli host dell'ipotesi
+        h["campaign"] = data["campaigns"]["of"].get(h["src"]) or data["campaigns"]["of"].get(h["dst"]) or ""  # attaccanti collegati con la prova di ogni collegamento, vittime e fasi in ordine di tempo
     return json.loads(json.dumps(data, default=str))
+
+
+hypo_runs: dict = {}  # job_id → stato dell'ultima richiesta di ipotesi (in memoria: la richiesta gira in un thread e sopravvive al cambio di scheda)
+
+
+def _hypo_run(job_id: str, request: Request, body: dict, n: int) -> None:
+    import hypo
+    st = hypo_runs[job_id]
+    try:
+        data = attack_map(job_id)
+        known = {x["id"] for x in data.get("nodes", [])}
+        shown = {(e["source"], e["target"]) for e in data.get("edges", []) if e.get("origin") == "regola"}
+        reply = chat_api(job_id, {"engine": str(body.get("engine") or "locale"), "model": str(body.get("model") or ""),
+                                  "messages": [{"role": "user", "content": hypo.prompt(n, shown)}]}, request)
+        answer = str(reply.get("answer", ""))
+        res = hypo.parse(answer, known, shown, n)
+        old = {(tuple(e.get("ips", [])[:2]), e.get("title")) for e in fascicolo.load(job_dir(job_id)).get("evidence", []) if e.get("kind") == "ia"}
+        saved = 0
+        with lock:
+            for h in res["hypotheses"]:
+                conf = h["confidence"] if h.get("confidence_stated", True) else "confidenza non indicata"
+                title = f"{h['what']} ({conf})"
+                if ((h["src"], h["dst"]), title) in old:
+                    continue
+                fascicolo.add_evidence(job_dir(job_id), "ia", title, f"{h['why']}\nIpotesi dell'IA, {conf}, non confermata.", "", [h["src"], h["dst"]])
+                saved += 1
+        res["saved"] = saved
+        res["answer_empty"] = not res["parsed"] and "nessuna ipotesi" in answer.lower()
+        res["unparsed"] = not res["parsed"] and not res["answer_empty"]
+        res["answer_head"] = answer[:300] if res["unparsed"] else ""  # per capire cosa ha risposto un modello che non rispetta il formato
+        st.update(status="pronto", result=res, finished=time.time())
+    except HTTPException as exc:
+        st.update(status="errore", error=str(exc.detail), finished=time.time())
+    except Exception as exc:  # noqa: BLE001
+        st.update(status="errore", error=f"{type(exc).__name__}: {exc}", finished=time.time())
+
+
+def _hypo_state(job_id: str) -> dict:
+    st = dict(hypo_runs.get(job_id) or {"status": ""})
+    if st.get("status") == "in corso":
+        st["elapsed"] = round(time.time() - st["started"])
+    return st
+
+
+@app.post("/api/jobs/{job_id}/case/ai-hypotheses")
+def case_ai_hypotheses(job_id: str, request: Request, body: dict):
+    """Avvia in background la richiesta di ipotesi all'IA (la risposta si legge con GET: la scheda può essere cambiata nel frattempo)."""
+    require_header(request)
+    if not has_ip_data(job_id):
+        raise HTTPException(400, "Servono i dati degli IP (livello 3): carica prima il livello.")
+    with lock:
+        if (hypo_runs.get(job_id) or {}).get("status") == "in corso":
+            return _hypo_state(job_id)
+        hypo_runs[job_id] = {"status": "in corso", "started": time.time(), "engine": str(body.get("engine") or "locale")}
+    n = max(1, min(int(body.get("max") or 6), 8))
+    threading.Thread(target=_hypo_run, args=(job_id, request, body, n), daemon=True).start()
+    return _hypo_state(job_id)
+
+
+@app.get("/api/jobs/{job_id}/case/ai-hypotheses")
+def case_ai_hypotheses_state(job_id: str):
+    return _hypo_state(job_id)
 
 
 @app.put("/api/jobs/{job_id}/case/role")
@@ -2314,6 +2381,43 @@ async def yara_upload(request: Request, name: str):
     return {**added, "yara": yarascan.status(yara_cfg())}
 
 
+@app.get("/api/yara/sets")
+def yara_sets():
+    return {"sets": yararules.listing(), "op": yararules.op_state(), "yara": yarascan.status(yara_cfg())}
+
+
+@app.get("/api/yara/op")
+def yara_op():
+    return yararules.op_state()
+
+
+@app.post("/api/yara/sets/{set_id}/install")
+def yara_set_install(set_id: str, request: Request):
+    require_header(request)
+    if set_id not in yararules.BY_ID:
+        raise HTTPException(404, "Set sconosciuto")
+    if not yarascan.available():
+        raise HTTPException(409, "yara-python non è installato: pip install yara-python")
+    try:
+        yararules.start(f"scarico «{yararules.BY_ID[set_id]['name']}»", lambda: yararules.install_set(set_id), after=lambda: yarascan.compile_rules(yara_cfg()))
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+    return yararules.op_state()
+
+
+@app.delete("/api/yara/sets/{set_id}")
+def yara_set_delete(set_id: str, request: Request):
+    require_header(request)
+    try:
+        yararules.delete_set(set_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    cfg = yara_cfg()
+    pre = f"set-{set_id}/"
+    cfg = yarascan.save_config(YARA_CONFIG, {"off_files": [x for x in cfg["off_files"] if not x.startswith(pre)], "off_rules": [x for x in cfg["off_rules"] if not x.startswith(pre)]})
+    return {"sets": yararules.listing(), "yara": yarascan.status(cfg)}
+
+
 @app.delete("/api/yara/rules")
 def yara_remove(request: Request, name: str):
     require_header(request)
@@ -2412,8 +2516,8 @@ def files_list(job_id: str, ip: str = ""):
 def scan_flow(job_id: str, uid: str, budget: list | None = None) -> dict:
     """Estrae i file di un flusso dal pcap e li scansiona con YARA; salva solo hash e riscontri."""
     cfg = yara_cfg()
-    if not cfg["enabled"]:
-        raise HTTPException(409, "L'analisi dei file con YARA è disattivata: attivala nelle impostazioni")
+    if not yarascan.available():
+        raise HTTPException(409, "yara-python non è installato: pip install yara-python")
     if not re.fullmatch(r"[A-Za-z0-9]{6,40}", uid):
         raise HTTPException(400, "uid non valido")
     c = zeek_conn_row(job_id, uid)
@@ -2466,7 +2570,7 @@ def files_scan_flow(job_id: str, uid: str, request: Request):
     return {"uid": uid, **entry, "text": yarascan.summary_text(entry, uid)}
 
 
-def run_scan_all(job_id: str) -> None:
+def run_scan_all(job_id: str, progress=None) -> None:
     state = yara_jobs[job_id]
     cfg = yara_cfg()
     budget = [cfg["total_mb"] * yarascan.MB]
@@ -2482,6 +2586,8 @@ def run_scan_all(job_id: str) -> None:
             except HTTPException as exc:
                 state["note"] = f"{uid}: {exc.detail}"
             state["done"] = n
+            if progress:
+                progress(n / max(len(uids), 1))
         state["status"] = "pronto"
     except Exception as exc:
         state.update(status="errore", error=str(exc))
@@ -2491,8 +2597,8 @@ def run_scan_all(job_id: str) -> None:
 def files_scan_all(job_id: str, request: Request):
     require_header(request)
     job_dir(job_id)
-    if not yara_cfg()["enabled"]:
-        raise HTTPException(409, "L'analisi dei file con YARA è disattivata: attivala nelle impostazioni")
+    if not yarascan.available():
+        raise HTTPException(409, "yara-python non è installato: pip install yara-python")
     with lock:
         if yara_jobs.get(job_id, {}).get("status") == "in corso":
             return yara_jobs[job_id]
@@ -2531,8 +2637,8 @@ def files_text(job_id: str, ip: str = "") -> str:
 
 def yara_text(job_id: str, uid: str) -> str:
     uid = uid.strip()
-    if not yara_cfg()["enabled"]:
-        return "L'analisi YARA dei file è disattivata nelle impostazioni: chiedi all'utente di attivarla."
+    if not yarascan.available():
+        return "yara-python non è installato: l'analisi YARA non è disponibile."
     saved = yarascan.load_results(job_dir(job_id))["flows"].get(uid)
     return yarascan.summary_text(saved if saved else scan_flow(job_id, uid), uid)
 
@@ -2950,6 +3056,11 @@ def chat_api(job_id: str, body: dict, request: Request):
         import briefing
         aitrace.step("intenti", **briefing.intents(history[-1]["content"]))
         pack, used = briefing.build(history[-1]["content"], items, case, _anomalies(job_id), tools_now, lambda ip: chat_dossier(job_id, ip))
+        if briefing.CAMPAIGN_RE.search(history[-1]["content"]) and has_data(job_id):  # domande su campagne/fasi/collegamenti: i collegamenti li calcola l'app
+            import campaigns
+            ctext = campaigns.all_text(attack_map(job_id).get("campaigns", {}))
+            if ctext:
+                pack, used = (pack + "\n\n" if pack else "") + ctext, [*used, "campagne d'attacco"]
         lv_text = levelreport.chat_text(job_dir(job_id))  # analisi per livello e correlazione già salvate nel caso
         if lv_text:
             pack, used = (pack + "\n" if pack else "") + "[ANALISI PER LIVELLO GIÀ SVOLTE]\n" + lv_text, [*used, "analisi per livello"]

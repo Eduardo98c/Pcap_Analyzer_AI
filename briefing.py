@@ -139,10 +139,14 @@ def host_text(ip: str, dossier, tools: dict, an: dict | None) -> str:
     return "\n".join(parts)
 
 
+CAMPAIGN_RE = re.compile(r"campagn|fasi|kill ?chain|ricostru|collegam|collegat|correla|coordinat|stessa (?:botnet|infrastruttura)|movimento laterale|pivot|come (?:è|e') (?:partit|avvenut)", re.I)
+
+
 def intents(question: str) -> dict:
     """Cosa l'app ha capito della domanda (finisce nella traccia dell'IA)."""
     return {"ip": list(dict.fromkeys(IP_RE.findall(question)))[:2], "tempo": bool(TIME_RE.search(question)), "chi": bool(WHO_RE.search(question)),
             "anomalie": bool(ANOMALY_RE.search(question)), "accessi": bool(LOGIN_RE.search(question)),
+            "campagne": bool(CAMPAIGN_RE.search(question)),
             "servizi": [k for k in SERVICES if re.search(r"\b" + re.escape(k) + r"\b", question, re.I)][:6]}
 
 

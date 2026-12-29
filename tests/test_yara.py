@@ -131,6 +131,21 @@ class Scan(unittest.TestCase):
         self.assertEqual((items[0]["id"], items[0]["severity"], items[0]["uids"]), ("Y1", "critica", ["CAbc123XYZ9"]))
         self.assertIn("Mimikatz_stringhe", items[0]["title"])
 
+    def test_one_problem_per_file_with_all_rules(self):
+        def m(rule, sev):
+            return {"rule": rule, "severity": sev, "description": "", "strings": ["$a: 'x'"], "tags": [], "namespace": "n"}
+        yarascan.save_results(self.tmp, {"flows": {"CAbc123XYZ9": {"src": "10.0.0.5", "dst": "8.8.8.8", "first": 5.0, "files": [
+            {"name": "a.cab", "size": 10, "sha256": "a" * 64, "protocol": "http", "partial": False, "matches": [m("domain", "media"), m("IP", "media"), m("Big_Numbers1", "bassa"), m("Mimikatz", "critica")]},
+            {"name": "b.ini", "size": 5, "sha256": "b" * 64, "protocol": "http", "partial": False, "matches": [m("domain", "media")]}]}}})
+        items = yarascan.problems(self.tmp)
+        self.assertEqual(len(items), 2)  # uno per file, non uno per regola
+        a, b = items
+        self.assertEqual((a["severity"], a["count"], a["rules"][0]), ("critica", 4, "Mimikatz"))  # gravità massima, regole dalla più grave
+        self.assertIn("4 regole YARA sul file a.cab", a["title"])
+        self.assertTrue(all(r in a["meaning"] for r in ("domain", "IP", "Big_Numbers1", "Mimikatz")))
+        self.assertEqual(b["title"], "Regola YARA «domain» sul file b.ini")
+        self.assertNotEqual(a["key"], b["key"])
+
     def test_extraction_with_tshark_deletes_files(self):
         import subprocess, glob, tempfile as tf
         try:
@@ -192,8 +207,7 @@ class Endpoints(unittest.TestCase):
             app.jobs["j1"] = {"index": "pronto", "zeek": "pronto", "sha256": "h" * 16}
             c = TestClient(app.app, base_url="http://127.0.0.1")
             h = {"x-pcap-analyzer": "1"}
-            self.assertEqual(c.post("/api/jobs/j1/files/scan/CAbc123XYZ9", headers=h).status_code, 409)  # spenta di default
-            self.assertTrue(c.put("/api/yara", json={"enabled": True}, headers=h).json()["enabled"])
+            self.assertFalse(c.get("/api/yara").json()["enabled"])  # il vecchio interruttore globale non serve più: la scansione parte solo quando la chiedi
             self.assertEqual(c.get("/api/jobs/j1/files").json()["files"][0]["uids"], ["CAbc123XYZ9"])
             r = c.post("/api/jobs/j1/files/scan/CAbc123XYZ9", headers=h)
             self.assertEqual(r.status_code, 200, r.text)

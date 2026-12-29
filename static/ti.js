@@ -39,25 +39,25 @@ function tiRepCard(r) {
   const d = r.detail || {}, kids = [];
   if (r.provider === "virustotal") {
     const total = (d.malicious || 0) + (d.suspicious || 0) + (d.harmless || 0) + (d.undetected || 0);
-    kids.push(el("h5", {style: r.bad ? "color:#b91c1c" : "", textContent: `VirusTotal · ${d.malicious || 0} motori malevoli, ${d.suspicious || 0} sospetti` + (total ? ` su ${total}` : "")}));
+    kids.push(el("h5", {style: r.bad ? "color:var(--critica)" : "", textContent: `VirusTotal · ${d.malicious || 0} motori malevoli, ${d.suspicious || 0} sospetti` + (total ? ` su ${total}` : "")}));
     const info = [d.owner, d.asn ? "AS " + d.asn : "", d.network, d.country, d.last_analysis ? "ultima analisi " + d.last_analysis : "", d.reputation != null ? "punteggio community " + d.reputation : ""].filter(Boolean);
     if (info.length) kids.push(el("div", {className: "about", textContent: info.join(" · ")}));
     if ((d.tags || []).length) kids.push(el("div", {className: "tichips"}, ...d.tags.map(t => el("b", {textContent: t}))));
     if ((d.engines || []).length) kids.push(el("div", {className: "tieng"}, ...d.engines.map(([n, c, res]) => el("div", {}, el("span", {textContent: n}), el("span", {className: c === "malicious" ? "m" : "s", textContent: (c === "malicious" ? "Malevolo" : "Sospetto") + (res && !["malicious", "suspicious"].includes(res.toLowerCase()) ? ` · ${res}` : "")})))));
     else if (d.malicious || d.suspicious) kids.push(el("div", {className: "about", textContent: "L'elenco dei motori non è stato salvato (verifica fatta con una versione precedente): ripeti la verifica per averlo."}));
   } else if (r.provider === "otx") {
-    kids.push(el("h5", {style: r.bad ? "color:#b91c1c" : "", textContent: `AlienVault OTX · compare in ${d.pulses || 0} pulse (report di threat intelligence)`}));
+    kids.push(el("h5", {style: r.bad ? "color:var(--critica)" : "", textContent: `AlienVault OTX · compare in ${d.pulses || 0} pulse (report di threat intelligence)`}));
     const info = [d.asn, d.country, d.reputation ? "reputazione " + d.reputation : ""].filter(Boolean);
     if (info.length) kids.push(el("div", {className: "about", textContent: info.join(" · ")}));
     if ((d.families || []).length) kids.push(el("div", {className: "about", textContent: "Famiglie di malware: " + d.families.join(", ")}));
     if ((d.tags || []).length) kids.push(el("div", {className: "tichips"}, ...d.tags.map(t => el("b", {textContent: t}))));
     if ((d.recent || []).length) kids.push(el("div", {className: "tieng", style: "grid-template-columns:1fr"}, ...d.recent.map(([n, dt, adv]) => el("div", {}, el("span", {textContent: n}), el("span", {textContent: [dt, adv].filter(Boolean).join(" · ")})))));
   } else if (r.provider === "greynoise") {
-    kids.push(el("h5", {style: r.bad ? "color:#b91c1c" : "", textContent: d.seen ? `GreyNoise · classificazione: ${d.classification || "sconosciuta"}` : "GreyNoise · mai osservato mentre scansiona Internet"}));
+    kids.push(el("h5", {style: r.bad ? "color:var(--critica)" : "", textContent: d.seen ? `GreyNoise · classificazione: ${d.classification || "sconosciuta"}` : "GreyNoise · mai osservato mentre scansiona Internet"}));
     if (d.seen) kids.push(el("div", {className: "about", textContent: [d.name, d.noise ? "rumore di fondo di Internet (scansioni di massa)" : "", d.riot ? "servizio comune e noto (RIOT)" : "", d.last_seen ? "ultima volta " + d.last_seen : "", d.message].filter(Boolean).join(" · ")}));
     else kids.push(el("div", {className: "about", textContent: "Un IP non visto da GreyNoise può essere mirato (non una scansione di massa) oppure semplicemente poco attivo."}));
   } else {
-    kids.push(el("h5", {style: r.bad ? "color:#b91c1c" : "", textContent: `AbuseIPDB · confidenza di abuso ${d.score ?? "?"}/100 · ${d.reports ?? 0} segnalazioni negli ultimi 90 giorni` + (d.users ? ` da ${d.users} utenti` : "")}));
+    kids.push(el("h5", {style: r.bad ? "color:var(--critica)" : "", textContent: `AbuseIPDB · confidenza di abuso ${d.score ?? "?"}/100 · ${d.reports ?? 0} segnalazioni negli ultimi 90 giorni` + (d.users ? ` da ${d.users} utenti` : "")}));
     const info = [d.isp, d.usage, d.domain, d.country, d.tor ? "nodo Tor" : "", d.whitelisted ? "in whitelist" : "", d.last_reported ? "ultima segnalazione " + tiDate(d.last_reported) : ""].filter(Boolean);
     if (info.length) kids.push(el("div", {className: "about", textContent: info.join(" · ")}));
     if ((d.categories || []).length) kids.push(el("div", {className: "tichips"}, ...d.categories.map(([n, k]) => el("b", {textContent: `${n} ×${k}`}))));
@@ -129,8 +129,8 @@ document.addEventListener("pointerdown", ev => { if (!(ev.target.closest && ev.t
 // ---------------------------------------------------------------------------------------------------------------------------
 // Pagina «Threat intelligence» → scheda «Indicatori nel pcap»: gli IP della cattura che compaiono nei feed, dal più critico, a pagine.
 const tiState = {tab: "trovati", page: 0, size: 25, q: "", level: "", feed: "", links: 0, job: ""};
-const TI_LEVEL = {critico: ["#fee2e2", "#991b1b"], alto: ["#ffedd5", "#9a3412"], medio: ["#fef9c3", "#854d0e"], basso: ["#e2e8f0", "#475569"]};
-const tiBytes = v => v > 1e9 ? (v / 1e9).toFixed(1) + " GB" : v > 1e6 ? (v / 1e6).toFixed(1) + " MB" : v > 1e3 ? (v / 1e3).toFixed(1) + " kB" : (v || 0) + " B";
+const TI_LEVEL = {critico: ["color-mix(in srgb,var(--critica) 20%,transparent)", "var(--critica)"], alto: ["color-mix(in srgb,var(--alta) 20%,transparent)", "var(--alta)"],
+  medio: ["color-mix(in srgb,var(--media) 20%,transparent)", "var(--media)"], basso: ["var(--hover)", "var(--dim)"]};
 const tiBadge = lv => { const [bg, fg] = TI_LEVEL[lv] || TI_LEVEL.basso; return el("span", {style: `background:${bg};color:${fg};padding:1px 8px;border-radius:10px;font-weight:700;font-size:12px`, textContent: lv}); };
 
 async function tiFoundView() {
@@ -158,7 +158,7 @@ async function tiFoundView() {
   const rows = [];
   for (const x of d.items) {
     const more = el("a", {href: "#", textContent: "fonti e dettagli ▾", style: "font-weight:600"});
-    const body = el("td", {colSpan: 7, style: "background:#f8fafc"}), detail = el("tr", {hidden: true}, body);
+    const body = el("td", {colSpan: 7, style: "background:var(--panel2)"}), detail = el("tr", {hidden: true}, body);
     const fill = (feeds, rep) => body.replaceChildren(...tiSources(x.ip, feeds, rep, null, async p => {
       const r = await api("/api/intel/lookup", {method: "POST", headers: {"x-pcap-analyzer": "1", "content-type": "application/json"}, body: JSON.stringify({ip: x.ip, provider: p})});
       fill(r.feeds, r.reputation);
@@ -168,14 +168,14 @@ async function tiFoundView() {
     fill(x.feeds, x.reputation);
     more.onclick = e => { e.preventDefault(); detail.hidden = !detail.hidden; more.textContent = detail.hidden ? "fonti e dettagli ▾" : "chiudi dettagli ▴"; };
     rows.push(el("tr", {style: "vertical-align:top"},
-      el("td", {title: x.why.join("\n")}, tiBadge(x.level), el("small", {textContent: `${x.score}/100`, style: "display:block;color:#64748b"})),
+      el("td", {title: x.why.join("\n")}, tiBadge(x.level), el("small", {textContent: `${x.score}/100`, style: "display:block;color:var(--dim)"})),
       el("td", {}, el("a", {href: "#", textContent: x.ip, title: "Threat intelligence di questo IP", onclick: e => { e.preventDefault(); tiOpen(x.ip, e.clientX, e.clientY); }}), el("div", {}, more)),
       el("td", {style: "white-space:normal"}, ...x.feeds.map(f => el("div", {title: f.about || f.name}, el("b", {textContent: tiShort(f.name)}), document.createTextNode(" · " + (f.malware || f.label || f.kind || "")),
-        ...(f.first_seen ? [el("small", {style: "display:block;color:#64748b", textContent: "dal " + tiDate(f.first_seen) + (f.port ? " · porta " + f.port : "")})] : [])))),
-      el("td", {style: "white-space:normal;min-width:180px"}, ...(x.reputation.length ? x.reputation.map(r => el("div", {style: r.bad ? "color:#b91c1c;font-weight:600" : "", textContent: r.text})) : [el("small", {textContent: "non verificata", style: "color:#64748b"})])),
+        ...(f.first_seen ? [el("small", {style: "display:block;color:var(--dim)", textContent: "dal " + tiDate(f.first_seen) + (f.port ? " · porta " + f.port : "")})] : [])))),
+      el("td", {style: "white-space:normal;min-width:180px"}, ...(x.reputation.length ? x.reputation.map(r => el("div", {style: r.bad ? "color:var(--critica);font-weight:600" : "", textContent: r.text})) : [el("small", {textContent: "non verificata", style: "color:var(--dim)"})])),
       el("td", {style: "white-space:normal;min-width:230px"}, el("div", {textContent: x.traffic}), ...x.peers.slice(0, 3).map(p => el("small", {style: "display:block", textContent: `${p.dir} ${p.ip}${p.mine ? " (tuo)" : ""} · ${num(p.packets)} pkt`}))),
       el("td", {}, el("div", {textContent: `${num(x.packets)} pkt · ${tiBytes(x.bytes)}`}), el("small", {textContent: x.first ? `${when(x.first).slice(11, 19)} → ${when(x.last).slice(11, 19)} UTC` : ""})),
-      el("td", {}, ...(x.linked.length ? x.linked.slice(0, 4).map(f => el("div", {}, el("a", {href: "#", textContent: `${f.id} · ${f.severity}`, title: f.title, onclick: e => { e.preventDefault(); go("Problemi"); }}))) : [el("small", {textContent: "nessuno", style: "color:#64748b"})]))), detail);
+      el("td", {}, ...(x.linked.length ? x.linked.slice(0, 4).map(f => el("div", {}, el("a", {href: "#", textContent: `${f.id} · ${f.severity}`, title: f.title, onclick: e => { e.preventDefault(); go("Problemi"); }}))) : [el("small", {textContent: "nessuno", style: "color:var(--dim)"})]))), detail);
   }
   out.push(el("div", {className: "tablewrap"}, el("table", {}, el("tr", {}, ...["Criticità", "IP", "Liste", "Reputazione", "Traffico con i tuoi host", "Traffico e periodo", "Problemi"].map(h => el("th", {textContent: h}))), ...rows)));
   const prev = btn("‹ Precedente", () => { tiState.page = d.page - 1; draw(); }), next = btn("Successivo ›", () => { tiState.page = d.page + 1; draw(); });

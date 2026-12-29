@@ -2,12 +2,13 @@
 <html lang="it">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<script>try{document.documentElement.dataset.theme=localStorage.getItem("pcap-theme")||"medio"}catch(e){document.documentElement.dataset.theme="medio"}</script>
 <title>Pcap_Analyzer_AI</title><link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <aside>
   <div class="brand">Pcap_Analyzer_AI</div>
-  <label id="drop" class="btn primary">+ Nuova analisi<small>trascina qui un PCAP</small>
+  <label id="drop" class="btn primary"><span class="dt"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6M4 20h16"/></svg>Nuova analisi</span><small>trascina qui un PCAP</small>
     <input id="file" type="file" accept=".pcap,.pcapng,.cap" hidden></label>
   <p id="upload" role="status"></p>
   <nav id="menu"></nav>
@@ -15,7 +16,7 @@
   <ul id="jobs"></ul>
 </aside>
 <main>
-  <header><div><button id="back" class="btn" type="button" hidden title="Torna alla schermata precedente (Alt+←)">← Indietro</button><h1 id="title">Benvenuto</h1><p id="sub">Carica un PCAP: parsing, problemi e traffico in un click.</p></div><div id="engine"></div><div id="status"></div></header>
+  <header><div><button id="back" class="btn" type="button" hidden title="Torna alla schermata precedente (Alt+←)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Indietro</button><h1 id="title">Benvenuto</h1><p id="sub">Carica un PCAP: parsing, problemi e traffico in un click.</p></div><div id="engine"></div><div id="themebox"><small>Tema</small><div id="theme" class="segs" role="group" aria-label="Tema"></div></div><div id="status"></div></header>
   <section id="view"></section>
 </main>
 <dialog id="detail"><form method="dialog"><button class="btn">Chiudi</button></form><div id="detail-tools"></div><pre></pre></dialog>
@@ -23,6 +24,7 @@
 <script src="/static/app.js"></script>
   <script src="/static/aiui.js"></script>
   <script src="/static/layers.js"></script>
+  <script src="/static/yara.js"></script>
   <script src="/static/behaviors.js"></script>
   <script src="/static/attackmap.js"></script>
   <script src="/static/anomalyui.js"></script>

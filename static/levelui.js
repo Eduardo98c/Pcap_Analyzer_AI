@@ -2,16 +2,16 @@
 // «Analisi livelli»: analisi approfondita di un livello alla volta (anche senza averlo caricato), lettura dell'IA e report a livelli con correlazione.
 // Backend: levelreport.py (dati), levelai.py (IA), levelexport.py (PDF/Markdown). I risultati restano nel caso e l'assistente li usa nelle risposte.
 const lrState = {open: {}, deep: true, timer: null};
-const lrSev = {critica: "#991b1b", alta: "#ea580c", media: "#ca8a04", bassa: "#2563eb", info: "#64748b"};
+const lrSev = {critica: "#e5383b", alta: "#ea580c", media: "#ca8a04", bassa: "#2563eb", info: "#8394b0"};
 const lrStamp = t => t ? new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
 const lrEngine = () => state.aiDefault === "cloud" ? "cloud" : "";
 
 function lrSeries(sec) {
   const max = Math.max(...sec.values, 1), w = 520, h = 60, bw = w / sec.values.length;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.style.cssText = "width:100%;max-width:560px;height:64px;background:#f8fafc;border:1px solid var(--line);border-radius:6px";
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.style.cssText = "width:100%;max-width:560px;height:64px;background:var(--panel2);border:1px solid var(--line);border-radius:6px";
   sec.values.forEach((v, i) => { const r = document.createElementNS("http://www.w3.org/2000/svg", "rect"); const bh = v / max * (h - 4);
-    r.setAttribute("x", i * bw); r.setAttribute("y", h - bh - 1); r.setAttribute("width", Math.max(bw - 1, 1)); r.setAttribute("height", bh); r.setAttribute("fill", "#2563eb");
+    r.setAttribute("x", i * bw); r.setAttribute("y", h - bh - 1); r.setAttribute("width", Math.max(bw - 1, 1)); r.setAttribute("height", bh); r.setAttribute("fill", "var(--accent)");
     const t = document.createElementNS("http://www.w3.org/2000/svg", "title"); t.textContent = `${lrStamp(sec.start + i * sec.step).slice(11, 16)} · ${v}`; r.append(t); svg.append(r); });
   return svg;
 }
@@ -22,7 +22,7 @@ function lrSection(sec) {
   if (sec.kind === "bars") {
     const max = Math.max(...sec.rows.map(r => r[1]), 1);
     return el("div", {}, head, ...sec.rows.map(([a, b]) => el("div", {className: "row2", style: "gap:8px"}, el("span", {textContent: a, style: "min-width:230px;font-size:12px"}),
-      el("span", {style: `display:inline-block;height:10px;border-radius:3px;background:#2563eb;width:${Math.max(2, b / max * 220)}px`}), el("small", {textContent: num(b)}))));
+      el("span", {style: `display:inline-block;height:10px;border-radius:3px;background:var(--accent);width:${Math.max(2, b / max * 220)}px`}), el("small", {textContent: num(b)}))));
   }
   return el("div", {}, head, el("div", {className: "lvscroll"}, el("table", {className: "lvtbl"}, el("tr", {}, ...sec.columns.map(c => el("th", {textContent: c}))),
     ...sec.rows.map(r => el("tr", {}, ...r.map((v, i) => { const td = el("td", {textContent: typeof v === "number" ? num(v) : String(v)}); if (/^\d+\.\d+\.\d+\.\d+$/.test(String(v))) { td.style.cursor = "pointer"; td.title = "Clic: pannello dell'host · tasto destro: threat intelligence"; td.onclick = () => hubSelect(String(v)); } return td; }))))),
@@ -30,7 +30,7 @@ function lrSection(sec) {
 }
 
 function lrFindings(list) {
-  return list.length ? el("div", {}, ...list.map(f => el("p", {style: "margin:4px 0"}, el("span", {className: "sev " + f.severity, textContent: f.severity, style: `background:${lrSev[f.severity] || "#64748b"};color:#fff;padding:1px 7px;border-radius:9px;font-size:11px;margin-right:6px`}),
+  return list.length ? el("div", {}, ...list.map(f => el("p", {style: "margin:4px 0"}, el("span", {className: "sev " + f.severity, textContent: f.severity, style: `background:${lrSev[f.severity] || "#8394b0"};color:#fff;padding:1px 7px;border-radius:9px;font-size:11px;margin-right:6px`}),
     el("b", {textContent: f.title + ": "}), el("span", {textContent: f.detail})))) : el("p", {className: "note", textContent: "Nessun problema trovato in questo livello."});
 }
 
@@ -38,7 +38,7 @@ function lrResult(r) {
   return el("div", {className: "card"},
     el("div", {className: "toolbar"}, el("h3", {textContent: r.title, style: "margin:0;flex:1"}), el("small", {textContent: `analizzato il ${lrStamp(r.at)} · dati da: ${r.source || "-"}`})),
     el("div", {className: "cards"}, ...r.stats.map(s => el("div", {className: "card", style: "padding:6px 10px"}, el("small", {textContent: s.label}), el("div", {textContent: String(s.value), style: "font-weight:700"})))),
-    ...(r.ai ? [el("div", {className: "card", style: "background:#f4f6fb"}, el("b", {textContent: "Lettura dell'IA (da verificare)"}), el("p", {textContent: r.ai.text, style: "white-space:pre-wrap"}))] : []),
+    ...(r.ai ? [el("div", {className: "card", style: "background:var(--panel2)"}, el("b", {textContent: "Lettura dell'IA (da verificare)"}), el("p", {textContent: r.ai.text, style: "white-space:pre-wrap"}))] : []),
     el("h4", {textContent: "Problemi trovati", style: "margin:10px 0 4px"}), lrFindings(r.findings),
     ...r.sections.map(lrSection), ...(r.warnings ? [el("small", {className: "warn", textContent: "Alcune query non sono riuscite: " + r.warnings.join("; ")})] : []));
 }
@@ -54,8 +54,8 @@ async function lrPage(engine) {
     if (d.state.status === "in corso") { lrState.timer = setTimeout(() => poll(), 2500); const bar = root.querySelector("#lrProgress"); if (bar) bar.replaceWith(lrProgress(d.state)); else await refresh(); }
     else if (root.querySelector("#lrProgress")) await refresh();
   };
-  const lrProgress = s => el("div", {id: "lrProgress", className: "card", style: "background:#eff6ff"}, el("b", {textContent: `In corso: ${s.step || ""}`}),
-    el("div", {style: "height:8px;background:#dbeafe;border-radius:4px;margin:6px 0"}, el("div", {style: `height:8px;border-radius:4px;background:#2563eb;width:${Math.min(100, Math.round((s.done || 0) / Math.max(s.total || 1, 1) * 100))}%`})),
+  const lrProgress = s => el("div", {id: "lrProgress", className: "card", style: "background:var(--accent-soft)"}, el("b", {textContent: `In corso: ${s.step || ""}`}),
+    el("div", {style: "height:8px;background:var(--line);border-radius:4px;margin:6px 0"}, el("div", {style: `height:8px;border-radius:4px;background:var(--accent);width:${Math.min(100, Math.round((s.done || 0) / Math.max(s.total || 1, 1) * 100))}%`})),
     btn("Annulla", () => post(`/api/jobs/${id}/cancel`).catch(e => alert(e.message))));
   const act = async (url, body) => { try { await post(url, body); await refresh(); poll(); } catch (e) { alert(e.message); } };
   async function lrBuild() {

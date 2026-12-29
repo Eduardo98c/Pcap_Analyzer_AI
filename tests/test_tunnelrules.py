@@ -189,6 +189,34 @@ class Tunnel(unittest.TestCase):
             pk.append(timed(eth() / IP(src=A, dst="203.0.113.50") / UDP(sport=45000, dport=9999) / Raw(b"x" * 20), t + 100 + k * 30))
         self.assertTrue(any("periodico" in x and "9999" in x for x in self.titles(self.detect(pk))))
 
+    def test_beacon_with_syn_retransmissions_and_changing_cadence(self):
+        """Caso reale (botnet ARES, CIC-IDS2017): SYN verso un C2 che non risponde, 3 ritrasmissioni per tentativo (0, +0,5, +1 s con la stessa porta),
+        cadenza 10 s per un tratto, poi 100 s, poi ~120 s."""
+        C2 = "45.33.32.77"
+        t, pk, port = 1_700_000_000.0, [], 40000
+        phases = [(10, 40), (100, 60), (121, 15)]
+        for period, count in phases:
+            for _ in range(count):
+                port += 1
+                tries = (0.0, 0.5, 1.0) if period == 100 else (0.0,)
+                for d in tries:
+                    pk.append(timed(eth() / IP(src=A, dst=C2) / TCP(sport=port, dport=8080, flags="S"), t + d))
+                t += period + (port % 5) * 0.01
+        titles = self.titles(self.detect(pk))
+        self.assertTrue(any("periodico" in x and "8080" in x for x in titles), titles)
+
+    def test_retransmitted_syns_alone_do_not_make_a_beacon(self):
+        """Un solo tentativo con molte ritrasmissioni (stessa porta) non è un ritmo: va ignorato."""
+        pk = [timed(eth() / IP(src=A, dst="45.33.32.78") / TCP(sport=41000, dport=8080, flags="S"), 1_700_000_000.0 + k * 0.5) for k in range(30)]
+        self.assertFalse(any("periodico" in x for x in self.titles(self.detect(pk))))
+
+    def test_changing_but_irregular_traffic_is_still_quiet(self):
+        pk, t = [], 1_700_000_000.0
+        for k in range(60):
+            t += 1 + (k * 37 % 23) * 3.1
+            pk.append(timed(eth() / IP(src=A, dst="45.33.32.79") / TCP(sport=42000 + k, dport=8080, flags="S"), t))
+        self.assertFalse(any("periodico" in x for x in self.titles(self.detect(pk))))
+
 
 if __name__ == "__main__":
     unittest.main()

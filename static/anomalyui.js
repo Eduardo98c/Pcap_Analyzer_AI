@@ -10,28 +10,28 @@ const anxState = {feature: "pk", only: false, cluster: null, t: null, timer: nul
 const ANX_COLORS = ["#2563eb", "#16a34a", "#ea580c", "#9333ea", "#0891b2", "#be123c"];
 
 function anxZColor(z) {
-  if (z < 1) return "#f1f5f9";
+  if (z < 1) return "var(--track)";
   const lerp = (a, b, k) => Math.round(a + (b - a) * k), mix = (c1, c2, k) => `rgb(${lerp(c1[0], c2[0], k)},${lerp(c1[1], c2[1], k)},${lerp(c1[2], c2[2], k)})`;
   return z < 4 ? mix([226, 240, 240], [13, 148, 136], (z - 1) / 3) : mix([13, 148, 136], [220, 38, 38], Math.min((z - 4) / 8, 1));
 }
 
 function anxTimeline(d, info, getT, setT) {
   const W = 1000, H = 150, L = 46, R = 10, T = 14, B = 22, nb = d.buckets, tl = d.timeline;
-  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;cursor:crosshair"});
+  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:8px;cursor:crosshair"});
   const x = b => L + (b + 0.5) / nb * (W - L - R), y = (v, m) => H - B - (v / (m || 1)) * (H - B - T);
   const mp = Math.max(...tl.pk, 1), mh = Math.max(...tl.hosts, 1);
   const line = (arr, m, color) => sv("polyline", {points: arr.map((v, b) => `${x(b).toFixed(1)},${y(v, m).toFixed(1)}`).join(" "), fill: "none", stroke: color, "stroke-width": 1.8});
-  svg.append(sv("polygon", {points: `${x(0)},${H - B} ` + tl.pk.map((v, b) => `${x(b).toFixed(1)},${y(v, mp).toFixed(1)}`).join(" ") + ` ${x(nb - 1)},${H - B}`, fill: "#dbeafe", opacity: .7}),
+  svg.append(sv("polygon", {points: `${x(0)},${H - B} ` + tl.pk.map((v, b) => `${x(b).toFixed(1)},${y(v, mp).toFixed(1)}`).join(" ") + ` ${x(nb - 1)},${H - B}`, fill: "color-mix(in srgb,var(--bassa) 28%,transparent)", opacity: .7}),
     line(tl.pk, mp, "#2563eb"), line(tl.hosts, mh, "#94a3b8"));
-  const lab = (txt, px, py, anchor = "start", color = "#475569") => { const t = sv("text", {x: px, y: py, "text-anchor": anchor, style: `font-size:10px;fill:${color}`}); t.textContent = txt; return t; };
-  svg.append(lab(`${mp} pacchetti/finestra`, L + 4, T - 3, "start", "#2563eb"), lab(`${mh} host attivi`, W - R, T - 3, "end", "#64748b"),
+  const lab = (txt, px, py, anchor = "start", color = "var(--mute)") => { const t = sv("text", {x: px, y: py, "text-anchor": anchor, style: `font-size:10px;fill:${color}`}); t.textContent = txt; return t; };
+  svg.append(lab(`${mp} pacchetti/finestra`, L + 4, T - 3, "start", "#2563eb"), lab(`${mh} host attivi`, W - R, T - 3, "end", "var(--mute)"),
     lab(when(d.t0).slice(11, 19), L, H - 6), lab(when(d.t1).slice(11, 19), W - R, H - 6, "end"), lab(`finestre da ${d.bucket} s`, W / 2, H - 6, "middle"));
   for (const e of d.episodes) { const b = Math.min(nb - 1, Math.max(0, Math.round((e.first - d.t0) / d.bucket))); if (e.scope === "popolazione") continue;
     const m = sv("path", {d: `M${x(b) - 4} ${T + 8} L${x(b) + 4} ${T + 8} L${x(b)} ${T + 1}z`, fill: e.z >= 8 ? "#dc2626" : "#d97706", style: "cursor:pointer"});
     m.addEventListener("mouseenter", () => info.show(`${e.ip}\n${e.text}\n${when(e.first).slice(11, 19)} UTC`)); m.addEventListener("mouseleave", () => info.reset());
     m.addEventListener("click", ev => { ev.stopPropagation(); anxState.host = e.ip; info.pin(`${e.ip}\n${e.text}`); setT(null, true); });
     svg.append(m); }
-  const head = sv("line", {y1: T, y2: H - B, stroke: "#111", "stroke-width": 1.5, "stroke-dasharray": "3 2"}); svg.append(head);
+  const head = sv("line", {y1: T, y2: H - B, stroke: "var(--ink)", "stroke-width": 1.5, "stroke-dasharray": "3 2"}); svg.append(head);
   svg.amHead = () => { const t = getT(); head.setAttribute("x1", x(t == null ? nb - 1 : t)); head.setAttribute("x2", x(t == null ? nb - 1 : t)); };
   svg.addEventListener("click", ev => { const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W; setT(Math.max(0, Math.min(nb - 1, Math.round((px - L) / (W - L - R) * nb - 0.5)))); });
   svg.addEventListener("mousemove", ev => { const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W, b = Math.max(0, Math.min(nb - 1, Math.round((px - L) / (W - L - R) * nb - 0.5)));
@@ -42,20 +42,20 @@ function anxTimeline(d, info, getT, setT) {
 
 function anxHeat(d, hosts, info, getT, onPick) {
   const f = anxState.feature, nb = d.buckets, L = 150, W = 1000, rowH = 15, H = hosts.length * rowH + 8, cw = (W - L - 10) / nb;
-  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:8px"});
+  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:8px"});
   const cells = [];
   const epi = new Set(d.episodes.filter(e => e.scope === "host" && e.feature === f).map(e => e.ip + "|" + Math.round((e.first - d.t0) / d.bucket)));
   hosts.forEach(([ip, row], i) => {
-    const t = sv("text", {x: 4, y: i * rowH + 12, style: `font-size:11px;cursor:pointer;fill:${anxWho(d, ip).attacker || row.score >= 40 ? "#b91c1c" : anxWho(d, ip).role ? "#2563eb" : "#334155"};font-weight:${anxState.host === ip || anxWho(d, ip).attacker ? 700 : 400}`});
+    const t = sv("text", {x: 4, y: i * rowH + 12, style: `font-size:11px;cursor:pointer;fill:${anxWho(d, ip).attacker || row.score >= 40 ? "var(--critica)" : anxWho(d, ip).role ? "#2563eb" : "var(--ink)"};font-weight:${anxState.host === ip || anxWho(d, ip).attacker ? 700 : 400}`});
     t.textContent = `${ip}${anxTag(d, ip)}${row.score ? "  σ" + row.score : ""}`; t.append(sv("title", {}, `${ip}${anxWhoText(d, ip) ? "\n" + anxWhoText(d, ip) : ""}`));
     t.addEventListener("click", () => onPick(ip)); svg.append(t);
     for (let b = 0; b < nb; b++) {
-      const z = row[f + "_z"][b], v = row[f][b], c = sv("rect", {x: L + b * cw, y: i * rowH + 2, width: Math.max(cw - 0.6, 1), height: rowH - 2, fill: v ? anxZColor(z) : "#fff", stroke: epi.has(ip + "|" + b) ? "#111" : "none", "stroke-width": 1.2});
+      const z = row[f + "_z"][b], v = row[f][b], c = sv("rect", {x: L + b * cw, y: i * rowH + 2, width: Math.max(cw - 0.6, 1), height: rowH - 2, fill: v ? anxZColor(z) : "var(--paper)", stroke: epi.has(ip + "|" + b) ? "var(--ink)" : "none", "stroke-width": 1.2});
       c.addEventListener("mouseenter", () => info.show(`${ip} · ${when(d.t0 + b * d.bucket).slice(11, 19)} UTC\n${d.labels[f]}: ${v} (base ${row[f + "_base"]}, scarto ${z})`)); c.addEventListener("mouseleave", () => info.reset());
       c.addEventListener("click", () => onPick(ip)); cells.push([c, b]); svg.append(c);
     }
   });
-  const head = sv("rect", {y: 0, height: H, fill: "#fff", opacity: .55, style: "pointer-events:none"}); svg.append(head);
+  const head = sv("rect", {y: 0, height: H, fill: "var(--paper)", opacity: .55, style: "pointer-events:none"}); svg.append(head);
   svg.amHead = () => { const t = getT(); const x0 = L + (t == null ? nb : t + 1) * cw; head.setAttribute("x", x0); head.setAttribute("width", Math.max(W - x0, 0)); };
   return svg;
 }
@@ -64,19 +64,19 @@ function anxScatter(d, info, getT, onPick) {
   const W = 520, H = 380, pts = d.clusters.points, xs = pts.map(p => p.x), ys = pts.map(p => p.y), pad = 30;
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
   const X = v => pad + (v - x0) / ((x1 - x0) || 1) * (W - 2 * pad), Y = v => H - pad - (v - y0) / ((y1 - y0) || 1) * (H - 2 * pad);
-  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:8px"});
+  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:8px"});
   const firstEp = {}; for (const e of d.episodes) { const b = Math.round((e.first - d.t0) / d.bucket); firstEp[e.ip] = Math.min(firstEp[e.ip] ?? 1e9, b); }
   const cum = ip => { const s = d.series[ip]; return s ? s.pk : null; };
   const maxPk = Math.max(...Object.values(d.series).map(s => s.pk.reduce((a, b) => a + b, 0)), 1);
   const els = pts.map(p => {
-    const c = sv("circle", {cx: X(p.x), cy: Y(p.y), r: 5, fill: ANX_COLORS[p.cluster % ANX_COLORS.length], "fill-opacity": .75, stroke: "#fff", "stroke-width": 1, style: "cursor:pointer"});
+    const c = sv("circle", {cx: X(p.x), cy: Y(p.y), r: 5, fill: ANX_COLORS[p.cluster % ANX_COLORS.length], "fill-opacity": .75, stroke: "var(--paper)", "stroke-width": 1, style: "cursor:pointer"});
     const ring = sv("circle", {cx: X(p.x), cy: Y(p.y), r: 9, fill: "none", stroke: "#dc2626", "stroke-width": 2, style: "pointer-events:none", display: "none"});
     const hs = d.hosts.find(h => h.ip === p.ip);
     c.addEventListener("mouseenter", () => info.show(`${p.ip} · gruppo ${p.cluster + 1}: ${(d.clusters.groups.find(g => g.id === p.cluster) || {}).label || ""}${hs ? `\nanomalia ${hs.score} (${hs.level})` : ""}`));
     c.addEventListener("mouseleave", () => info.reset()); c.addEventListener("click", () => onPick(p.ip));
     svg.append(c, ring); return {p, c, ring};
   });
-  const lab = (txt, px, py, anchor) => { const t = sv("text", {x: px, y: py, "text-anchor": anchor, style: "font-size:10px;fill:#64748b"}); t.textContent = txt; return t; };
+  const lab = (txt, px, py, anchor) => { const t = sv("text", {x: px, y: py, "text-anchor": anchor, style: "font-size:10px;fill:var(--mute)"}); t.textContent = txt; return t; };
   svg.append(lab("profilo di comportamento (proiezione 2D)", W / 2, H - 8, "middle"));
   svg.amHead = () => { const t = getT();
     for (const {p, c, ring} of els) {
@@ -93,12 +93,12 @@ function anxSpark(d, ip) {
   const s = d.series[ip], nb = d.buckets, W = 300, H = 38, wrap = el("div", {style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:8px"});
   for (const f of d.features) {
     const arr = s[f], m = Math.max(...arr, 1), base = s[f + "_base"];
-    const svg = sv("svg", {viewBox: `0 0 ${W} ${H + 14}`, style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:6px"});
+    const svg = sv("svg", {viewBox: `0 0 ${W} ${H + 14}`, style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:6px"});
     const xx = b => 4 + b / Math.max(nb - 1, 1) * (W - 8), yy = v => H - (v / m) * (H - 6);
     svg.append(sv("polyline", {points: arr.map((v, b) => `${xx(b).toFixed(1)},${yy(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#2563eb", "stroke-width": 1.5}),
       sv("line", {x1: 4, x2: W - 4, y1: yy(base), y2: yy(base), stroke: "#94a3b8", "stroke-dasharray": "3 3"}));
     s[f + "_z"].forEach((z, b) => { if (z >= 4) svg.append(sv("circle", {cx: xx(b), cy: yy(arr[b]), r: 3.5, fill: "#dc2626"})); });
-    const t = sv("text", {x: 4, y: H + 11, style: "font-size:10px;fill:#475569"}); t.textContent = `${d.labels[f]} · max ${m} · base ${base}`; svg.append(t);
+    const t = sv("text", {x: 4, y: H + 11, style: "font-size:10px;fill:var(--mute)"}); t.textContent = `${d.labels[f]} · max ${m} · base ${base}`; svg.append(t);
     wrap.append(svg);
   }
   return wrap;
@@ -113,7 +113,7 @@ async function anxPage() {
   const refresh = () => { for (const k of Object.values(parts)) k.amHead && k.amHead(); lab.textContent = anxState.t == null ? "tutto il periodo" : when(d.t0 + anxState.t * d.bucket).slice(11, 19) + " UTC"; range.value = anxState.t ?? nb - 1; };
   const setT = (t, keep) => { if (!keep) anxState.t = t; refresh(); };
   const onPick = ip => { anxState.host = ip; const h = d.hosts.find(x => x.ip === ip);
-    hostPanel.replaceChildren(el("h3", {textContent: ip}), ...(anxWhoText(d, ip) ? [el("p", {style: anxWho(d, ip).attacker ? "color:#b91c1c;font-weight:700" : "", textContent: anxWhoText(d, ip)})] : []), ...(h ? [el("p", {textContent: `Punteggio ${h.score} (${h.level}) · ${when(h.first)} → ${when(h.last)}`}), el("ul", {}, ...h.reasons.map(r => el("li", {textContent: r})))] : [el("p", {textContent: "Nessuna anomalia rilevata per questo host."})]),
+    hostPanel.replaceChildren(el("h3", {textContent: ip}), ...(anxWhoText(d, ip) ? [el("p", {style: anxWho(d, ip).attacker ? "color:var(--critica);font-weight:700" : "", textContent: anxWhoText(d, ip)})] : []), ...(h ? [el("p", {textContent: `Punteggio ${h.score} (${h.level}) · ${when(h.first)} → ${when(h.last)}`}), el("ul", {}, ...h.reasons.map(r => el("li", {textContent: r})))] : [el("p", {textContent: "Nessuna anomalia rilevata per questo host."})]),
       ...(d.series[ip] ? [anxSpark(d, ip)] : [el("p", {className: "note", textContent: "Serie temporale non mostrata (host fuori dai primi 60 per attività)."})]),
       el("span"));
     hubSelect(ip); info.pin(`${ip}${h ? "\n" + h.reasons.join("\n") : ""}`); };
@@ -185,7 +185,7 @@ function anxEvoSim(d, ev, canvas, info, hostBox, feedBox) {
   const CX = W / 2, CY = H / 2, RX = W * 0.43, RY = H * 0.41, ang = new Float32Array(N), extOrder = [...ev.hosts.keys()].filter(i => ev.ext[i]).sort((a, b) => ev.hosts[a].localeCompare(ev.hosts[b], undefined, {numeric: true}));
   extOrder.forEach((i, k) => { ang[i] = -Math.PI / 2 + 2 * Math.PI * (k + 0.5) / Math.max(extOrder.length, 1); });
   const zoneLayout = () => anxEvo.layout === "zone";
-  const colorOf = i => ev.cluster[i] >= 0 ? ANX_COLORS[ev.cluster[i] % ANX_COLORS.length] : "#64748b";
+  const colorOf = i => ev.cluster[i] >= 0 ? ANX_COLORS[ev.cluster[i] % ANX_COLORS.length] : "var(--mute)";
   let t = -1, hover = -1, lastFrame = performance.now(), acc = 0, frame = 0, feedFor = -2;
   const maxCum = () => maxC;  // calcolato una volta per fotogramma (prima si ricalcolava ad ogni nodo: era la causa dello scatto)
   const spawn = i => { const first = byB[ev.first[i]].find(e => (e[1] === i || e[2] === i) && alive[e[1] === i ? e[2] : e[1]]); const o = first ? (e => e[1] === i ? e[2] : e[1])(first) : -1;
@@ -256,13 +256,13 @@ function anxEvoSim(d, ev, canvas, info, hostBox, feedBox) {
     if (focus >= 0) {
       for (const [s_, d_, p] of top(all.filter(([s_, d_]) => s_ !== focus && d_ !== focus), 40)) stroke(s_, d_, p, "#94a3b8", .07, false);
       const mine = top(all.filter(([s_, d_]) => s_ === focus || d_ === focus), 40);
-      for (const [s_, d_, p] of mine) stroke(s_, d_, p, isNew(p) ? "#ea580c" : isRecent(p) ? "#0d9488" : "#475569", isRecent(p) || isNew(p) ? .95 : .6, true);
-      ctx.fillStyle = "#334155"; ctx.font = "10px system-ui, sans-serif";
+      for (const [s_, d_, p] of mine) stroke(s_, d_, p, isNew(p) ? "#ea580c" : isRecent(p) ? "#0d9488" : cv("--mute"), isRecent(p) || isNew(p) ? .95 : .6, true);
+      ctx.fillStyle = cv("--ink"); ctx.font = "10px system-ui, sans-serif";
       for (const [s_, d_, p] of mine.slice(0, 10)) { const mx = (x[s_] + x[d_]) / 2, my = (y[s_] + y[d_]) / 2, txt = `${p.pk} pkt`, tw = ctx.measureText(txt).width + 4;
-        ctx.fillStyle = "rgba(255,255,255,.9)"; ctx.fillRect(mx - tw / 2, my - 8, tw, 12); ctx.fillStyle = "#334155"; ctx.fillText(txt, mx, my + 1); }
+        ctx.fillStyle = cv("--halo"); ctx.fillRect(mx - tw / 2, my - 8, tw, 12); ctx.fillStyle = cv("--ink"); ctx.fillText(txt, mx, my + 1); }
       ctx.font = "11px system-ui, sans-serif";
     } else {
-      for (const [s_, d_, p] of top(all.filter(([, , p]) => !isRecent(p) && !isNew(p)), 60)) stroke(s_, d_, p, "#64748b", .28, false);
+      for (const [s_, d_, p] of top(all.filter(([, , p]) => !isRecent(p) && !isNew(p)), 60)) stroke(s_, d_, p, "#8394b0", .28, false);
       for (const [s_, d_, p] of top(all.filter(([, , p]) => isRecent(p) && !isNew(p)), 60)) stroke(s_, d_, p, "#0d9488", .75, false);
       for (const [s_, d_, p] of top(all.filter(([, , p]) => isNew(p)), 40)) stroke(s_, d_, p, "#ea580c", .95, true);
     }
@@ -272,17 +272,17 @@ function anxEvoSim(d, ev, canvas, info, hostBox, feedBox) {
     for (let i = 0; i < N; i++) { if (!alive[i]) continue; const age = Math.min(1, (nowMs - born[i]) / 700), grow = age * (2 - age), isG = ev.members[i].length > 1, r0 = rad(i), r = (isG ? Math.max(r0, 9) : r0) * (0.35 + 0.65 * grow), sel = i === anxEvo.sel || i === hover;
       ctx.globalAlpha = (dim(i) ? .14 : 1) * age;
       ctx.beginPath(); ctx.arc(x[i], y[i], r, 0, 6.283); ctx.fillStyle = isG ? "#94a3b8" : colorOf(i); ctx.fill();
-      if (isG) { ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.5; ctx.setLineDash([3, 2]); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = "#fff"; ctx.font = "bold 10px system-ui, sans-serif"; ctx.fillText(String(ev.members[i].length), x[i], y[i] + 3.5); ctx.font = "11px system-ui, sans-serif"; }
-      if (pin[i]) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 2, 0, 6.283); ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.stroke(); ctx.setLineDash([]); }
+      if (isG) { ctx.strokeStyle = cv("--mute"); ctx.lineWidth = 1.5; ctx.setLineDash([3, 2]); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = "#fff"; ctx.font = "bold 10px system-ui, sans-serif"; ctx.fillText(String(ev.members[i].length), x[i], y[i] + 3.5); ctx.font = "11px system-ui, sans-serif"; }
+      if (pin[i]) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 2, 0, 6.283); ctx.strokeStyle = cv("--ink"); ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.stroke(); ctx.setLineDash([]); }
       if (anomAt[i] <= t) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 4, 0, 6.283); ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2; ctx.stroke(); }
       const w = whoOf(i);
-      if (w.attacker) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 8, 0, 6.283); ctx.strokeStyle = "#7f1d1d"; ctx.lineWidth = 3; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]); }
+      if (w.attacker) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 8, 0, 6.283); ctx.strokeStyle = cv("--critica"); ctx.lineWidth = 3; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]); }
       else if (w.role) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 3, 0, 6.283); ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 1.5; ctx.stroke(); }
-      if (sel) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 7, 0, 6.283); ctx.strokeStyle = "#111"; ctx.lineWidth = 1.5; ctx.stroke(); }
+      if (sel) { ctx.beginPath(); ctx.arc(x[i], y[i], r + 7, 0, 6.283); ctx.strokeStyle = cv("--ink"); ctx.lineWidth = 1.5; ctx.stroke(); }
       ctx.globalAlpha = 1;
       const tag = ev.members[i].length === 1 ? anxTag(d, ev.hosts[i]) : "";
       if (sel || (focus >= 0 && near.has(i)) || (focus < 0 && (w.attacker || (anxEvo.names && (anomAt[i] <= t || degree(i) >= 12 || w.role || (isG && degree(i) >= 2))))))
-        cand.push({prio: sel ? 0 : focus >= 0 ? 1 : w.attacker ? 1 : anomAt[i] <= t ? 2 : 3, i, r, text: ev.hosts[i] + tag, color: w.attacker ? "#7f1d1d" : w.role ? "#1d4ed8" : "#1e293b"}); }
+        cand.push({prio: sel ? 0 : focus >= 0 ? 1 : w.attacker ? 1 : anomAt[i] <= t ? 2 : 3, i, r, text: ev.hosts[i] + tag, color: w.attacker ? cv("--critica") : w.role ? cv("--bassa") : cv("--ink")}); }
     // nomi senza sovrapposizioni: i più importanti per primi, ognuno nella prima posizione libera; alone bianco per leggerli sopra le linee
     cand.sort((a, b) => a.prio - b.prio || degree(b.i) - degree(a.i));
     const taken = [], clash = (bx, by, bw) => taken.some(q => bx < q[0] + q[2] && bx + bw > q[0] && by < q[1] + 14 && by + 14 > q[1]);
@@ -292,18 +292,18 @@ function anxEvoSim(d, ev, canvas, info, hostBox, feedBox) {
       const free = spots.find(([sx, sy]) => !clash(x[c.i] + sx - tw / 2, y[c.i] + sy - 11, tw)) || (c.prio === 0 ? spots[0] : null);
       if (!free) continue;
       const [sx, sy] = free; taken.push([x[c.i] + sx - tw / 2, y[c.i] + sy - 11, tw]);
-      ctx.lineWidth = 3.5; ctx.strokeStyle = "rgba(255,255,255,.92)"; ctx.strokeText(c.text, x[c.i] + sx, y[c.i] + sy); ctx.fillStyle = c.color; ctx.fillText(c.text, x[c.i] + sx, y[c.i] + sy);
+      ctx.lineWidth = 3.5; ctx.strokeStyle = cv("--halo"); ctx.strokeText(c.text, x[c.i] + sx, y[c.i] + sy); ctx.fillStyle = c.color; ctx.fillText(c.text, x[c.i] + sx, y[c.i] + sy);
     }
-    ctx.textAlign = "left"; ctx.fillStyle = "#334155"; ctx.font = "13px system-ui, sans-serif";
+    ctx.textAlign = "left"; ctx.fillStyle = cv("--ink"); ctx.font = "13px system-ui, sans-serif";
     const act = alive.reduce((a, b) => a + b, 0);
     ctx.fillText(`${t >= 0 ? when(d.t0 + t * d.bucket).slice(11, 19) + " UTC" : "—"} · finestra ${Math.max(t, 0) + 1}/${nb} · ${act} nodi (${ev.total} host) · ${weight.size} relazioni`, 12, 20);
-    if (focus >= 0) { ctx.fillStyle = "#475569"; ctx.fillText(`In evidenza: ${ev.hosts[focus]} · ${peers[focus].size} interlocutori (clic nel vuoto per tornare alla vista generale)`, 12, 38); }
+    if (focus >= 0) { ctx.fillStyle = cv("--mute"); ctx.fillText(`In evidenza: ${ev.hosts[focus]} · ${peers[focus].size} interlocutori (clic nel vuoto per tornare alla vista generale)`, 12, 38); }
     ctx.font = "12px system-ui, sans-serif"; ctx.fillStyle = "#ea580c"; ctx.fillText("━ primo contatto", 12, H - 12); ctx.fillStyle = "#0d9488"; ctx.fillText("━ traffico recente", 120, H - 12);
-    ctx.fillStyle = "#64748b"; ctx.fillText("━ relazioni passate (le principali)", 240, H - 12); ctx.fillStyle = "#334155"; ctx.fillText("spessore = traffico", 430, H - 12);
-    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(555, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.fillStyle = "#334155"; ctx.fillText("anomalo", 567, H - 12);
-    ctx.strokeStyle = "#7f1d1d"; ctx.setLineDash([4, 3]); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(640, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = "#7f1d1d"; ctx.fillText("IP esterno che attacca", 652, H - 12);
-    ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(800, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.fillStyle = "#1d4ed8"; ctx.fillText("host con ruolo", 812, H - 12);
-    ctx.fillStyle = "#94a3b8"; ctx.beginPath(); ctx.arc(912, H - 16, 7, 0, 6.283); ctx.fill(); ctx.fillStyle = "#334155"; ctx.fillText("= più host esterni", 924, H - 12);
+    ctx.fillStyle = "#8394b0"; ctx.fillText("━ relazioni passate (le principali)", 240, H - 12); ctx.fillStyle = cv("--ink"); ctx.fillText("spessore = traffico", 430, H - 12);
+    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(555, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.fillStyle = cv("--ink"); ctx.fillText("anomalo", 567, H - 12);
+    ctx.strokeStyle = cv("--critica"); ctx.setLineDash([4, 3]); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(640, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = cv("--critica"); ctx.fillText("IP esterno che attacca", 652, H - 12);
+    ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(800, H - 16, 6, 0, 6.283); ctx.stroke(); ctx.fillStyle = cv("--bassa"); ctx.fillText("host con ruolo", 812, H - 12);
+    ctx.fillStyle = "#94a3b8"; ctx.beginPath(); ctx.arc(912, H - 16, 7, 0, 6.283); ctx.fill(); ctx.fillStyle = cv("--ink"); ctx.fillText("= più host esterni", 924, H - 12);
   }
   function relRows(i) {  // relazioni del nodo, in ordine di primo contatto: chi, in che verso, quando è iniziata, quanto traffico
     const rows = [];
@@ -386,19 +386,19 @@ function anxGantt(d, ev, info, onPick) {
     r.v[b] += pk; r.tot += pk; r.first = Math.min(r.first, b); }
   const rank = r => r.tot * (1 + 2 * ((ev.score[r.s] > 0 || ev.score[r.d] > 0) ? 1 : 0)) * (1 + (r.first > 0 ? 0.5 : 0)), rows = [...rel.values()].sort((a, b) => rank(b) - rank(a)).slice(0, 40).sort((a, b) => a.first - b.first || b.tot - a.tot);
   const L = 330, W = 1000, rowH = 16, H = rows.length * rowH + 26, cw = (W - L - 8) / nb;
-  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:8px"});
+  const svg = sv("svg", {viewBox: `0 0 ${W} ${H}`, style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:8px"});
   const tm = b => when(d.t0 + b * d.bucket).slice(11, 19);
   rows.forEach((r, i) => {
     const mx = Math.max(...r.v, 1), y0 = 22 + i * rowH, bad = ev.score[r.s] > 0 || ev.score[r.d] > 0;
-    const t = sv("text", {x: 4, y: y0 + 11, style: `font-size:11px;cursor:pointer;fill:${bad ? "#b91c1c" : "#334155"}`}); const lab = `${ev.hosts[r.s]} → ${ev.hosts[r.d]}`; t.textContent = lab.length > 52 ? lab.slice(0, 51) + "…" : lab;
+    const t = sv("text", {x: 4, y: y0 + 11, style: `font-size:11px;cursor:pointer;fill:${bad ? "var(--critica)" : "var(--ink)"}`}); const lab = `${ev.hosts[r.s]} → ${ev.hosts[r.d]}`; t.textContent = lab.length > 52 ? lab.slice(0, 51) + "…" : lab;
     t.append(sv("title", {}, `${lab}\n${r.tr} · ${r.tot} pacchetti\nprimo contatto ${tm(r.first)} UTC`)); t.addEventListener("click", () => onPick(r.s)); svg.append(t);
     for (let b = 0; b < nb; b++) if (r.v[b]) { const k = Math.log1p(r.v[b]) / Math.log1p(mx), c = sv("rect", {x: L + b * cw, y: y0 + 1, width: Math.max(cw - 0.5, 1), height: rowH - 3, fill: `rgba(37,99,235,${(0.2 + 0.8 * k).toFixed(2)})`});
       c.addEventListener("mouseenter", () => info.show(`${lab}\n${tm(b)} UTC · ${r.v[b]} pacchetti (${r.tr})`)); c.addEventListener("mouseleave", () => info.reset()); c.addEventListener("click", () => onPick(r.s)); svg.append(c); }
     svg.append(sv("path", {d: `M${L + r.first * cw - 3} ${y0 + 1} L${L + r.first * cw + 3} ${y0 + 1} L${L + r.first * cw} ${y0 + 7}z`, fill: "#ea580c"}));
   });
-  const lab2 = (txt, px, anchor) => { const t = sv("text", {x: px, y: 12, "text-anchor": anchor, style: "font-size:10px;fill:#64748b"}); t.textContent = txt; return t; };
+  const lab2 = (txt, px, anchor) => { const t = sv("text", {x: px, y: 12, "text-anchor": anchor, style: "font-size:10px;fill:var(--mute)"}); t.textContent = txt; return t; };
   svg.append(lab2(tm(0) + " UTC", L, "start"), lab2(tm(nb - 1) + " UTC", W - 8, "end"));
-  const head = sv("line", {y1: 16, y2: H - 2, stroke: "#111", "stroke-width": 1.5, "stroke-dasharray": "3 2"}); svg.append(head);
+  const head = sv("line", {y1: 16, y2: H - 2, stroke: "var(--ink)", "stroke-width": 1.5, "stroke-dasharray": "3 2"}); svg.append(head);
   return {node: rows.length ? svg : el("p", {className: "note", textContent: "Nessuna relazione da mostrare."}), amHead: t => { const xx = L + ((t < 0 ? 0 : t) + 0.5) * cw; head.setAttribute("x1", xx); head.setAttribute("x2", xx); }};
 }
 
@@ -407,7 +407,7 @@ async function anxEvolutionPage() {
   if (!d.available || !d.evolution || !d.evolution.edges.length) return [el("h2", {textContent: "Evoluzione nel tempo"}), el("p", {className: "note", textContent: "Non disponibile: servono il livello 3 e almeno qualche relazione tra host. " + (d.reason || "")})];
   if (anxEvo.job !== id) Object.assign(anxEvo, {job: id, t: -1, playing: false, sel: -1, expanded: new Set()});
   const nb = d.evolution.buckets, info = amInfo(), hostBox = el("div"), feedBox = el("ul", {style: "max-height:240px;overflow:auto;margin:6px 0;padding-left:18px;font-size:13px"});
-  const canvas = el("canvas", {style: "width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;display:block"});
+  const canvas = el("canvas", {style: "width:100%;background:var(--paper);border:1px solid var(--line);border-radius:8px;display:block"});
   const lab = el("span", {className: "note"}), range = el("input", {type: "range", min: 0, max: nb - 1, step: 1, style: "width:340px", value: Math.max(anxEvo.t, 0)});
   const ev = anxPrep(d, anxEvo.group), sim = anxEvoSim(d, ev, canvas, info, hostBox, feedBox); anxEvo.sim = sim;
   const gantt = anxGantt(d, ev, info, i => sim.pick(i)); sim.onExpand = () => draw();

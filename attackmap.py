@@ -114,20 +114,49 @@ def build(items: list[dict], case: dict, l2: dict | None = None, anomalies: dict
             edge(s, d, rules.kind(f), "regola", f.get("severity", "bassa"), f.get("first"), f.get("last"), f["id"], fascicolo.phase_of(f), f["title"])
         elif s or d:
             node(s or d)["alone"].append({"id": f["id"], "title": f["title"], "severity": f.get("severity")})
+    act: dict = {}  # per IP: primo e ultimo istante con attività datata (da problemi a regole)
+    for e in edges.values():
+        if e["origin"] == "regola" and e["first"] is not None:
+            for ip in (e["source"], e["target"]):
+                lo, hi = act.get(ip, (e["first"], e["last"] if e["last"] is not None else e["first"]))
+                act[ip] = (min(lo, e["first"]), max(hi, e["last"] if e["last"] is not None else e["first"]))
+
+    def hypo_time(a, b):
+        """Orario di un'ipotesi dell'IA, DERIVATO dai dati: dalla freccia delle regole tra i due host se c'è, altrimenti da quando sono attivi entrambi. Mai l'ora di salvataggio."""
+        pair = [e for e in edges.values() if e["origin"] == "regola" and e["first"] is not None and {e["source"], e["target"]} == {a, b}]
+        if pair:
+            return min(e["first"] for e in pair), max((e["last"] if e["last"] is not None else e["first"]) for e in pair)
+        have = [act[i] for i in (a, b) if i in act]
+        if not have:
+            return None, None
+        return max(h[0] for h in have), max(h[1] for h in have)
+
+    hypotheses = []
     for ev in case.get("evidence", []):
         ips = [i for i in ev.get("ips", []) if fascicolo.valid_ip(i)]
         if len(ips) < 2:
             continue
         hub = ips[0]
+        is_ia = ev.get("kind") == "ia"
         for other in ips[1:6]:
             node(hub), node(other)
-            edge(hub, other, ev.get("title", "")[:60] or ev.get("kind", ""), ev.get("kind", "nota"), "bassa", ev.get("ts"), ev.get("ts"), ev.get("id"),
-                 "", ev.get("title", ""), hypothesis=ev.get("kind") == "ia")
+            f, l = hypo_time(hub, other) if is_ia else (None, None)  # «ts» è l'ora del salvataggio, non della cattura: non va sull'asse del tempo
+            edge(hub, other, ev.get("title", "")[:60] or ev.get("kind", ""), ev.get("kind", "nota"), "bassa", f, l, ev.get("id"),
+                 "", ev.get("title", ""), hypothesis=is_ia)
+        if is_ia:
+            m = re.search(r"\s*\((bassa|media|alta|confidenza non indicata)\)\s*$", ev.get("title", ""))
+            near = [x for x in items if {x.get("src"), x.get("dst")} & {hub, ips[1]}]
+            near.sort(key=lambda x: -{"critica": 3, "alta": 2, "media": 1}.get(x.get("severity"), 0))
+            f, l = hypo_time(hub, ips[1])
+            hypotheses.append({"id": ev.get("id"), "src": hub, "dst": ips[1], "what": ev.get("title", "")[:m.start()] if m else ev.get("title", ""),
+                               "confidence": m.group(1) if m else "", "why": (ev.get("text") or "").split("\n")[0], "first": f, "last": l,
+                               "support": [{"id": x["id"], "title": x["title"], "severity": x.get("severity"), "phase": fascicolo.phase_of(x), "src": x.get("src"), "dst": x.get("dst")}
+                                           for x in near[:6]], "n_support": len(near)})
     extra_evidence = _anomaly_part(anomalies, nodes, node, edge)
     layer2 = _layer2_part(nodes, l2)
     times = [t for e in edges.values() for t in (e["first"], e["last"]) if t is not None]
     return {"nodes": sorted(nodes.values(), key=lambda n: -n["score"]), "edges": list(edges.values()), "roles": case["roles"], "phases": case["phases"],
-            "l2": layer2, "tmin": min(times) if times else None, "tmax": max(times) if times else None,
+            "hypotheses": hypotheses, "l2": layer2, "tmin": min(times) if times else None, "tmax": max(times) if times else None,
             "evidence": {e["id"]: {"kind": e["kind"], "title": e["title"], "text": e["text"][:600]} for e in case.get("evidence", []) if e.get("id")} | extra_evidence,
             "anomalies": {"available": bool(anomalies and anomalies.get("available")), "reason": (anomalies or {}).get("reason", ""), "limits": (anomalies or {}).get("limits", []),
                           "hosts": (anomalies or {}).get("hosts", [])[:40], "bucket": (anomalies or {}).get("bucket")}}

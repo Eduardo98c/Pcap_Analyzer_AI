@@ -20,3 +20,6 @@ intel_config.json
 benchmark/*
 !benchmark/.gitkeep
 benchmark_report/
+suricata_rules/
+yara_rules/set-*/
+yara_rules/sets.json

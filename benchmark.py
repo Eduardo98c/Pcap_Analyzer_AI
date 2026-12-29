@@ -155,7 +155,7 @@ def cmd_synth(a) -> None:
         PCAPS.mkdir(parents=True, exist_ok=True)
         TRUTH.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        path, n = benchsynth.generate(a.size, a.seed, PCAPS, TRUTH)
+        path, n = benchsynth.generate_sweep(a.seed, PCAPS, TRUTH) if a.size == "soglie" else benchsynth.generate(a.size, a.seed, PCAPS, TRUTH)
         print(f"Creato {path} ({n:,} pacchetti, {path.stat().st_size / 1e6:.0f} MB) in {time.time() - t0:.0f} s; soluzione in {TRUTH / (path.stem + '.json')}")
         return
     import random
@@ -302,28 +302,32 @@ def parse_eve(eve: Path, max_sev: int = 2) -> list[dict]:
     return sorted(agg.values(), key=lambda v: -v["n"])[:2000]
 
 
-def import_labels(csv_path: Path, benign: set[str], limit: int = 3000) -> list[dict]:
+def import_labels(csv_path, benign: set[str], limit: int = 3000) -> list[dict]:
     """Etichette per flusso di un dataset (CTU-13 .binetflow, CIC-IDS2017, UNSW-NB15…): una voce per etichetta e coppia di host."""
     import csv
     agg: dict = {}
+    paths = [Path(p) for p in (csv_path if isinstance(csv_path, (list, tuple)) else [csv_path])]  # più CSV (es. i file per giorno/ora di CIC-IDS2017) = un'unica aggregazione
     src_names, dst_names, lab_names = ("srcaddr", "source ip", "src ip", "srcip", "src_ip", "id.orig_h"), ("dstaddr", "destination ip", "dst ip", "dstip", "dst_ip", "id.resp_h"), ("label", "attack_cat", "class")
-    with csv_path.open(newline="", encoding="utf-8", errors="replace") as fh:
-        rd = csv.DictReader(fh)
-        low = {(c or "").strip().lower(): c for c in rd.fieldnames or []}
-        cs = next((low[n] for n in src_names if n in low), None)
-        cd = next((low[n] for n in dst_names if n in low), None)
-        cl = next((low[n] for n in lab_names if n in low), None)
-        if not (cs and cd and cl):
-            raise SystemExit(f"Colonne non riconosciute in {csv_path.name}: {list(low)[:12]}. Servono indirizzo sorgente, destinazione ed etichetta.")
-        benign_l = {b.lower() for b in benign}
-        for row in rd:
-            lab = (row.get(cl) or "").strip()
-            low_l = lab.lower()
-            if not lab or low_l in benign_l or any(b in low_l for b in ("background", "benign", "normal")):
-                continue
-            lab = re.sub(r"^flow=", "", lab)
-            key = (lab[:90], (row[cs] or "").strip(), (row[cd] or "").strip())
-            agg.setdefault(key, {"source": "etichetta", "name": key[0], "category": "", "src": key[1], "dst": key[2], "n": 0})["n"] += 1
+    for csv_path in paths:
+        with csv_path.open(newline="", encoding="utf-8", errors="replace") as fh:
+            rd = csv.DictReader(fh)
+            low = {(c or "").strip().lower(): c for c in rd.fieldnames or []}
+            cs = next((low[n] for n in src_names if n in low), None)
+            cd = next((low[n] for n in dst_names if n in low), None)
+            cl = next((low[n] for n in lab_names if n in low), None)
+            if not (cs and cd and cl):
+                raise SystemExit(f"Colonne non riconosciute in {csv_path.name}: {list(low)[:12]}. Servono indirizzo sorgente, destinazione ed etichetta.")
+            benign_l = {b.lower() for b in benign}
+            for row in rd:
+                lab = (row.get(cl) or "").strip()
+                low_l = lab.lower()
+                if not lab or low_l in benign_l or any(b in low_l for b in ("background", "benign", "normal")):
+                    continue
+                lab = re.sub(r"^flow=", "", lab)
+                key = (lab[:90], (row[cs] or "").strip(), (row[cd] or "").strip())
+                if (key[0], key[2], key[1]) in agg:  # CIC-IDS2017 a volte inverte origine/destinazione: stessa coppia
+                    key = (key[0], key[2], key[1])
+                agg.setdefault(key, {"source": "etichetta", "name": key[0], "category": "", "src": key[1], "dst": key[2], "n": 0})["n"] += 1
     return sorted(agg.values(), key=lambda v: -v["n"])[:limit]
 
 
@@ -342,7 +346,7 @@ def cmd_oracle(a) -> None:
 
 
 def cmd_labels(a) -> None:
-    save_events(a.name, import_labels(Path(a.csv), set((a.benign or "").split(",")) - {""}), "etichetta")
+    save_events(a.name, import_labels([Path(x) for x in a.csv], set((a.benign or "").split(",")) - {""}), "etichetta")
 
 
 def cmd_review(a) -> None:
@@ -391,6 +395,19 @@ LABEL_RX = [(r"ddos|dos|slowloris|slowhttp|hulk|goldeneye|flood", r"(?i)dos|floo
             (r"dns|tunnel|exfil", r"(?i)dns|tunnel|exfil")]
 
 
+# Tipi in più accettati SOLO se il problema è sulla coppia esatta (origine e destinazione) dell'evento: es. i comandi HTTP di una botnet verso il suo C2
+PAIR_RX = [(r"bot|c2|cc#|cc-|botnet", r"(?i)webshell|codice server|command|comando|injection|shell")]
+
+
+def event_rx_pair(ev: dict):
+    rx = event_rx(ev)
+    if ev.get("source") != "etichetta":
+        return rx
+    name = ev.get("name", "").lower()
+    extra = [x for key, x in PAIR_RX if re.search(key, name)]
+    return "(?i)" + "|".join(x.replace("(?i)", "") for x in [rx] + extra) if rx and extra else rx
+
+
 def event_rx(ev: dict):
     if ev.get("source") == "etichetta":
         name = ev.get("name", "").lower()
@@ -414,9 +431,11 @@ def eval_events(items: list[dict], blobs: dict, truth: dict) -> tuple[list[dict]
         both = [f for f in items if {s, d} <= involved_ips(f)]
         one = [f for f in items if involved_ips(f) & {s, d}]
         rx = event_rx(ev)
-        typed = (any(re.search(rx, finding_title(f)) for f in (both or one)) if (rx and (both or one)) else None)
+        rxp = event_rx_pair(ev)  # sulla coppia esatta sono ammessi anche i tipi di PAIR_RX
+        use = lambda f: rxp if f in both else rx  # noqa: E731
+        typed = (any(re.search(use(f), finding_title(f)) for f in (both or one)) if (rx and (both or one)) else None)
         for f in (both or one):  # un problema è «spiegato» se tocca gli host dell'evento e (quando il tipo è noto) ne ha il tipo
-            if not rx or re.search(rx, finding_title(f)):
+            if not rx or re.search(use(f), finding_title(f)):
                 explained.add(id(f))
         if both:
             st = "coppia"
@@ -485,8 +504,12 @@ class Remote:
 
 
 class Local:
-    def __init__(self, tmp: Path):
+    def __init__(self, tmp: Path, with_intel: bool = False):
         sys.path.insert(0, str(ROOT))
+        import intel
+        if not with_intel:  # i pcap sintetici hanno indirizzi casuali: con i tuoi feed reali alcuni cadrebbero per caso in una blocklist
+            intel.DIR = tmp / "intel"
+            intel._index.clear()
         import ai
         import app
         import cloud
@@ -572,7 +595,8 @@ def run_app(cl, pcap: Path, a) -> dict:
     """Carica il pcap e raccoglie TUTTE le uscite dell'app che possono contenere un risultato."""
     t0 = time.time()
     steps: dict = {}
-    jid = call(cl, "POST", f"/api/jobs?name={pcap.name}&mode=livelli", content=pcap.read_bytes())["id"]
+    reuse = bool(getattr(a, "job", ""))
+    jid = a.job if reuse else call(cl, "POST", f"/api/jobs?name={pcap.name}&mode=livelli", content=pcap.read_bytes())["id"]
     levels = [x for x in a.levels.split(",") if x]
 
     def done_layers():
@@ -581,6 +605,8 @@ def run_app(cl, pcap: Path, a) -> dict:
         if run.get("status") == "errore":
             raise RuntimeError(f"livelli in errore: {run.get('error')}")
         return o if run.get("status") != "in corso" else None
+    if reuse:
+        say(f"uso il job già caricato {jid}: niente upload, i livelli già presenti restano")
     call(cl, "POST", f"/api/jobs/{jid}/layers/load", json={"levels": levels, "force": False})
     wait(done_layers, a.timeout, "caricamento livelli")
     steps["livelli_s"] = round(time.time() - t0, 1)
@@ -623,8 +649,9 @@ def run_app(cl, pcap: Path, a) -> dict:
         except Exception as exc:
             out["errors"].append(f"report IA a livelli: {exc}")
     steps["totale_s"] = round(time.time() - t0, 1)
-    with contextlib.suppress(Exception):
-        call(cl, "DELETE", f"/api/jobs/{jid}")
+    if not reuse:  # un job già caricato dall'utente non si cancella mai
+        with contextlib.suppress(Exception):
+            call(cl, "DELETE", f"/api/jobs/{jid}")
     return out
 
 
@@ -801,6 +828,17 @@ def write_reports(results: list[dict], out: Path, pcaps: dict, baseline: dict | 
                 L += ["### Eventi di riferimento NON segnalati (per firma/etichetta, più frequenti)", "", "| fonte | firma / etichetta | eventi mancati/totali | esempi di coppie |", "|---|---|---|---|"]
                 L += [f"| {k[0]} | {k[1][:90]} | {g['m']}/{g['n']} | {', '.join(sorted(g['hosts'])[:2])} |" for k, g in worst]
                 L.append("")
+        fam: dict = {}
+        for x in r["attacchi"]:
+            if x.get("family"):
+                fam.setdefault(x["family"], []).append(x)
+        if fam:
+            L += ["### Soglie di rilevamento (da quale intensità il tool vede l'attacco)", "", "| attacco | " + " | ".join(["intensità →"]) + " |", "|---|---|"]
+            for name, xs in fam.items():
+                xs.sort(key=lambda x: x.get("order", 0))
+                first = next((x["param"] for x in xs if x["stato"] == "trovato"), "mai")
+                L.append(f"| {name} | " + " · ".join(f"{x['param']} {'✓' if x['stato'] == 'trovato' else '✗'}" for x in xs) + f" → **soglia: {first}** |")
+            L.append("")
         miss = [x for x in r["attacchi"] if x["stato"] != "trovato"]
         if miss:
             L += ["### Attacchi NON trovati", ""]
@@ -855,13 +893,21 @@ def write_reports(results: list[dict], out: Path, pcaps: dict, baseline: dict | 
 
 
 def cmd_run(a) -> None:
-    pcaps = [Path(p) for p in a.pcap] or sorted(p for p in PCAPS.glob("*") if p.suffix.lower() in (".pcap", ".pcapng"))
+    real = {}
+    if a.job:
+        if not (a.pcap and a.name and a.url):
+            sys.exit("--job richiede anche --url (app già accesa), --pcap (percorso del pcap di quel job) e --name (nome della soluzione in benchmark/truth)")
+        p0 = Path(a.pcap[0])
+        pcaps = [p0.with_name(a.name + p0.suffix)]  # nome «logico»: soluzione e rapporti usano --name
+        real[pcaps[0].name] = p0
+    else:
+        pcaps = [Path(p) for p in a.pcap] or sorted(p for p in PCAPS.glob("*") if p.suffix.lower() in (".pcap", ".pcapng"))
     pcaps = [p for p in pcaps if (TRUTH / f"{p.stem}.json").exists()]
     if not pcaps:
         sys.exit("Nessun pcap con soluzione: usa `python benchmark.py synth` oppure `fetch`, e controlla benchmark/truth/<nome>.json")
     preflight(a)
     tmp = Path(tempfile.mkdtemp(prefix="pcap_bench_"))
-    cl = Remote(a.url) if a.url else Local(tmp)
+    cl = Remote(a.url) if a.url else Local(tmp, a.with_intel)
     results, byname = [], {}
     try:
         for p in pcaps:
@@ -873,10 +919,10 @@ def cmd_run(a) -> None:
                 print(f"   ERRORE: {exc}")
                 continue
             say("confronto con tshark e con la soluzione")
-            g = ground(p, not a.no_tshark)
+            g = ground(real.get(p.name, p), not a.no_tshark)
             r = evaluate(p, truth, res, g)
             results.append(r)
-            byname[p.name] = p
+            byname[p.name] = real.get(p.name, p)
             s = r["punteggi"]
             print(f"   IOC segnalati {s['ioc_segnalati_%']}% · attacchi {s['attacchi_trovati_%']}% · falsi positivi {s['falsi_positivi']} · IA inventati {s['ia_indirizzi_inventati']}")
     finally:
@@ -891,7 +937,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sy = sub.add_parser("synth", help="pcap sintetici con soluzione esatta")
-    sy.add_argument("--size", choices=["piccolo", "medio", "grande"], default="piccolo", help="piccolo = 2 pcap di ~400 kB; medio ≈ 300 mila pacchetti; grande ≈ 2 milioni")
+    sy.add_argument("--size", choices=["piccolo", "medio", "grande", "soglie"], default="piccolo", help="piccolo = 2 pcap di ~400 kB; medio ≈ 300 mila pacchetti; grande ≈ 2 milioni; soglie = ogni attacco a intensità crescente (curva di sensibilità)")
     sy.add_argument("--seed", type=int, default=11, help="seme casuale (cambia gli indirizzi e i tempi)")
     f = sub.add_parser("fetch")
     f.add_argument("--url")
@@ -906,7 +952,7 @@ def main() -> None:
     o.add_argument("--pcap", nargs="*", default=[])
     o.add_argument("--max-sev", type=int, default=2, help="gravità Suricata massima (1 alta, 2 media, 3 bassa)")
     lb = sub.add_parser("labels", help="importa le etichette per flusso di un dataset (CSV) come eventi di riferimento")
-    lb.add_argument("--csv", required=True)
+    lb.add_argument("--csv", required=True, nargs="+", help="uno o più CSV (unisce le etichette di tutti senza sovrascrivere)")
     lb.add_argument("--name", required=True, help="nome del pcap in benchmark/pcaps (senza estensione)")
     lb.add_argument("--benign", default="", help="etichette da considerare normali, separate da virgola")
     au = sub.add_parser("auto", help="scarica pcap + resoconto e crea anche gli eventi con Suricata")
@@ -931,6 +977,9 @@ def main() -> None:
     r.add_argument("--timeout", type=float, default=7200)
     r.add_argument("--ai-timeout", type=float, default=3600)
     r.add_argument("--no-tshark", action="store_true")
+    r.add_argument("--job", default="", help="usa un job GIÀ caricato nell'app (niente upload, non lo cancella); con --url, --pcap e --name")
+    r.add_argument("--name", default="", help="con --job: nome della soluzione in benchmark/truth (senza .json)")
+    r.add_argument("--with-intel", action="store_true", help="usa i tuoi feed di threat intelligence (di default sono esclusi: gli IP casuali dei pcap sintetici cadrebbero a caso nelle blocklist reali)")
     r.add_argument("--out", default=str(ROOT / "benchmark_report"))
     r.add_argument("--baseline", default="")
     a = ap.parse_args()

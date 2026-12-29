@@ -14,9 +14,68 @@ const api = async (url, opts) => {
   return body;
 };
 const SEV = ["critica", "alta", "media", "bassa"];
-const MENU = [["Analisi", ["Riepilogo", "Problemi", "Caso", "Comportamento", "Analisi livelli"]],
-  ["Traffico", ["Rete", "Host", "Livello 2", "Wi-Fi", "File", "Log Zeek", "Pacchetti"]],
+// Tema grafico: i colori stanno nelle variabili CSS (style.css); il canvas non capisce var(), quindi li risolve con cv().
+const cv = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#888";
+// Icone: tratto sottile, colore del testo (currentColor), così seguono il tema. Uso: ico("nome", 16)
+const ICONS = {
+  dashboard: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+  alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+  case: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
+  activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  layers: '<path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/>',
+  host: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  network: '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 7v4M12 11l-7 6M12 11l7 6"/>',
+  chip: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
+  wifi: '<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 9a15 15 0 0 1 20 0"/><path d="M12 20h.01"/>',
+  package: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/>',
+  sparkles: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 17v4M17 19h4"/>',
+  report: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M9 17v-3M12 17v-6M15 17v-2"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
+  database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
+  traffic: '<path d="M17 3l4 4-4 4M21 7H8M7 21l-4-4 4-4M3 17h13"/>',
+  tools: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  half: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
+  laptop: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>',
+  cloud: '<path d="M17.5 19a4.5 4.5 0 1 0-1-8.9A6 6 0 0 0 4.5 12 3.5 3.5 0 0 0 6 19z"/>',
+  back: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
+  upload: '<path d="M12 16V4M6 10l6-6 6 6M4 20h16"/>',
+  dot: '<circle cx="12" cy="12" r="2.5"/>'
+};
+function ico(name, size = 16) {
+  const s = document.createElement("span");
+  s.className = "ico";
+  s.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.dot}</svg>`;
+  return s;
+}
+const THEMES = [["chiaro", "Chiaro", "sun"], ["medio", "Medio", "half"], ["scuro", "Scuro", "moon"]];
+function themeButtons() {
+  const box = document.getElementById("theme");
+  if (!box) return;
+  const cur = document.documentElement.dataset.theme || "medio";
+  box.replaceChildren(...THEMES.map(([k, label, ic]) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "seg" + (k === cur ? " on" : ""); b.title = `Tema ${label.toLowerCase()}`; b.setAttribute("aria-label", `Tema ${label.toLowerCase()}`);
+    b.append(ico(ic, 15), document.createTextNode(label));
+    b.onclick = () => { document.documentElement.dataset.theme = k; try { localStorage.setItem("pcap-theme", k); } catch (e) {} themeButtons(); if (typeof draw === "function" && state.job) draw(); };
+    return b;
+  }));
+}
+document.addEventListener("DOMContentLoaded", themeButtons);
+const MENU = [["Panoramica", ["Riepilogo", "Problemi"]],
+  ["Indagine", ["Caso", "Comportamento", "Analisi livelli"]],
+  ["Traffico", ["Host", "Rete", "Livello 2", "Wi-Fi", "Pacchetti", "Log Zeek"]],
+  ["Rilevamenti", ["Rilevamenti"]],
   ["Strumenti", ["Assistente IA", "Report", "Threat intelligence", "Perimetro"]]];
+const MENU_ICON = {"Panoramica": "dashboard", "Indagine": "search", "Traffico": "traffic", "Rilevamenti": "shield", "Strumenti": "tools", "Dati": "database",
+  "Riepilogo": "dashboard", "Problemi": "alert", "Caso": "case", "Comportamento": "activity", "Analisi livelli": "layers", "Host": "host", "Rete": "network", "Livello 2": "chip", "Wi-Fi": "wifi",
+  "Pacchetti": "package", "Log Zeek": "list", "Assistente IA": "sparkles", "Report": "report", "Threat intelligence": "globe", "Perimetro": "scan"};
+const menuClosed = new Set(JSON.parse(localStorage.getItem("pcap-menu-closed") || "[]"));
 const freshLog = (table = "zeek_conn", q = "") => ({table, q, page: 0, sort: "", desc: false, dir: ""});
 const state = {job: null, tab: "Riepilogo", log: freshLog(), pk: {page: 0}, timer: null, seen: "", render: 0,
                findings: null, filter: "", chats: {}, draft: "", net: {limit: 100, problems: false, host: ""}, host: {ip: "", types: [], desc: false, offset: 0}, status: "attivi", caseIp: ""};
@@ -114,6 +173,7 @@ async function sendChat(text, focus = "") {
   }
 }
 
+const noWait = t => ["Perimetro", "Threat intelligence", "Analisi livelli"].includes(t) || (t === "Rilevamenti" && hubDetView() === "yara");
 const go = tab => { state.tab = tab; draw(); };
 const put = (url, body) => api(url, {method: "PUT", headers: {"x-pcap-analyzer": "1", "Content-Type": "application/json"}, body: JSON.stringify(body || {})});
 const post = (url, body) => api(url, {method: "POST", headers: {"x-pcap-analyzer": "1", "Content-Type": "application/json"}, body: JSON.stringify(body || {})});
@@ -157,6 +217,7 @@ async function poll(id) {
       ? ""
       : el("button", {className: "btn mini", type: "button", disabled: job.status === "in corso", textContent: "Passa a «a livelli»",
         title: "Questo file usa la vecchia modalità completa: convertilo (il pcap resta, i dati calcolati si rifanno)", onclick: () => switchMode(job)}));
+  if (typeof hypoWatch === "function" && job.mode === "livelli" && state.hypoSeen !== id) { state.hypoSeen = id; hypoUI.started = false; hypoWatch(id); }  // una richiesta di ipotesi in corso riappare come indicatore
   const ready = `${job.zeek}|${job.index}|${job.layers_rev || ""}`;
   if (ready !== state.seen) { state.seen = ready; state.findings = null; draw(); }
   if (job.status === "in corso") state.timer = setTimeout(() => poll(id).catch(showError), 1500);
@@ -183,11 +244,23 @@ function menu() {
   const wifi = state.job?.index_info?.wifi_frames;
   // a livelli: la mappa dei MAC e la mappa di rete stanno in Grafici (L2 e L3)
   const groups = state.job?.mode === "livelli"
-    ? [["Modalità a livelli", ["Livelli", "Grafici"]], ...MENU.map(([g, tabs]) => [g, tabs.filter(t => !["Livello 2", "Rete", "Pattern"].includes(t))])] : MENU;
-  $("#menu").replaceChildren(...groups.flatMap(([group, tabs]) => [el("h4", {textContent: group}),
-    ...tabs.filter(t => t !== "Wi-Fi" || wifi).map(t => el("button", {className: t === state.tab ? "active" : "",
+    ? [["Dati", ["Dati"]], ...MENU.map(([g, tabs]) => [g, tabs.filter(t => !["Livello 2", "Wi-Fi"].includes(t))])] : MENU;
+  $("#menu").replaceChildren(...groups.flatMap(([group, tabs]) => {
+    const vis = tabs.filter(t => t !== "Wi-Fi" || wifi);
+    const single = vis.length === 1 && vis[0] === group;  // gruppo con una sola voce omonima: solo il pulsante
+    const open = !menuClosed.has(group) || vis.includes(state.tab);
+    const item = t => el("button", {className: t === state.tab ? "active" : "", title: t,
       onclick: () => { if (t === "Problemi") { state.only = ""; state.range = null; } go(t); }},
-      el("span", {textContent: t}), el("span", {className: "count", textContent: t === "Problemi" && total != null ? total : t === "Wi-Fi" ? num(wifi) : ""})))]));
+      ico(MENU_ICON[t] || "dot", 17), el("span", {textContent: t}),
+      el("span", {className: "count", textContent: t === "Problemi" && total != null ? total : t === "Wi-Fi" ? num(wifi) : ""}));
+    if (single) return [item(vis[0])];
+    return [el("h4", {className: "mgroup" + (open ? "" : " closed"), title: "Comprimi / espandi", onclick: () => {
+      if (menuClosed.has(group)) menuClosed.delete(group); else menuClosed.add(group);
+      try { localStorage.setItem("pcap-menu-closed", JSON.stringify([...menuClosed])); } catch {}
+      menu();
+    }}, ico(MENU_ICON[group] || "dot", 14), el("span", {textContent: group}), el("span", {className: "chev", textContent: open ? "▾" : "▸"})),
+      ...(open ? vis.map(item) : [])];
+  }));
 }
 
 // ---------- Cronologia di navigazione: «Indietro» (pulsante, Alt+←, tasto indietro del mouse o del browser) ----------
@@ -196,6 +269,8 @@ const NAV_KEYS = ["hub", "tab", "log", "pk", "filter", "status", "caseIp", "host
 function navSig() {
   const t = state.tab, base = [t, state.caseIp, state.only, state.range];
   if (t === "Caso" || t === "Comportamento") base.push(state.hub.caseView, state.hub.behView);
+  if (t === "Rilevamenti") base.push(state.hub.detView);
+  if (t === "Dati") base.push(state.hub.dataView);
   if (t === "Problemi") base.push(state.filter, state.status);
   if (t === "Log Zeek") { const l = state.log; base.push(l.table, l.q, l.start, l.end, l.dir); }
   if (t === "Pacchetti") { const {page, ...rest} = state.pk; base.push(rest); }
@@ -250,16 +325,16 @@ async function draw() {
     } catch (e) { if (ticket === state.render) showError(e); return; }
   }
   const layered = state.job.mode === "livelli";
-  const need = ["Perimetro", "Threat intelligence", "Analisi livelli"].includes(state.tab) ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi", "Pattern", "Comportamento"].includes(state.tab) ? (layered ? "pronto" : state.job.index) : layered ? "pronto" : state.job.zeek;
+  const need = noWait(state.tab) ? "pronto" : ["Pacchetti", "Livello 2", "Wi-Fi", "Pattern", "Comportamento"].includes(state.tab) ? (layered ? "pronto" : state.job.index) : layered ? "pronto" : state.job.zeek;
   if (need !== "pronto") return $("#view").replaceChildren(el("p", {textContent: need === "errore" ? "Questa fase è fallita: vedi gli avvisi." : "Analisi in corso: la sezione compare appena pronta."}));
   try {
-    if (!state.findings && !["Perimetro", "Threat intelligence", "Analisi livelli"].includes(state.tab)) {
+    if (!state.findings && !noWait(state.tab)) {
       const id = state.job.id, found = await api(`/api/jobs/${id}/findings`);
       if (state.job.id !== id) return;
       state.findings = found;
       menu();
     }
-    const pages = {"Riepilogo": summary, "Problemi": problems, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Caso": hubCase, "Comportamento": hubBehavior, "Fascicolo": caseView, "Pattern": bhPage, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter, "Threat intelligence": tiPage, "Analisi livelli": lrPage};
+    const pages = {"Riepilogo": summary, "Problemi": problems, "Log Zeek": logs, "Pacchetti": packets, "Rete": network, "Caso": hubCase, "Comportamento": hubBehavior, "Fascicolo": caseView, "Pattern": bhPage, "Host": hostView, "Livello 2": layer2, "Wi-Fi": wifiView, "File": filesView, "Assistente IA": assistant, "Report": reports, "Perimetro": perimeter, "Threat intelligence": tiPage, "Analisi livelli": lrPage, "Rilevamenti": hubDetect};
     const nodes = await pages[state.tab]();
     if (ticket === state.render) $("#view").replaceChildren(...nodes);
   } catch (e) { if (ticket === state.render) showError(e); }
@@ -363,8 +438,8 @@ function problemCard(f) {
   return card;
 }
 
-const COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#a16207", "#64748b"];
-const SEVCOL = {critica: "#b3002d", alta: "#d9480f", media: "#a87b00", bassa: "#2b6cb0"};
+const COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#a16207", "#8394b0"];
+const SEVCOL = {critica: "#e5383b", alta: "#f2711c", media: "#d9a406", bassa: "#4a90e2"};
 const human = n => { n = Number(n || 0); let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${["B", "KB", "MB", "GB", "TB"][i]}`; };
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -412,11 +487,16 @@ function donut(items, fmt = num) {
 }
 
 function columns(items) {
-  const max = Math.max(...items.map(i => i.n), 1);
-  return el("div", {className: "cols"}, ...items.map(i => {
+  // molte colonne (es. TTL): numeri compatti, etichette dell'asse diradate, valori solo sulle colonne alte; il resto è nel suggerimento al passaggio del mouse
+  const max = Math.max(...items.map(i => i.n), 1), many = items.length > 14, dense = items.length > 24;
+  const short = n => n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(".", ",")} M` : n >= 1e4 ? `${Math.round(n / 1e3)} k` : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(".", ",")} k` : String(n);
+  const step = dense ? Math.ceil(items.length / 14) : 1;
+  return el("div", {className: "cols" + (many ? " many" : "")}, ...items.map((i, k) => {
     const bar = el("i", {title: `${i.label}: ${num(i.n)}`});
     bar.style.height = `${88 * i.n / max}%`;
-    return el("div", {}, el("span", {textContent: i.n ? num(i.n) : ""}), bar, el("span", {textContent: i.label}));
+    const showVal = i.n && (!dense || i.n >= max * 0.25);
+    const showLab = k % step === 0 || k === items.length - 1;
+    return el("div", {}, el("span", {textContent: showVal ? (many ? short(i.n) : num(i.n)) : ""}), bar, el("span", {textContent: showLab ? i.label : "", title: i.label}));
   }));
 }
 
@@ -634,7 +714,7 @@ function timelinePanel(items) {
       pick(metrics.filter(([k]) => data.has_packets || !k.includes("p")), "metric", () => { if (TL.metric.includes("p") && ["service", "state"].includes(TL.split)) TL.split = "proto"; }),
       pick(splits, "split"), host,
       el("label", {className: "inline"}, el("input", {type: "checkbox", checked: TL.log, onchange: ev => { TL.log = ev.target.checked; paint(); }}), " scala log"),
-      btn("−", () => zoomBy(2)), btn("+", () => zoomBy(0.5)), btn("◀", () => pan(-1)), btn("▶", () => pan(1)),
+      btn("−", () => zoomBy(2)), btn("+", () => zoomBy(0.5)), btn("‹", () => pan(-1)), btn("›", () => pan(1)),
       ...(zoomed ? [btn("Tutto il periodo", () => { TL.start = TL.end = null; load(); }, "primary")] : []));
     const legend = el("div", {className: "legend2"}, ...data.series.filter(s => data.series.length > 1 || s.name !== "tutto").map(s => {
       const dot = el("i", {className: "dot"}); dot.style.background = colors.get(s.name);
@@ -667,7 +747,8 @@ async function summary() {
     ...(live.length ? live.slice(0, 5).map(problemCard) : [el("p", {textContent: "Nessuna regola ha segnalato problemi. Non significa che il traffico sia sicuro."})])];
   if (live.length > 5) out.push(btn(`Tutti i ${live.length} problemi`, () => { state.filter = ""; go("Problemi"); }));
   if (!zeek && TL.job !== state.job.id) { TL.job = state.job.id; Object.assign(TL, {start: null, end: null, metric: "packets", split: "none", host: "", hidden: new Set()}); }
-  if (o.timeline || state.job.index === "pronto") out.push(el("h2", {textContent: "Traffico nel tempo"}), timelinePanel(f.items));
+  if (o.timeline || state.job.index === "pronto") out.push(el("h2", {textContent: "Traffico nel tempo"}), timelinePanel(f.items),
+    el("div", {className: "toolbar"}, btn("Evoluzione animata e calore ▸", () => { hubH().behView = "animata"; go("Comportamento"); })));
   if (!zeek) out.push(el("p", {className: "note", textContent: "Riepilogo calcolato dai pacchetti caricati (conteggi in pacchetti, non in connessioni). Applicando Zeek compaiono anche connessioni, durate, stati, servizi riconosciuti e log."}));
   const cards = [];
   if (c.hosts.length) {
@@ -695,6 +776,11 @@ async function summary() {
   if (c.durations.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Durata delle connessioni"}), columns(c.durations)));
   if (c.sizes.length) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Byte per connessione"}), columns(c.sizes)));
   if (o.states) cards.push(el("div", {className: "card"}, el("h3", {textContent: "Stati delle connessioni"}), ...hbars(o.states.map(connStateItem))));
+  if (state.job.mode === "livelli" && cards.length > 3) {  // un solo posto per tema: qui i tre grafici principali, il resto per livello sta in Dati ▸ Grafici
+    cards.length = 3;
+    cards.push(el("div", {className: "card"}, el("h3", {textContent: "Altri grafici"}), el("p", {className: "note", textContent: "Protocolli, durate, dimensioni e stati delle connessioni sono nei grafici per livello."}),
+      btn("Apri «Dati ▸ Grafici»", () => go("Grafici"), "primary")));
+  }
   if (zeek) out.push(el("h2", {textContent: "Traffico non riconosciuto"}), unknownCard());
   if (c.industrial?.length) out.push(el("h2", {textContent: "Protocolli industriali"}), industrialCard(c.industrial, o.tables));
   out.push(el("h2", {textContent: "Statistiche"}), el("div", {className: "cards"}, ...cards, list("sources"), list("destinations"), list("ports"),
@@ -767,13 +853,13 @@ function graphView(nodes, edges, o) {
   const top = new Set([...nodes].sort((a, b) => o.size(b) - o.size(a)).slice(0, 12).map(v => v.id));
   let selected = null;
   const circles = nodes.map(v => {
-    const c = sv("circle", {cx: v.x, cy: v.y, r: rOf(v).toFixed(1), style: `fill:${o.color(v)};stroke:#fff;stroke-width:1.5;cursor:grab`}, sv("title", {}, o.nodeTitle(v)));
+    const c = sv("circle", {cx: v.x, cy: v.y, r: rOf(v).toFixed(1), style: `fill:${o.color(v)};stroke:var(--paper);stroke-width:1.5;cursor:grab`}, sv("title", {}, o.nodeTitle(v)));
     c.addEventListener("click", () => {
       if (v.dragged) { v.dragged = false; return; }
       selected?.setAttribute("style", selected.dataset.base);
       selected = c;
       c.dataset.base = c.getAttribute("style");
-      c.setAttribute("style", `fill:${o.color(v)};stroke:#111;stroke-width:3`);
+      c.setAttribute("style", `fill:${o.color(v)};stroke:var(--ink);stroke-width:3`);
       panel.replaceChildren(...o.panel(v));
     });
     c.dataset.base = c.getAttribute("style");
@@ -831,12 +917,12 @@ async function network() {
   const host = el("input", {value: s.host, placeholder: "Solo i vicini di un IP", size: 20, onkeydown: e => { if (e.key === "Enter") { s.host = host.value.trim(); draw(); } }});
   const bar = el("div", {className: "toolbar"}, limit, el("label", {}, only, " solo host con problemi"), host,
     btn("Mostra", () => { s.host = host.value.trim(); draw(); }), btn("Azzera", () => { state.net = {limit: 100, problems: false, host: ""}; draw(); }));
-  const legend = el("div", {className: "legend2"}, ...[["#2563eb", "rete locale/privata"], ["#64748b", "esterno"], ["#b3002d", "problema critico"], ["#d9480f", "alto"], ["#a87b00", "medio"], ["#2b6cb0", "basso"]]
+  const legend = el("div", {className: "legend2"}, ...[["#2563eb", "rete locale/privata"], ["#8394b0", "esterno"], ["#e5383b", "problema critico"], ["#f2711c", "alto"], ["#d9a406", "medio"], ["#4a90e2", "basso"]]
     .map(([c, t]) => { const dot = el("i", {className: "dot"}); dot.style.background = c; return el("span", {className: "legend"}, dot, el("span", {textContent: t})); }));
   const weight = e => data.bytes ? e.bytes : e.conns;
   const graph = graphView(data.nodes, data.edges, {
     size: v => data.bytes ? v.bytes : v.conns, weight,
-    color: v => v.severity ? SEVCOL[v.severity] : v.internal ? "#2563eb" : "#64748b",
+    color: v => v.severity ? SEVCOL[v.severity] : v.internal ? "#2563eb" : "#8394b0",
     label: v => v.id, always: v => !!v.severity,
     edgeTitle: e => `${e.source} ↔ ${e.target} · ${num(e.conns)} connessioni${data.bytes ? " · " + human(e.bytes) : ""}`,
     nodeTitle: v => `${v.id} · ${num(v.conns)} connessioni`,
@@ -1225,7 +1311,7 @@ async function intelCard() {
     const show = r => out.replaceChildren(...(r.message ? [el("p", {className: "warn", textContent: r.message})] : []),
       el("p", {className: "note", textContent: r.running ? `Verifica in corso: ${r.done}/${r.total} (VirusTotal ammette 4 richieste al minuto)…` : r.total ? `Verificati ${r.done} IP.` : ""}),
       ...(r.results || []).length ? [el("div", {className: "lvscroll"}, el("table", {className: "lvtbl"}, el("tr", {}, el("th", {textContent: "IP"}), el("th", {textContent: "Esito"})),
-        ...r.results.map(x => el("tr", {style: x.checks.some(c => c.bad) ? "color:#b91c1c;font-weight:700" : ""}, el("td", {textContent: x.ip}), el("td", {textContent: x.checks.map(c => `${c.source}: ${c.text}`).join(" · ")})))))] : []);
+        ...r.results.map(x => el("tr", {style: x.checks.some(c => c.bad) ? "color:var(--critica);font-weight:700" : ""}, el("td", {textContent: x.ip}), el("td", {textContent: x.checks.map(c => `${c.source}: ${c.text}`).join(" · ")})))))] : []);
     show(d.run);
     const poll = async () => { const r = await api("/api/intel"); show(r.run); if (r.run.running) setTimeout(poll, 3000); else state.findings = null; };
     if (d.run.running) setTimeout(poll, 3000);
@@ -1571,9 +1657,9 @@ function payloadStream(st, target, depth) {
 
 
 // ---------------- Fascicolo, dossier e regole di gruppo ----------------
-const PHASE_COL = {"Ricognizione": "#2563eb", "Accesso": "#ea580c", "Controllo e dati": "#9333ea", "Impatto": "#b3002d", "Altro": "#64748b"};
+const PHASE_COL = {"Ricognizione": "#2563eb", "Accesso": "#ea580c", "Controllo e dati": "#9333ea", "Impatto": "#e5383b", "Altro": "#8394b0"};
 const phaseChips = phases => el("span", {}, ...Object.entries(phases).map(([p, ids]) =>
-  el("span", {className: "phase", style: `background:${PHASE_COL[p] || "#64748b"}`, title: ids.join(", "), textContent: `${p} ${ids.length}`})));
+  el("span", {className: "phase", style: `background:${PHASE_COL[p] || "#8394b0"}`, title: ids.join(", "), textContent: `${p} ${ids.length}`})));
 const roleSelect = (a, roles, after) => {
   const sel = el("select", {title: a.manual ? "Deciso da te" : "Calcolato dall'app"},
     el("option", {value: "", textContent: `${roles[a.auto_role]} (auto)`, selected: !a.manual}),
@@ -1918,20 +2004,17 @@ async function filesView() {
   const d = await api(`/api/jobs/${id}/files`);
   const y = d.yara, out = [];
   const msg = msgLine();
-  const on = el("input", {type: "checkbox", id: "yara-on", checked: y.enabled, disabled: !y.installed});
-  on.onchange = async () => { await msg.run(() => put("/api/yara", {enabled: on.checked}), () => on.checked ? "YARA attivato." : "YARA disattivato."); draw(); };
   const maxmb = el("input", {type: "number", value: y.max_mb, min: 1, max: 512, style: "width:5em"});
   const totmb = el("input", {type: "number", value: y.total_mb, min: 64, max: 8192, style: "width:6em"});
   const saveLimits = btn("Salva limiti", () => msg.run(() => put("/api/yara", {max_mb: +maxmb.value, total_mb: +totmb.value}), () => "Limiti salvati."));
   out.push(el("div", {className: "card"}, el("h3", {textContent: "Analisi dei file con YARA"}),
-    el("p", {textContent: "Opzionale e spenta di default. I file vengono estratti dal pcap solo quando lo chiedi, scansionati e subito cancellati: restano solo nome, hash e regole scattate. Mai inviati all'IA cloud."}),
+    el("p", {textContent: "Opzionale: parte solo quando la avvii (qui o dalla scheda «YARA», dove scegli anche le regole e scarichi i set). I file vengono estratti dal pcap, scansionati e subito cancellati: restano solo nome, hash e regole scattate. Mai inviati all'IA cloud."}),
     y.installed ? "" : el("p", {className: "warn", textContent: "Modulo yara-python non installato: esegui «pip install yara-python» e riavvia l'app."}),
-    el("div", {}, el("label", {htmlFor: "yara-on"}, on, " Attiva l'analisi dei file")),
+    el("div", {}, btn("Apri la scheda «YARA»", () => go("YARA"))),
     el("div", {className: "row2"}, el("label", {textContent: "Massimo per file (MB) "}), maxmb, el("label", {textContent: " Tetto totale per scansione (MB) "}), totmb, saveLimits),
     el("small", {textContent: "Oltre il massimo per file si scansionano comunque i primi MB e il file è segnato «parziale» (l'hash è sempre del file intero): nessun file viene saltato in silenzio. I malware tipici pesano meno di 5 MB."}),
     ...y.errors.map(e => el("small", {className: "warn", textContent: e})), msg));
-  if (y.installed) out.push(yaraRulesCard(y));
-  if (y.enabled) {
+  if (y.installed) {
     const st = el("span", {className: "note"});
     const all = btn("Scansiona tutti i file", async () => {
       await post(`/api/jobs/${id}/files/scan`);
@@ -1950,7 +2033,7 @@ async function filesView() {
   const trs = d.files.map(f => {
     const uid = f.uids[0];
     const res = el("td", {});
-    if (uid && y.enabled) res.append(btn(f.scanned ? "Riscansiona" : "Scansiona", async ev => {
+    if (uid && y.installed) res.append(btn(f.scanned ? "Riscansiona" : "Scansiona", async ev => {
       ev.target.textContent = "…"; try { await post(`/api/jobs/${id}/files/scan/${uid}`); } catch (e) { alert(e.message); } draw(); }));
     return el("tr", {}, el("td", {}, f.risk ? el("span", {className: "tag w-alta", textContent: f.risk}) : ""),
       el("td", {textContent: f.filename || "-"}), el("td", {textContent: f.mime_type || "-"}), el("td", {textContent: fmtSize(f.total_bytes)}),
@@ -1970,87 +2053,6 @@ async function filesView() {
         ? "Nessun file riconosciuto dai pacchetti (servono insieme i livelli 3, 4 e 7; i file in chiaro si riconoscono dalla firma iniziale). Con Zeek compaiono anche i file di files.log."
         : "Nessun file registrato da Zeek (files.log) in questa analisi."}));
   return out;
-}
-
-
-// Elenco delle regole nella cartella yara_rules: si attivano/disattivano per file o per singola regola e si salva la selezione.
-function yaraRulesCard(y) {
-  if (!Array.isArray(y.files)) return el("div", {className: "card"}, el("h3", {textContent: "Regole YARA"}),
-    el("p", {className: "warn", textContent: "Il server in esecuzione è una versione precedente (risposta senza l'elenco delle regole): chiudilo e riavvialo dopo aver sostituito TUTTI i file del progetto (yarascan.py e app.py compresi), non solo la cartella static."}));
-  const msg = msgLine();
-  const wanted = {};  // "file::regola" -> bool, oppure "file" -> bool
-  const fileBoxes = [], ruleBoxes = [];
-  const search = el("input", {type: "search", placeholder: "Filtra per nome, descrizione o gravità", size: 34});
-  const count = el("b", {});
-  const list = el("div", {className: "yararules"});
-  const refresh = () => {
-    const on = ruleBoxes.filter(r => r.box.checked && r.file.checked).length;
-    count.textContent = `${on} regole attive su ${ruleBoxes.length}`;
-    for (const f of fileBoxes) f.partial.textContent = f.rules.every(r => r.box.checked) ? "" : ` (${f.rules.filter(r => r.box.checked).length}/${f.rules.length})`;
-  };
-  for (const f of y.files) {
-    const fbox = el("input", {type: "checkbox", checked: f.on && !f.error, disabled: !!f.error});
-    const partial = el("small", {});
-    const rules = [];
-    const body = el("div", {className: "yarafile-body"});
-    for (const r of f.rules) {
-      const box = el("input", {type: "checkbox", checked: r.on});
-      box.onchange = () => { if (box.checked && !fbox.checked) fbox.checked = true; refresh(); };
-      const row = el("label", {className: "yararule", title: r.description},
-        box, el("b", {textContent: " " + r.name}), el("span", {className: `tag w-${r.severity}`, textContent: r.severity}),
-        el("small", {textContent: " " + r.description}));
-      row.dataset.q = `${r.name} ${r.description} ${r.severity} ${f.file}`.toLowerCase();
-      rules.push({box, row, file: fbox});
-      ruleBoxes.push({box, file: fbox, name: r.name, fname: f.file});
-      body.append(row);
-    }
-    fbox.onchange = () => { for (const r of rules) r.box.checked = fbox.checked; refresh(); };
-    const del = f.file === "esempi.yar" ? "" : btn("Elimina file", async () => {
-      if (!confirm(`Eliminare ${f.file} dalla cartella delle regole?`)) return;
-      await msg.run(() => api(`/api/yara/rules?name=${encodeURIComponent(f.file)}`, {method: "DELETE", headers: {"x-pcap-analyzer": "1"}}), () => "File eliminato.");
-      draw();
-    });
-    fileBoxes.push({rules, partial});
-    list.append(el("details", {className: "yarafile", open: y.files.length <= 3},
-      el("summary", {}, fbox, el("b", {textContent: " " + f.file}), el("small", {textContent: ` ${f.rules.length} regole`}), partial,
-        ...(f.error ? [el("small", {className: "warn", textContent: " errore: " + f.error})] : []), del), body));
-  }
-  search.oninput = () => {
-    const q = search.value.trim().toLowerCase();
-    for (const d of list.querySelectorAll(".yarafile")) {
-      let any = false;
-      for (const row of d.querySelectorAll(".yararule")) { const ok = !q || row.dataset.q.includes(q); row.style.display = ok ? "" : "none"; any ||= ok; }
-      d.style.display = any ? "" : "none";
-      if (q && any) d.open = true;
-    }
-  };
-  const setAll = v => { for (const r of ruleBoxes) { r.box.checked = v; r.file.checked = v; } refresh(); };
-  const visible = v => { for (const r of ruleBoxes) { const row = r.box.closest(".yararule"); if (row.style.display !== "none" && row.closest(".yarafile").style.display !== "none") { r.box.checked = v; if (v) r.file.checked = true; } } refresh(); };
-  const save = btn("Salva selezione", () => msg.run(() => {
-    const off_files = [], off_rules = [];
-    const byFile = {};
-    for (const r of ruleBoxes) (byFile[r.fname] ||= []).push(r);
-    for (const [name, rs] of Object.entries(byFile)) {
-      if (!rs.some(r => r.box.checked) || !rs[0].file.checked) { if (!rs[0].file.disabled) off_files.push(name); continue; }
-      for (const r of rs) if (!r.box.checked) off_rules.push(`${name}::${r.name}`);
-    }
-    return put("/api/yara", {off_files, off_rules});
-  }, () => "Selezione salvata."), "primary");
-  const up = el("input", {type: "file", accept: ".yar,.yara", multiple: true});
-  up.onchange = async () => {
-    for (const f of up.files) {
-      await msg.run(async () => api(`/api/yara/rules?name=${encodeURIComponent(f.name)}`, {method: "POST", headers: {"x-pcap-analyzer": "1", "Content-Type": "text/plain"}, body: await f.text()}),
-        r => `${f.name}: ${r.rules} regole caricate.`);
-    }
-    draw();
-  };
-  refresh();
-  return el("div", {className: "card"}, el("h3", {textContent: "Regole YARA"}),
-    el("p", {textContent: `Cartella: ${y.rules_dir}. Spunta i file o le singole regole da usare e premi «Salva selezione»: la scelta resta salvata.`}),
-    el("div", {className: "toolbar"}, search, btn("Seleziona visibili", () => visible(true)), btn("Deseleziona visibili", () => visible(false)),
-      btn("Tutte", () => setAll(true)), btn("Nessuna", () => setAll(false)), save, count),
-    el("div", {className: "toolbar"}, el("label", {textContent: "Carica file .yar/.yara: "}, up)),
-    list, msg);
 }
 
 

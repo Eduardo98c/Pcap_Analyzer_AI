@@ -746,15 +746,15 @@ const aiText = text => `${text} · ${engineTag()}`;
 function renderEngine() {
   const box = document.getElementById("engine");
   if (!box) return;
-  const pick = (key, label, title) => el("button", {type: "button", className: "seg" + (state.aiDefault === key ? " on" : ""), textContent: label, title,
+  const pick = (key, label, title) => { const b = el("button", {type: "button", className: "seg" + (state.aiDefault === key ? " on" : ""), title,
     onclick: async () => {
       if (state.aiDefault === key) return;
       if (key === "cloud" && !state.cloudReady) { alert("L'IA cloud non è configurata: servono chiave API e consenso in Assistente IA → Impostazioni."); state.tab = "Assistente IA"; state.aiTab = "Impostazioni"; return draw(); }
       try { await put("/api/ai/cloud", {enabled: key === "cloud"}); } catch (e) { return alert(e.message); }
       await refreshEngine(true); draw();
-    }});
+    }}); b.append(ico(key === "cloud" ? "cloud" : "laptop", 15), document.createTextNode(label)); return b; };
   box.replaceChildren(el("small", {textContent: "Motore IA delle altre sezioni"}),
-    el("div", {className: "segs"}, pick("locale", "💻 Locale", "LM Studio sul tuo PC: nulla esce"),
-      pick("cloud", "☁ Cloud", state.cloudReady ? `${state.cloudModel}: i dati escono solo anonimizzati, con conferma prima di ogni invio` : "Non configurato: servono chiave API e consenso")));
+    el("div", {className: "segs"}, pick("locale", "Locale", "LM Studio sul tuo PC: nulla esce"),
+      pick("cloud", "Cloud", state.cloudReady ? `${state.cloudModel}: i dati escono solo anonimizzati, con conferma prima di ogni invio` : "Non configurato: servono chiave API e consenso")));
   box.title = "Vale per «Spiega», «Chiedi all'IA», bozze, conclusioni sugli host… Le schede «IA locale» e «IA cloud» dell'Assistente usano sempre il proprio motore.";
 }
